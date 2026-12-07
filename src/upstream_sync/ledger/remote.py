@@ -42,15 +42,37 @@ The document is versioned and deterministic
 
 Leases live in the document but do not bump ``revision``
     ``revision`` counts content mutations; a lease acquire/release is ephemeral coordination.
-    Bumping ``revision`` for a lease would create one git commit per heartbeat and one more per
-    scan with no upstream change — the "无意义 commit" ``DESIGN.md`` §状态与幂等 forbids.  A
-    separate ``lease_epoch`` still advances monotonically so a takeover is visible.
+    Bumping ``revision`` for a lease would blur what "the state changed" means.  A separate
+    ``lease_epoch`` advances monotonically so a takeover is visible.
+
+    Not bumping ``revision`` does **not** make a lease write cheap: every write is a git commit
+    on the state ref.  That is why ``ScanDriver.run`` plans first and only takes a lease when
+    there is something to do — a scan with no pending event and no lost record performs **zero**
+    PUTs and leaves the document byte-identical (proved by a test that counts the PUTs).
+
+A *mutating* scan still writes leases; an idle one writes nothing
+    ``ScanDriver.run`` therefore plans first and returns before touching a lease when there is
+    nothing to do (see below).  When there is work, the two leases cost two acquires and two
+    releases on top of the content writes, which is the price of a write path that cannot be
+    double-run.
+
+A takeover needs a liveness answer, not just a clock
+    An expired lease *may* be reclaimed, but ``PROTOCOL.md`` §Claim requires checking whether the
+    owner is actually gone.  ``lease_reclaimer`` is that check: a callable that receives the
+    :class:`~upstream_sync.ledger.records.WriterLease` and answers "is this owner still alive?".
+    Configure it (a runner that knows its own run ids can answer it) and the ledger both
+    reclaims a *live-looking* lease whose owner is provably dead (immediate crash recovery, no
+    waiting for the TTL) and refuses to steal an expired lease whose owner is still alive.
+    A reclaimer that raises is treated as "alive" — fail closed.  With no reclaimer the expiry
+    itself is the only liveness signal, which is why every claim carries the lease fence: a
+    writer that was taken over cannot claim a task any more.
 """
 
 from __future__ import annotations
 
 import base64
 import copy
+import random
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -64,21 +86,26 @@ from .records import (
     BLOCKING_CURSOR_INTENT_STATES,
     INTENT_STATES,
     MAX_DOCUMENT_BYTES,
+    Claim,
     Cursor,
     ExecutorModeError,
     Intent,
     IntentStateError,
     LeaseConflictError,
+    LeaseFence,
     Record,
+    StaleFenceError,
     StoreCorruptionError,
     WriterLease,
     assert_public_document,
     canonical_json,
     cursor_digest,
     decide_begin_intent,
+    decide_claim_intent,
     decide_cursor_advance,
     decide_intent_transition,
     decide_lease,
+    decide_lease_renewal,
     decide_mark_created,
     decide_mark_verified,
     decide_record,
@@ -86,14 +113,17 @@ from .records import (
     new_lease_token,
     record_digest,
     utc_now,
+    validate_block_reason,
     validate_digest,
     validate_disposition,
     validate_event_id,
     validate_evidence,
+    validate_lease_fence,
     validate_mode,
+    validate_operator_note,
     validate_owner,
     validate_payload,
-    validate_reason,
+    validate_reason_detail,
     validate_ref,
     validate_repo,
     validate_scope,
@@ -110,8 +140,15 @@ from .records import (
 DOCUMENT_SCHEMA_VERSION = "1"
 #: CAS attempts before the write is reported as lost.
 DEFAULT_CAS_ATTEMPTS = 5
-#: Multiplier for the (injectable) delay between CAS attempts.
-DEFAULT_CAS_BACKOFF = 0.0
+#: First (injectable) delay between CAS attempts, in seconds.  Non-zero: a retry loop that never
+#: sleeps just re-reads the same stale replica three more times.
+DEFAULT_CAS_BACKOFF = 0.5
+#: Cap for the exponential CAS delay (seconds).
+DEFAULT_CAS_MAX_BACKOFF = 8.0
+#: Fraction of the CAS delay that is jittered away.
+DEFAULT_CAS_JITTER = 0.5
+#: How many BLOCKED resolutions the public audit list keeps (older entries fall off the end).
+MAX_RESOLUTIONS = 50
 #: Storage key separator; repo/ref/stream can never contain ``|``.
 KEY_SEPARATOR = "|"
 
@@ -134,6 +171,7 @@ _INTENT_FIELDS = frozenset(
         "verified_at",
         "body_digest",
         "reason",
+        "claimed_by",
     }
 )
 _RECORD_FIELDS = frozenset(
@@ -173,8 +211,10 @@ _TOP_LEVEL_FIELDS = frozenset(
         "intents",
         "records",
         "leases",
+        "resolutions",
     }
 )
+_RESOLUTION_FIELDS = frozenset({"task_id", "operator", "issue", "reason", "at"})
 
 
 class StateStore(Protocol):
@@ -215,7 +255,11 @@ class RemoteLedger(Ledger):
         sleep: Callable[[float], None] = time.sleep,
         cas_attempts: int = DEFAULT_CAS_ATTEMPTS,
         cas_backoff: float = DEFAULT_CAS_BACKOFF,
+        cas_max_backoff: float = DEFAULT_CAS_MAX_BACKOFF,
+        cas_jitter: float = DEFAULT_CAS_JITTER,
         max_document_bytes: int = MAX_DOCUMENT_BYTES,
+        lease_reclaimer: Callable[[WriterLease], bool] | None = None,
+        rand: Callable[[], float] = random.random,
     ) -> None:
         self._store = store
         self._state_repo = validate_repo(state_repo)
@@ -230,6 +274,22 @@ class RemoteLedger(Ledger):
         if cas_backoff < 0:
             raise ContractError("cas_backoff must not be negative", detail=repr(cas_backoff))
         if (
+            isinstance(cas_max_backoff, bool)
+            or not isinstance(cas_max_backoff, (int, float))
+            or cas_max_backoff < cas_backoff
+        ):
+            raise ContractError(
+                "cas_max_backoff must be a number >= cas_backoff", detail=repr(cas_max_backoff)
+            )
+        if (
+            isinstance(cas_jitter, bool)
+            or not isinstance(cas_jitter, (int, float))
+            or not 0 <= cas_jitter <= 1
+        ):
+            raise ContractError("cas_jitter must be between 0 and 1", detail=repr(cas_jitter))
+        if lease_reclaimer is not None and not callable(lease_reclaimer):
+            raise ContractError("lease_reclaimer must be callable or None")
+        if (
             isinstance(max_document_bytes, bool)
             or not isinstance(max_document_bytes, int)
             or max_document_bytes < 1024
@@ -237,7 +297,11 @@ class RemoteLedger(Ledger):
             raise ContractError("max_document_bytes must be an integer >= 1024")
         self._cas_attempts = cas_attempts
         self._cas_backoff = float(cas_backoff)
+        self._cas_max_backoff = float(cas_max_backoff)
+        self._cas_jitter = float(cas_jitter)
         self._max_document_bytes = max_document_bytes
+        self._lease_reclaimer = lease_reclaimer
+        self._rand = rand
 
     # -- introspection ----------------------------------------------------
     @property
@@ -275,6 +339,7 @@ class RemoteLedger(Ledger):
             "intents": {},
             "records": {},
             "leases": {},
+            "resolutions": [],
         }
 
     def _read_document(self) -> tuple[dict[str, Any], str | None]:
@@ -336,6 +401,12 @@ class RemoteLedger(Ledger):
         for section in ("cursors", "intents", "records", "leases"):
             if not isinstance(document.get(section), dict):
                 raise StoreCorruptionError(f"the remote ledger section {section!r} is not an object")
+        resolutions = document.get("resolutions", [])
+        if not isinstance(resolutions, list) or len(resolutions) > MAX_RESOLUTIONS:
+            raise StoreCorruptionError("the remote ledger resolutions audit is malformed")
+        for entry in resolutions:
+            if not isinstance(entry, dict) or set(entry) != _RESOLUTION_FIELDS:
+                raise StoreCorruptionError("malformed resolution entry")
         self._validate_entries(document)
         return document
 
@@ -403,7 +474,7 @@ class RemoteLedger(Ledger):
                         "the remote ledger replica did not catch up with our own write",
                         detail=f"{self._state_repo}@{self._ref}: {stale}",
                     ) from stale
-                self._sleep(self._cas_backoff * attempt)
+                self._wait(attempt)
                 continue
             if action == "noop":
                 return payload
@@ -425,7 +496,7 @@ class RemoteLedger(Ledger):
                 conflict = exc
                 if attempt == self._cas_attempts:
                     break
-                self._sleep(self._cas_backoff * attempt)
+                self._wait(attempt)
                 continue
             return payload
         raise StateError(
@@ -434,6 +505,27 @@ class RemoteLedger(Ledger):
                 f"{self._state_repo}@{self._ref}: {self._cas_attempts} attempts; last conflict: {conflict}"
             ),
         )
+
+    def backoff(self, attempt: int) -> float:
+        """Exponential, capped, jittered CAS delay for the ``attempt``-th retry (1-based)."""
+        if attempt < 1 or self._cas_backoff <= 0:
+            return 0.0
+        capped = min(self._cas_backoff * (2 ** (attempt - 1)), self._cas_max_backoff)
+        return capped * (1.0 - self._cas_jitter * min(max(self._rand(), 0.0), 1.0))
+
+    def _wait(self, attempt: int) -> None:
+        delay = self.backoff(attempt)
+        if delay > 0:
+            self._sleep(delay)
+
+    def _owner_is_alive(self, lease: WriterLease) -> bool:
+        """Ask the configured liveness source; a failing check counts as "alive" (fail closed)."""
+        if self._lease_reclaimer is None:
+            return True
+        try:
+            return bool(self._lease_reclaimer(lease))
+        except Exception:  # a broken liveness probe must never authorise a takeover
+            return True
 
     # -- entry mapping ----------------------------------------------------
     @staticmethod
@@ -497,6 +589,8 @@ class RemoteLedger(Ledger):
             verified_at=entry["verified_at"],
             body_digest=entry["body_digest"],
             reason=entry["reason"],
+            reason_detail=None,  # never published: it is human text (local store only)
+            claimed_by=entry["claimed_by"],
         )
 
     @staticmethod
@@ -518,6 +612,7 @@ class RemoteLedger(Ledger):
             "verified_at": intent.verified_at,
             "body_digest": intent.body_digest,
             "reason": intent.reason,
+            "claimed_by": intent.claimed_by,
         }
 
     @staticmethod
@@ -740,29 +835,41 @@ class RemoteLedger(Ledger):
         entry = document["intents"].get(task_id)
         return None if entry is None else self._intent_from_entry(task_id, entry)
 
-    def mark_intent_creating(self, task_id: str, *, attempt: int = 1) -> Intent:
+    def mark_intent_creating(
+        self,
+        task_id: str,
+        *,
+        attempt: int = 1,
+        fence: LeaseFence | None = None,
+    ) -> Claim:
         task_id = validate_task_id(task_id)
         if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
             raise ContractError("attempt must be a positive integer", detail=repr(attempt))
+        validate_lease_fence(fence)
 
         def apply(document: dict[str, Any]) -> tuple[str, Any]:
             entry = document["intents"].get(task_id)
             if entry is None:
                 raise IntentStateError("no intent is recorded for this task", detail=task_id)
             intent = self._intent_from_entry(task_id, entry)
-            decision = decide_intent_transition(intent, action="mark_creating", target_state="creating")
+            lease = None
+            if fence is not None:
+                lease_entry = document["leases"].get(fence.scope)
+                lease = None if lease_entry is None else self._lease_from_entry(fence.scope, lease_entry)
+            decision = decide_claim_intent(intent, fence=fence, lease=lease)
             if decision == "noop":
-                return "noop", intent
+                return "noop", Claim(applied=False, previous_state=intent.state, intent=intent)
             updated = replace(
                 intent,
                 state="creating",
                 attempts=max(intent.attempts, attempt),
+                claimed_by=fence.owner if fence is not None else None,
                 updated_at=utc_now(self._clock),
             )
             document["intents"][task_id] = self._intent_entry(updated)
-            return "write", updated
+            return "write", Claim(applied=True, previous_state=intent.state, intent=updated)
 
-        return self._mutate(apply, message=f"upstream-sync: mark intent creating {task_id}")
+        return self._mutate(apply, message=f"upstream-sync: claim intent {task_id}")
 
     def mark_intent_created(self, task_id: str, issue_number: int, issue_url: str | None = None) -> Intent:
         task_id = validate_task_id(task_id)
@@ -811,9 +918,11 @@ class RemoteLedger(Ledger):
 
         return self._mutate(apply, message=f"upstream-sync: verify intent {task_id}")
 
-    def abandon_intent(self, task_id: str, reason: str) -> Intent:
+    def abandon_intent(self, task_id: str, reason: str, *, detail: str | None = None) -> Intent:
         task_id = validate_task_id(task_id)
-        reason = validate_reason(reason)
+        reason = validate_block_reason(reason)
+        # ``detail`` is human text: it is deliberately *not* written to the public document.
+        validate_reason_detail(detail)
 
         def apply(document: dict[str, Any]) -> tuple[str, Any]:
             entry = document["intents"].get(task_id)
@@ -828,6 +937,49 @@ class RemoteLedger(Ledger):
             return "write", updated
 
         return self._mutate(apply, message=f"upstream-sync: block intent {task_id}")
+
+    def resolve_block(
+        self,
+        task_id: str,
+        *,
+        operator: str,
+        note: str,
+        evidence: int | None = None,
+    ) -> Intent:
+        task_id = validate_task_id(task_id)
+        operator = validate_owner(operator)
+        validate_operator_note(note)  # validated, then *not* published (audit note is local)
+        if evidence is not None and (
+            isinstance(evidence, bool) or not isinstance(evidence, int) or evidence < 1
+        ):
+            raise ContractError("evidence must be a positive issue number", detail=repr(evidence))
+
+        def apply(document: dict[str, Any]) -> tuple[str, Any]:
+            entry = document["intents"].get(task_id)
+            if entry is None:
+                raise IntentStateError("no intent is recorded for this task", detail=task_id)
+            intent = self._intent_from_entry(task_id, entry)
+            if intent.state != "abandoned":
+                raise IntentStateError(
+                    "only a BLOCKED intent can be resolved", detail=f"{task_id} is {intent.state}"
+                )
+            now = utc_now(self._clock)
+            updated = replace(intent, state="pending", reason=None, claimed_by=None, updated_at=now)
+            document["intents"][task_id] = self._intent_entry(updated)
+            audit = document.setdefault("resolutions", [])
+            audit.append(
+                {
+                    "task_id": task_id,
+                    "operator": operator,
+                    "issue": evidence,
+                    "reason": intent.reason,
+                    "at": now,
+                }
+            )
+            del audit[:-MAX_RESOLUTIONS]
+            return "write", updated
+
+        return self._mutate(apply, message=f"upstream-sync: resolve block {task_id}")
 
     def pending_intents(
         self,
@@ -1005,6 +1157,27 @@ class RemoteLedger(Ledger):
             existing = None if entry is None else self._lease_from_entry(scope, entry)
             moment = self.now()
             decision = decide_lease(existing, scope=scope, owner=owner, now=moment)
+            # PROTOCOL.md §Claim: a takeover has to check liveness, not only a clock.
+            if (
+                decision == "held"
+                and existing is not None
+                and existing.owner != owner
+                and not self._owner_is_alive(existing)
+            ):
+                decision = "takeover"
+            if (
+                decision == "takeover"
+                and existing is not None
+                and self._lease_reclaimer is not None
+                and self._owner_is_alive(existing)
+            ):
+                raise LeaseConflictError(
+                    "the previous lease looks expired but its owner is still alive",
+                    detail=(
+                        f"{scope}: owner {existing.owner!r} (expires {existing.expires_at}) "
+                        "reported alive by the liveness check; refusing to steal the lease"
+                    ),
+                )
             if decision == "held":
                 assert existing is not None
                 raise LeaseConflictError(
@@ -1057,6 +1230,50 @@ class RemoteLedger(Ledger):
                 message=f"upstream-sync: release writer lease {handle.scope}",
                 bump_revision=False,
             )
+        )
+
+    def renew_writer(
+        self, handle: WriterLeaseHandle, *, lease_seconds: int | float = DEFAULT_LEASE_SECONDS
+    ) -> WriterLease:
+        if not isinstance(handle, WriterLeaseHandle):
+            raise ContractError("renew_writer expects a WriterLeaseHandle")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or lease_seconds <= 0
+        ):
+            raise ContractError("lease_seconds must be a positive number", detail=repr(lease_seconds))
+
+        def apply(document: dict[str, Any]) -> tuple[str, Any]:
+            entry = document["leases"].get(handle.scope)
+            if entry is None:
+                raise StaleFenceError(
+                    "cannot renew a lease that no longer exists",
+                    detail=f"{handle.scope}: fence {handle.fence[:8]}…",
+                )
+            stored = self._lease_from_entry(handle.scope, entry)
+            moment = self.now()
+            decide_lease_renewal(
+                stored,
+                fence=LeaseFence.of(stored),
+                scope=handle.scope,
+                owner=handle.owner,
+                now=moment,
+            )
+            if stored.fence != handle.fence:
+                raise StaleFenceError(
+                    "cannot renew a lease this writer no longer holds",
+                    detail=f"{handle.scope}: fence {handle.fence[:8]}…",
+                )
+            renewed = replace(stored, expires_at=utc_now(lambda: moment + float(lease_seconds)))
+            document["leases"][handle.scope] = self._lease_entry(renewed)
+            document["lease_epoch"] = int(document.get("lease_epoch", 0)) + 1
+            return "write", renewed
+
+        return self._mutate(
+            apply,
+            message=f"upstream-sync: renew writer lease {handle.scope}",
+            bump_revision=False,
         )
 
 

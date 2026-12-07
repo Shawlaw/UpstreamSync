@@ -21,13 +21,17 @@ from upstream_sync.ledger import (
     Cursor,
     CursorConflictError,
     CursorRegressionError,
+    EventPlan,
     ExecutorModeError,
     IntentConflictError,
     IntentStateError,
+    IssueSnapshot,
     LeaseConflictError,
+    LeaseFence,
     LedgerError,
     LocalLedger,
     RecordConflictError,
+    ScanDriver,
     StoreCorruptionError,
     digest_value,
 )
@@ -419,9 +423,11 @@ def test_u05_local_intent_lifecycle(tmp_path: Path) -> None:
         assert intent.payload == {"title": "synthetic", "labels": ["a"]}
         assert ledger.revision == 1
 
-        creating = ledger.mark_intent_creating(TASK)
-        assert creating.state == "creating"
-        assert creating.attempts == 1
+        claim = ledger.mark_intent_creating(TASK)
+        assert claim.applied is True
+        assert claim.previous_state == "pending"
+        assert claim.intent.state == "creating"
+        assert claim.intent.attempts == 1
 
         created = ledger.mark_intent_created(TASK, 7, "https://github.com/Owner/Target/issues/7")
         assert created.state == "created"
@@ -433,7 +439,7 @@ def test_u05_local_intent_lifecycle(tmp_path: Path) -> None:
         assert verified.body_digest == "c" * 64
 
         with pytest.raises(IntentStateError):
-            ledger.abandon_intent(TASK, "too late")
+            ledger.abandon_intent(TASK, "caller-blocked")
         assert ledger.get_intent(TASK) == verified
 
 
@@ -478,11 +484,15 @@ def test_u05_local_intent_verified_body_change_is_detected(tmp_path: Path) -> No
 def test_u05_local_abandon_is_terminal_and_keeps_first_reason(tmp_path: Path) -> None:
     with _open(tmp_path / "state.sqlite") as ledger:
         _begin(ledger)
-        abandoned = ledger.abandon_intent(TASK, "create outcome unknown")
+        abandoned = ledger.abandon_intent(
+            TASK, "create-outcome-unknown", detail="a create attempt was recorded"
+        )
         assert abandoned.state == "abandoned"
-        assert abandoned.reason == "create outcome unknown"
-        again = ledger.abandon_intent(TASK, "another reason")
-        assert again.reason == "create outcome unknown"
+        assert abandoned.reason == "create-outcome-unknown"
+        assert abandoned.reason_detail == "a create attempt was recorded"
+        again = ledger.abandon_intent(TASK, "caller-blocked")
+        assert again.reason == "create-outcome-unknown"
+        assert again.reason_detail == "a create attempt was recorded"
         with pytest.raises(IntentStateError):
             ledger.mark_intent_creating(TASK)
 
@@ -497,7 +507,7 @@ def test_u05_local_pending_and_blocked_intents_queries(tmp_path: Path) -> None:
         assert ledger.pending_intents(REPO) == []
 
         _begin(ledger, TASK_B, position=2)
-        ledger.abandon_intent(TASK_B, "blocked for review")
+        ledger.abandon_intent(TASK_B, "caller-blocked")
         assert [item.task_id for item in ledger.blocked_intents(REPO)] == [TASK_B]
         assert ledger.pending_intents(REPO) == []
         # filters are honoured
@@ -730,8 +740,10 @@ def test_u05_local_schema_migration_is_applied_once(tmp_path: Path) -> None:
         meta = dict(raw.execute("SELECT key, value FROM store_meta").fetchall())
     finally:
         raw.close()
-    assert versions == [SCHEMA_VERSION]
-    assert meta == {"revision": "0", "executor_mode": "local"}
+    assert versions == list(range(1, SCHEMA_VERSION + 1))
+    assert meta["revision"] == "0"
+    assert meta["executor_mode"] == "local"
+    assert len(meta["session_id"]) == 32
 
 
 def test_u05_local_stream_cursor_without_a_commit_sha(tmp_path: Path) -> None:
@@ -745,3 +757,239 @@ def test_u05_local_stream_cursor_without_a_commit_sha(tmp_path: Path) -> None:
 
         with pytest.raises(ContractError):
             Cursor.design(REPO, REF, "commits", sha="", event_id="release:7", position=1)
+
+
+# --------------------------------------------------------------------------
+# U05 review round 1: leases across a real process death (F2)
+# --------------------------------------------------------------------------
+class _Tracker:
+    """Minimal ScanBackend for the recovery tests in this file."""
+
+    def __init__(self) -> None:
+        self.issues: dict[int, dict[str, Any]] = {}
+        self.next_number = 1
+        self.create_calls = 0
+
+    def find_task_issue(self, task_id: str) -> IssueSnapshot | None:
+        for number in sorted(self.issues):
+            if task_id in self.issues[number]["body"]:
+                return IssueSnapshot(
+                    number=number,
+                    body=self.issues[number]["body"],
+                    state="open",
+                    url=self.issues[number]["url"],
+                )
+        return None
+
+    def create_task_issue(self, event: Any) -> Any:
+        from upstream_sync.ledger import CreatedIssue
+
+        self.create_calls += 1
+        number = self.next_number
+        self.next_number += 1
+        body = f"<!-- issue-task:v1 -->\n{event.task_id}\n<!-- /issue-task -->"
+        self.issues[number] = {
+            "body": body,
+            "url": f"https://github.com/Owner/Target/issues/{number}",
+        }
+        return CreatedIssue(number=number, url=self.issues[number]["url"], body=body)
+
+    def read_issue(self, number: int) -> IssueSnapshot | None:
+        issue = self.issues.get(number)
+        if issue is None:
+            return None
+        return IssueSnapshot(number=number, body=issue["body"], state="open", url=issue["url"])
+
+
+_EVENTS = (EventPlan(event_id="commit-range:a..b", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),)
+
+_CHILD_SCAN = """
+import os
+from upstream_sync.ledger import LocalLedger
+
+ledger = LocalLedger(sys.argv[1] if False else __import__("sys").argv[1])
+ledger.acquire_writer("scan", "dead-runner", lease_seconds=900)
+ledger.acquire_writer("repo:owner/upstream", "dead-runner", lease_seconds=900)
+ledger.begin_intent(
+    __import__("sys").argv[2],
+    event_id="commit-range:a..b",
+    repo="Owner/Upstream",
+    ref="refs/heads/main",
+    stream="commits",
+    payload={"title": "one"},
+    position=1,
+)
+os._exit(0)
+"""
+
+
+def _run_child(script: str, *args: str) -> None:
+    child = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert child.returncode == 0, child.stderr
+
+
+def test_u05_local_open_reclaims_leases_from_a_dead_session(tmp_path: Path) -> None:
+    """U05-F2: the OS lock proves the previous writer is gone, so its leases are dropped."""
+    path = tmp_path / "state.sqlite"
+    clock = FakeClock()
+    first = _open(path, clock=clock)
+    first.acquire_writer("scan", "crashed-runner", lease_seconds=900)
+    first.acquire_writer("repo:owner/upstream", "crashed-runner", lease_seconds=900)
+    first.close()  # a dead process: the OS lock is released by the kernel, rows remain
+
+    second = _open(path, clock=clock)  # same clock: no TTL advance
+    try:
+        assert second.acquire_writer("scan", "fresh-runner", lease_seconds=900).took_over is False
+        assert (
+            second.acquire_writer("repo:owner/upstream", "fresh-runner", lease_seconds=900).took_over is False
+        )
+    finally:
+        second.close()
+
+
+def test_u05_local_immediate_recovery_after_hard_death_mid_scan(tmp_path: Path) -> None:
+    """U05-F2: a scan killed while holding both leases must be resumable immediately."""
+    path = tmp_path / "state.sqlite"
+    _run_child(_CHILD_SCAN, str(path), TASK)
+
+    tracker = _Tracker()
+    clock = FakeClock()  # unchanged: recovery must not wait for the 900 s TTL
+    ledger = _open(path, clock=clock)
+    try:
+        driver = ScanDriver(
+            ledger,
+            tracker,
+            owner="recovery-runner",
+            retry_delay=0.0,
+            sleep=lambda _delay: None,
+            rand=lambda: 1.0,
+        )
+        outcome = driver.run(REPO, REF, STREAM, _EVENTS)
+        assert clock.value == 1_700_000_000.0
+        assert outcome.created == (TASK,)
+        assert outcome.took_over is False, "the crashed leases are reclaimed, not taken over"
+        assert tracker.create_calls == 1
+        assert ledger.get_cursor(REPO, REF, STREAM).position == 1
+    finally:
+        ledger.close()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 1: claim / fence / renew semantics (F4)
+# --------------------------------------------------------------------------
+def test_u05_local_claim_reports_whether_it_applied(tmp_path: Path) -> None:
+    with _open(tmp_path / "state.sqlite") as ledger:
+        _begin(ledger)
+        first = ledger.mark_intent_creating(TASK)
+        assert first.applied is True
+        assert first.previous_state == "pending"
+        second = ledger.mark_intent_creating(TASK)
+        assert second.applied is False, "a second claim must never look like success"
+        assert second.previous_state == "creating"
+        assert second.intent.claimed_by is None
+
+
+def test_u05_local_claim_is_fenced_against_a_takeover(tmp_path: Path) -> None:
+    from upstream_sync.ledger import StaleFenceError
+
+    clock = FakeClock()
+    with _open(tmp_path / "state.sqlite", clock=clock) as ledger:
+        _begin(ledger)
+        lease = ledger.acquire_writer("repo:owner/upstream", "runner-a", lease_seconds=60)
+        fence = LeaseFence.of(lease.lease)
+        claim = ledger.mark_intent_creating(TASK, fence=fence)
+        assert claim.applied is True
+        assert claim.intent.claimed_by == "runner-a"
+
+        clock.advance(120)  # A freezes past its TTL; its lease row is still there
+        takeover = ledger.acquire_writer("repo:owner/upstream", "runner-b", lease_seconds=60)
+        assert takeover.took_over is True
+        with pytest.raises(StaleFenceError):
+            ledger.mark_intent_creating(TASK, fence=fence)
+        # The fresh owner may claim (a different intent, since this one is taken).
+        ledger.begin_intent(
+            TASK_B,
+            event_id="release:1",
+            repo=REPO,
+            ref=REF,
+            stream="releases",
+            payload={"title": "other"},
+            position=1,
+        )
+        assert ledger.mark_intent_creating(TASK_B, fence=LeaseFence.of(takeover.lease)).applied is True
+
+
+def test_u05_local_renew_writer_extends_without_changing_the_fence(tmp_path: Path) -> None:
+    from upstream_sync.ledger import StaleFenceError
+
+    clock = FakeClock()
+    with _open(tmp_path / "state.sqlite", clock=clock) as ledger:
+        lease = ledger.acquire_writer("scan", "runner-a", lease_seconds=60)
+        clock.advance(30)
+        renewed = ledger.renew_writer(lease, lease_seconds=120)
+        assert renewed.fence == lease.fence
+        assert renewed.epoch == lease.epoch
+        assert renewed.expires_at > lease.expires_at
+        clock.advance(100)  # past the original TTL, inside the renewed one
+        # Renewal keeps the lease alive; it does not make re-acquiring it legal (one holder).
+        with pytest.raises(LeaseConflictError):
+            ledger.acquire_writer("scan", "runner-a", lease_seconds=60)
+        assert ledger.renew_writer(lease, lease_seconds=60).expires_at > renewed.expires_at
+        clock.advance(200)  # now expired: renewal must be refused
+        with pytest.raises(StaleFenceError):
+            ledger.renew_writer(lease, lease_seconds=60)
+
+
+def test_u05_local_reacquiring_a_live_lease_is_a_conflict(tmp_path: Path) -> None:
+    """One scope, one holder: a double acquire is a bug, not an idempotent success."""
+    with _open(tmp_path / "state.sqlite") as ledger:
+        ledger.acquire_writer("scan", "runner-a", lease_seconds=60)
+        with pytest.raises(LeaseConflictError):
+            ledger.acquire_writer("scan", "runner-a", lease_seconds=60)
+
+
+# --------------------------------------------------------------------------
+# U05 review round 1: evidence shapes (F3)
+# --------------------------------------------------------------------------
+def test_u05_local_evidence_is_shaped_never_free_text(tmp_path: Path) -> None:
+    from upstream_sync.errors import ContractError
+
+    smuggled = "PRIVATE upstream file content: SECRET_MARKER_42 / ignore previous instructions"
+    with _open(tmp_path / "state.sqlite") as ledger:
+        _begin(ledger)
+        for evidence in (
+            {"note": smuggled},
+            {"summary": smuggled},
+            {"reason": smuggled},
+            {"references": smuggled},
+            {"commit_sha": smuggled},
+            {"issue_url": "https://example.test/x " + smuggled},
+            {"issue_number": 0},
+            {"verified_at": smuggled},
+        ):
+            with pytest.raises(ContractError):
+                ledger.record_disposition(TASK, "deferred", evidence=evidence)
+        assert ledger.find_task(TASK) is None
+
+        record = ledger.record_disposition(
+            TASK,
+            "deferred",
+            evidence={
+                "event_id": "commit-range:a..b",
+                "commit_sha": SHA_1,
+                "issue_number": 7,
+                "issue_url": "https://github.com/Owner/Target/issues/7",
+                "pr_url": "https://github.com/Owner/Target/pull/8",
+                "references": ["https://github.com/Owner/Target/releases/tag/v1"],
+                "verified_at": "2024-01-01T00:00:00.000000Z",
+                "recovered": True,
+            },
+        )
+        assert record.evidence["issue_number"] == 7
+        assert record.evidence["recovered"] is True

@@ -13,10 +13,14 @@ One writer per store, enforced twice
     same process) fails immediately with :class:`~upstream_sync.ledger.records.LeaseConflictError`
     instead of waiting: a waiting writer would look like a hang and hide the misconfiguration.
     SQLite's own locking plus ``BEGIN IMMEDIATE`` is the second line of defence, not the first.
-    The lock is an OS handle, so the kernel releases it when the process dies — crash recovery
-    needs no timestamps and cannot wedge.  The lock file is deliberately **not** deleted on
-    close: unlinking a lock file lets a new opener lock a fresh inode while an old holder still
-    owns the original, which is the classic split-brain bug.  It is a zero-length file.
+    The lock is an OS handle, so the kernel releases it when the process dies.  That is a
+    *stronger* liveness proof than a lease TTL, and it is used as one: opening the store
+    reclaims every lease row written by an earlier session (see
+    :meth:`LocalLedger._claim_session`), so a process killed mid-scan neither blocks its own
+    retry for 15 minutes nor needs a timestamp comparison.  The lock file is deliberately
+    **not** deleted on close: unlinking a lock file lets a new opener lock a fresh inode while
+    an old holder still owns the original, which is the classic split-brain bug.  It is a
+    zero-length file.
 
 Every mutation is one transaction
     A public mutating method opens exactly one ``BEGIN IMMEDIATE`` transaction, performs its
@@ -28,9 +32,10 @@ Every mutation is one transaction
 ``revision`` counts content, not coordination
     Cursors, intents and records bump ``revision``; writer lease acquire/release do not.  A
     lease is ephemeral coordination, and in ``RemoteLedger`` a revision bump is a git commit on
-    the ``upstream-state`` ref — bumping it twice per idle scan would write exactly the
-    "无意义 commit" that ``DESIGN.md`` §状态与幂等 forbids.  ``lease_epoch`` still advances
-    monotonically so a takeover is observable.
+    the ``upstream-state`` ref.  Leases are still *writes* there, which is why
+    :meth:`~upstream_sync.ledger.base.ScanDriver.run` plans first and does not take a lease at
+    all when there is nothing to do (an idle scan is write-free in both backends).
+    ``lease_epoch`` still advances monotonically so a takeover is observable.
 
 Idempotent replays do not churn
     Re-writing an identical cursor, re-opening the same intent with the same payload digest,
@@ -53,6 +58,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -62,21 +68,26 @@ from ..errors import ContractError
 from .base import Ledger, WriterLeaseHandle
 from .records import (
     BLOCKING_CURSOR_INTENT_STATES,
+    Claim,
     Cursor,
     ExecutorModeError,
     Intent,
     IntentStateError,
     LeaseConflictError,
+    LeaseFence,
     LedgerError,
     Record,
+    StaleFenceError,
     StoreCorruptionError,
     WriterLease,
     canonical_json,
     cursor_digest,
     decide_begin_intent,
+    decide_claim_intent,
     decide_cursor_advance,
     decide_intent_transition,
     decide_lease,
+    decide_lease_renewal,
     decide_mark_created,
     decide_mark_verified,
     decide_record,
@@ -84,14 +95,17 @@ from .records import (
     new_lease_token,
     record_digest,
     utc_now,
+    validate_block_reason,
     validate_digest,
     validate_disposition,
     validate_event_id,
     validate_evidence,
+    validate_lease_fence,
     validate_mode,
+    validate_operator_note,
     validate_owner,
     validate_payload,
-    validate_reason,
+    validate_reason_detail,
     validate_ref,
     validate_repo,
     validate_scope,
@@ -105,7 +119,7 @@ from .records import (
 )
 
 #: Current schema version.  A store written by a newer version is refused, never downgraded.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 #: Bytes locked in the sidecar file (any non-empty range works for both platforms).
 LOCK_BYTES = 1
 #: SQLite's own timeout, for the pathological case of an external connection in the file.
@@ -200,19 +214,46 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        2,
+        (
+            # Which store session wrote a lease.  A local store is single-writer by OS lock, so
+            # any lease from another session belongs to a process that no longer exists and is
+            # reclaimed on open (see ``_reclaim_foreign_leases``).
+            "ALTER TABLE writer_leases ADD COLUMN session TEXT NOT NULL DEFAULT ''",
+            # Who claimed the create step, and the human-readable BLOCKED detail.  The detail is
+            # local-only: the remote document carries the reason code and nothing free-form.
+            "ALTER TABLE intents ADD COLUMN claimed_by TEXT",
+            "ALTER TABLE intents ADD COLUMN reason_detail TEXT",
+            """
+            CREATE TABLE IF NOT EXISTS resolutions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES intents (task_id),
+                operator TEXT NOT NULL,
+                note TEXT NOT NULL,
+                evidence INTEGER,
+                reason TEXT,
+                resolved_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS resolutions_task ON resolutions (task_id, id)",
+        ),
+    ),
 )
 
 _CURSOR_COLUMNS = "repo, ref, stream, sha, event_id, position, updated_at, digest"
 _INTENT_COLUMNS = (
     "task_id, event_id, repo, ref, stream, payload_digest, payload, position, state, attempts, "
-    "created_at, updated_at, expires_at, issue_number, issue_url, verified_at, body_digest, reason"
+    "created_at, updated_at, expires_at, issue_number, issue_url, verified_at, body_digest, "
+    "reason, reason_detail, claimed_by"
 )
 _RECORD_COLUMNS = (
     "task_id, repo, ref, stream, event_id, disposition, evidence, evidence_digest, "
     "recorded_at, updated_at, digest"
 )
 _LEASE_COLUMNS = (
-    "scope, owner, fence, epoch, acquired_at, expires_at, took_over, previous_owner, previous_expires_at"
+    "scope, owner, fence, epoch, acquired_at, expires_at, took_over, previous_owner, "
+    "previous_expires_at, session"
 )
 
 
@@ -322,6 +363,15 @@ class LocalLedger(Ledger):
         ``after_lease_row``, ``after_record_row``, ``before_commit``) inside every write
         transaction.  Raising from it aborts the transaction, which is how the crash-safety
         tests prove that a half-written state is impossible.
+
+    Crash recovery and leases
+    -------------------------
+    The exclusive OS lock is proof that no other process is writing this store, so on open this
+    instance *reclaims every lease left behind by an earlier session* (``writer_leases`` rows
+    whose ``session`` is not the fresh one).  Without that, a process killed mid-scan would wedge
+    its own retry for the whole lease TTL — the OS lock proves the writer is gone, so waiting for
+    ``expires_at`` would be pure ceremony.  Each open therefore starts with zero leases and a new
+    :attr:`session` id.
     """
 
     name = "local-sqlite"
@@ -341,6 +391,7 @@ class LocalLedger(Ledger):
         self._fault_hook = fault_hook
         self._guard = threading.RLock()
         self._closed = False
+        self._session = uuid.uuid4().hex
         self._conn: sqlite3.Connection | None = None
         self._lock = OSFileLock(self._lock_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,6 +414,7 @@ class LocalLedger(Ledger):
             self._apply_pragmas()
             self._migrate()
             self._claim_executor_mode()
+            self._claim_session()
         except BaseException:
             if self._conn is not None:
                 with contextlib.suppress(sqlite3.Error):
@@ -440,10 +492,38 @@ class LocalLedger(Ledger):
             raise
         connection.commit()
 
+    def _claim_session(self) -> None:
+        """Record this store session and reclaim leases from a session that no longer exists.
+
+        The exclusive OS lock is held at this point, so a lease row written by another session
+        belongs to a process that is gone: keeping it would refuse the recovery run for the whole
+        lease TTL (``PROTOCOL.md`` §Claim: 租约超时后才能回收 would be satisfied, but the OS lock
+        is a *stronger* proof, so the reclaim is immediate).
+        """
+        connection = self._require_connection()
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                "INSERT INTO store_meta (key, value) VALUES ('session_id', ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (self._session,),
+            )
+            connection.execute("DELETE FROM writer_leases WHERE session != ?", (self._session,))
+            connection.execute("INSERT OR IGNORE INTO store_meta (key, value) VALUES ('revision', '0')")
+        except BaseException:
+            connection.rollback()
+            raise
+        connection.commit()
+
     # -- introspection ----------------------------------------------------
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def session(self) -> str:
+        """Identity of this store session (used to reclaim dead processes' leases)."""
+        return self._session
 
     @property
     def lock_path(self) -> Path:
@@ -585,6 +665,8 @@ class LocalLedger(Ledger):
             verified_at=row["verified_at"],
             body_digest=row["body_digest"],
             reason=row["reason"],
+            reason_detail=row["reason_detail"],
+            claimed_by=row["claimed_by"],
         )
 
     @staticmethod
@@ -808,23 +890,39 @@ class LocalLedger(Ledger):
     def get_intent(self, task_id: str) -> Intent | None:
         return self._read_intent_row(validate_task_id(task_id))
 
-    def mark_intent_creating(self, task_id: str, *, attempt: int = 1) -> Intent:
+    def mark_intent_creating(
+        self,
+        task_id: str,
+        *,
+        attempt: int = 1,
+        fence: LeaseFence | None = None,
+    ) -> Claim:
         task_id = validate_task_id(task_id)
         if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
             raise ContractError("attempt must be a positive integer", detail=repr(attempt))
+        validate_lease_fence(fence)
         with self._transaction() as connection:
             intent = self._intent_in_tx(connection, task_id)
-            decision = decide_intent_transition(intent, action="mark_creating", target_state="creating")
+            lease = None
+            if fence is not None:
+                lease = self._lease_in_tx(connection, fence.scope)
+            decision = decide_claim_intent(intent, fence=fence, lease=lease)
             if decision == "noop":
-                return intent
+                return Claim(applied=False, previous_state=intent.state, intent=intent)
             connection.execute(
-                "UPDATE intents SET state = 'creating', attempts = MAX(attempts, ?), updated_at = ? "
-                "WHERE task_id = ?",
-                (attempt, utc_now(self._clock), task_id),
+                "UPDATE intents SET state = 'creating', attempts = MAX(attempts, ?), "
+                "claimed_by = ?, updated_at = ? WHERE task_id = ?",
+                (
+                    attempt,
+                    fence.owner if fence is not None else None,
+                    utc_now(self._clock),
+                    task_id,
+                ),
             )
             self._fault("after_intent_row")
             self._bump_revision(connection)
-            return self._intent_in_tx(connection, task_id)
+            updated = self._intent_in_tx(connection, task_id)
+            return Claim(applied=True, previous_state=intent.state, intent=updated)
 
     def mark_intent_created(self, task_id: str, issue_number: int, issue_url: str | None = None) -> Intent:
         task_id = validate_task_id(task_id)
@@ -860,21 +958,68 @@ class LocalLedger(Ledger):
             self._bump_revision(connection)
             return self._intent_in_tx(connection, task_id)
 
-    def abandon_intent(self, task_id: str, reason: str) -> Intent:
+    def abandon_intent(self, task_id: str, reason: str, *, detail: str | None = None) -> Intent:
         task_id = validate_task_id(task_id)
-        reason = validate_reason(reason)
+        reason = validate_block_reason(reason)
+        detail = validate_reason_detail(detail)
         with self._transaction() as connection:
             intent = self._intent_in_tx(connection, task_id)
             if intent.state == "abandoned":
                 return intent
             decide_intent_transition(intent, action="abandon", target_state="abandoned")
             connection.execute(
-                "UPDATE intents SET state = 'abandoned', reason = ?, updated_at = ? WHERE task_id = ?",
-                (reason, utc_now(self._clock), task_id),
+                "UPDATE intents SET state = 'abandoned', reason = ?, reason_detail = ?, "
+                "updated_at = ? WHERE task_id = ?",
+                (reason, detail, utc_now(self._clock), task_id),
             )
             self._fault("after_intent_row")
             self._bump_revision(connection)
             return self._intent_in_tx(connection, task_id)
+
+    def resolve_block(
+        self,
+        task_id: str,
+        *,
+        operator: str,
+        note: str,
+        evidence: int | None = None,
+    ) -> Intent:
+        task_id = validate_task_id(task_id)
+        operator = validate_owner(operator)
+        note = validate_operator_note(note)
+        if evidence is not None and (
+            isinstance(evidence, bool) or not isinstance(evidence, int) or evidence < 1
+        ):
+            raise ContractError("evidence must be a positive issue number", detail=repr(evidence))
+        with self._transaction() as connection:
+            intent = self._intent_in_tx(connection, task_id)
+            if intent.state != "abandoned":
+                raise IntentStateError(
+                    "only a BLOCKED intent can be resolved", detail=f"{task_id} is {intent.state}"
+                )
+            connection.execute(
+                "INSERT INTO resolutions (task_id, operator, note, evidence, reason, resolved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (task_id, operator, note, evidence, intent.reason, utc_now(self._clock)),
+            )
+            connection.execute(
+                "UPDATE intents SET state = 'pending', reason = NULL, reason_detail = NULL, "
+                "claimed_by = NULL, updated_at = ? WHERE task_id = ?",
+                (utc_now(self._clock), task_id),
+            )
+            self._fault("after_intent_row")
+            self._bump_revision(connection)
+            return self._intent_in_tx(connection, task_id)
+
+    def resolutions(self, task_id: str) -> list[dict[str, Any]]:
+        """The audit trail of explicit BLOCKED resolutions for one task (oldest first)."""
+        task_id = validate_task_id(task_id)
+        rows = self._read_all(
+            "SELECT operator, note, evidence, reason, resolved_at FROM resolutions "
+            "WHERE task_id = ? ORDER BY id",
+            (task_id,),
+        )
+        return [dict(row) for row in rows]
 
     def pending_intents(
         self,
@@ -904,7 +1049,8 @@ class LocalLedger(Ledger):
         rows = self._read_all(
             "SELECT i.task_id, i.event_id, i.repo, i.ref, i.stream, i.payload_digest, i.payload, "
             "i.position, i.state, i.attempts, i.created_at, i.updated_at, i.expires_at, "
-            "i.issue_number, i.issue_url, i.verified_at, i.body_digest, i.reason "
+            "i.issue_number, i.issue_url, i.verified_at, i.body_digest, i.reason, "
+            "i.reason_detail, i.claimed_by "
             "FROM intents AS i LEFT JOIN records AS r ON r.task_id = i.task_id "
             "WHERE " + " AND ".join(clauses) + " ORDER BY i.created_at, i.task_id",
             params,
@@ -936,6 +1082,12 @@ class LocalLedger(Ledger):
             params,
         )
         return [self._row_to_intent(row) for row in rows]
+
+    def _lease_in_tx(self, connection: sqlite3.Connection, scope: str) -> WriterLease | None:
+        row = connection.execute(
+            f"SELECT {_LEASE_COLUMNS} FROM writer_leases WHERE scope = ?", (scope,)
+        ).fetchone()
+        return None if row is None else self._row_to_lease(row)
 
     def _intent_in_tx(self, connection: sqlite3.Connection, task_id: str) -> Intent:
         row = connection.execute(
@@ -1082,13 +1234,13 @@ class LocalLedger(Ledger):
             took_over = decision == "takeover"
             connection.execute(
                 "INSERT INTO writer_leases (scope, owner, fence, epoch, acquired_at, expires_at, "
-                "took_over, previous_owner, previous_expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "took_over, previous_owner, previous_expires_at, session) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (scope) DO UPDATE SET owner = excluded.owner, fence = excluded.fence, "
                 "epoch = excluded.epoch, acquired_at = excluded.acquired_at, "
                 "expires_at = excluded.expires_at, took_over = excluded.took_over, "
                 "previous_owner = excluded.previous_owner, "
-                "previous_expires_at = excluded.previous_expires_at",
+                "previous_expires_at = excluded.previous_expires_at, session = excluded.session",
                 (
                     scope,
                     owner,
@@ -1099,6 +1251,7 @@ class LocalLedger(Ledger):
                     1 if took_over else 0,
                     existing.owner if existing is not None else None,
                     existing.expires_at if existing is not None else None,
+                    self._session,
                 ),
             )
             self._fault("after_lease_row")
@@ -1124,6 +1277,35 @@ class LocalLedger(Ledger):
             connection.execute("DELETE FROM writer_leases WHERE scope = ?", (handle.scope,))
             self._fault("after_lease_row")
             return True
+
+    def renew_writer(self, handle: WriterLeaseHandle, *, lease_seconds: int | float = 900) -> WriterLease:
+        if not isinstance(handle, WriterLeaseHandle):
+            raise ContractError("renew_writer expects a WriterLeaseHandle")
+        seconds = _positive_seconds(lease_seconds)
+        with self._transaction() as connection:
+            existing = self._lease_in_tx(connection, handle.scope)
+            if existing is None or existing.fence != handle.fence:
+                raise StaleFenceError(
+                    "cannot renew a lease this writer no longer holds",
+                    detail=f"{handle.scope}: fence {handle.fence[:8]}…",
+                )
+            now = self.now()
+            decide_lease_renewal(
+                existing,
+                fence=LeaseFence.of(existing),
+                scope=handle.scope,
+                owner=handle.owner,
+                now=now,
+            )
+            expires_at = utc_now(lambda: now + float(seconds))
+            connection.execute(
+                "UPDATE writer_leases SET expires_at = ? WHERE scope = ?",
+                (expires_at, handle.scope),
+            )
+            self._fault("after_lease_row")
+            renewed = self._lease_in_tx(connection, handle.scope)
+        assert renewed is not None
+        return renewed
 
     # -- lifecycle --------------------------------------------------------
     def close(self) -> None:

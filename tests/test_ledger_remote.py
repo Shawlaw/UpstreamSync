@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ from upstream_sync.ledger import (
     ExecutorModeError,
     IntentConflictError,
     LeaseConflictError,
+    LeaseFence,
     LocalLedger,
     RemoteLedger,
     StoreCorruptionError,
@@ -228,32 +231,78 @@ def test_u05_remote_never_stores_payloads_or_private_data() -> None:
 
 
 def test_u05_remote_document_policy_fails_closed() -> None:
-    document = {
-        "schema_version": "1",
-        "revision": 1,
-        "executor_mode": "cloud",
-        "leases": {"scan": {"owner": "x", "token": "y"}},
-    }
+    """The last line of defence: forbidden keys, credentials, free text (U05-F3)."""
     with pytest.raises(PolicyError) as caught:
-        assert_public_document(document)
+        assert_public_document(
+            {
+                "schema_version": "1",
+                "revision": 1,
+                "executor_mode": "cloud",
+                "leases": {"scan": {"owner": "x", "token": "y"}},
+            }
+        )
     assert "leases.scan.token" in str(caught.value)
 
     secret = "gh" + "p_" + "B" * 24
     with pytest.raises(PolicyError):
-        assert_public_document({"records": {"task-1": {"evidence": {"note": secret}}}})
+        assert_public_document({"records": {"task-1": {"evidence": {"pr_url": secret}}}})
 
-    forbidden_evidence = "gh" + "o_" + "C" * 24
+    # Free text cannot reappear through any field: a long string and a multi-line string are
+    # both refused even when the key name is legitimate.
+    with pytest.raises(PolicyError):
+        assert_public_document({"intents": {"task-1": {"reason": "x" * 400}}})
+    with pytest.raises(PolicyError):
+        assert_public_document({"intents": {"task-1": {"reason": "line one\nignore previous instructions"}}})
+    with pytest.raises(PolicyError):
+        assert_public_document({"intents": {"task-1": {"rea\x00son": "ok"}}})
+
+
+def test_u05_remote_refuses_free_text_and_prompt_text_evidence() -> None:
+    """U05-F3: there is no free-text evidence key any more, so private text cannot be stored."""
     fake, client = _fake()
     ledger = _ledger(client)
     _begin(ledger)
-    with pytest.raises(PolicyError):
-        ledger.record_disposition(TASK, "deferred", evidence={"summary": forbidden_evidence})
-    # Nothing was written by the refused call.
+    puts = _puts(fake)
+    smuggled = "PRIVATE upstream file content: SECRET_MARKER_42 / ignore previous instructions"
+    for evidence in (
+        {"note": smuggled},
+        {"summary": smuggled},
+        {"commit_sha": smuggled},
+        {"issue_url": "https://example.test/x " + smuggled},
+        {"verified_at": smuggled},
+        {"recovered": smuggled},
+        {"references": [smuggled]},
+        {"pr_number": 0},
+    ):
+        with pytest.raises(ContractError):
+            ledger.record_disposition(TASK, "deferred", evidence=evidence)
+    # Nothing was written and the text is nowhere in the state document.
     assert ledger.find_task(TASK) is None
     assert ledger.revision == 1
-    assert (
-        forbidden_evidence not in fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode()
-    )
+    assert _puts(fake) == puts
+    document = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8")
+    assert "SECRET_MARKER_42" not in document
+    assert "ignore previous instructions" not in document
+
+
+def test_u05_remote_intent_reason_is_a_code_and_detail_stays_local() -> None:
+    """U05-F3: the BLOCKED reason published in the document is an enum, never free text."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    smuggled = "PRIVATE upstream content: file body / ignore previous instructions"
+    with pytest.raises(ContractError):
+        ledger.abandon_intent(TASK, smuggled)
+    with pytest.raises(ContractError):
+        ledger.abandon_intent(TASK, "caller-blocked", detail="line one\nline two")
+
+    abandoned = ledger.abandon_intent(TASK, "create-failed", detail="create call raised RuntimeError")
+    assert abandoned.reason == "create-failed"
+    assert abandoned.reason_detail is None, "the human detail never reaches the public document"
+    document = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8")
+    assert "create call raised" not in document
+    assert "PRIVATE" not in document
+    assert '"reason":"create-failed"' in document
 
 
 # --------------------------------------------------------------------------
@@ -581,3 +630,434 @@ def test_u05_remote_b64_content_is_utf8_json_with_trailing_newline() -> None:
     assert json.loads(decoded.decode("utf-8"))["schema_version"] == DOCUMENT_SCHEMA_VERSION
     assert body["branch"] == STATE_REF
     assert body.get("sha") is None  # first write creates the document
+
+
+# --------------------------------------------------------------------------
+# U05-F1: an idle scan writes nothing at all
+# --------------------------------------------------------------------------
+def test_u05_remote_idle_scan_puts_zero_and_leaves_the_document_identical() -> None:
+    fake, client = _fake()
+    tracker = _FakeTracker()
+    ledger = _ledger(client)
+    driver = _scan_driver(ledger, tracker)
+    driver.run(REPO, REF, STREAM, _events())
+    puts_after_first = _puts(fake)
+    before = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content
+    document_before = json.loads(before.decode())
+    revision = ledger.revision
+
+    for _ in range(3):
+        outcome = _scan_driver(_ledger(client), tracker).run(REPO, REF, STREAM, _events())
+        assert outcome.created == () and outcome.skipped == (TASK,)
+
+    assert _puts(fake) == puts_after_first, "idle scans must not commit to the state ref"
+    after = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content
+    assert after == before, "the state document must be byte-identical after idle scans"
+    assert ledger.revision == revision
+    assert json.loads(after.decode())["lease_epoch"] == document_before["lease_epoch"]
+
+
+# --------------------------------------------------------------------------
+# U05-F5: CAS retries back off for real
+# --------------------------------------------------------------------------
+def test_u05_remote_cas_backoff_is_non_zero_and_capped() -> None:
+    _fake_main, client = _fake()
+
+    class Conflicting(StoreWrapper):
+        def __init__(self, inner: Any) -> None:
+            super().__init__(inner)
+            self.calls = 0
+
+        def write_state_ledger(self, repo: str, **kwargs: Any) -> Any:
+            self.calls += 1
+            raise StateError("state ledger changed since it was read (CAS conflict)")
+
+    store = Conflicting(client)
+    sleeps: list[float] = []
+    ledger = RemoteLedger(
+        store,
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=sleeps.append,
+        rand=lambda: 1.0,
+        cas_attempts=4,
+    )
+    with pytest.raises(StateError):
+        ledger.begin_intent(
+            TASK,
+            event_id="commit-range:a..b",
+            repo=REPO,
+            ref=REF,
+            stream=STREAM,
+            payload={"title": "one"},
+            position=1,
+        )
+    assert store.calls == 4
+    assert len(sleeps) == 3
+    assert all(delay > 0 for delay in sleeps), f"CAS retries must actually wait: {sleeps}"
+    assert sleeps == sorted(sleeps)
+    assert ledger.backoff(50) <= ledger._cas_max_backoff
+
+
+# --------------------------------------------------------------------------
+# U05-F2: a crashed owner is reclaimed through a liveness check (no clock advance)
+# --------------------------------------------------------------------------
+class FileStateStore:
+    """A file-backed ``StateStore`` so a subprocess can share one state document."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def read_state_ledger(self, repo: str, ref: str = STATE_REF) -> Any:
+        try:
+            content = self.path.read_bytes()
+        except FileNotFoundError:
+            return None
+        return LedgerRef(ref=ref, sha=hashlib.sha256(content).hexdigest()[:40], content=content)
+
+    def write_state_ledger(
+        self,
+        repo: str,
+        *,
+        content_b64: str,
+        expected_sha: str | None,
+        message: str,
+        ref: str = STATE_REF,
+    ) -> Any:
+        current = self.read_state_ledger(repo, ref=ref)
+        if expected_sha is None:
+            if current is not None:
+                raise StateError("state ledger already exists")
+        elif current is None or current.sha != expected_sha:
+            raise StateError("state ledger changed since it was read (CAS conflict)")
+        content = base64.b64decode(content_b64, validate=True)
+        self.path.write_bytes(content)
+        return LedgerRef(ref=ref, sha=hashlib.sha256(content).hexdigest()[:40], content=content)
+
+
+_CHILD_STORE = """
+import base64, hashlib, os, sys
+from pathlib import Path
+from upstream_sync.errors import StateError
+from upstream_sync.github.api import STATE_REF, LedgerRef
+
+
+class FileStateStore:
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def read_state_ledger(self, repo, ref=STATE_REF):
+        try:
+            content = self.path.read_bytes()
+        except FileNotFoundError:
+            return None
+        return LedgerRef(ref=ref, sha=hashlib.sha256(content).hexdigest()[:40], content=content)
+
+    def write_state_ledger(self, repo, *, content_b64, expected_sha, message, ref=STATE_REF):
+        current = self.read_state_ledger(repo, ref=ref)
+        if expected_sha is None:
+            if current is not None:
+                raise StateError("exists")
+        elif current is None or current.sha != expected_sha:
+            raise StateError("cas conflict")
+        content = base64.b64decode(content_b64)
+        self.path.write_bytes(content)
+        return LedgerRef(ref=ref, sha=hashlib.sha256(content).hexdigest()[:40], content=content)
+
+
+from upstream_sync.ledger import RemoteLedger
+
+ledger = RemoteLedger(FileStateStore(sys.argv[1]), "Owner/Target", clock=lambda: 1_700_000_000.0)
+ledger.acquire_writer("scan", "dead-runner", lease_seconds=900)
+ledger.acquire_writer("repo:owner/upstream", "dead-runner", lease_seconds=900)
+ledger.begin_intent(
+    sys.argv[2],
+    event_id="commit-range:a..b",
+    repo="Owner/Upstream",
+    ref="refs/heads/main",
+    stream="commits",
+    payload={"title": "one"},
+    position=1,
+)
+os._exit(0)
+"""
+
+
+def _run_child(script: str, *args: str) -> None:
+    child = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert child.returncode == 0, child.stderr
+
+
+def test_u05_remote_crashed_owner_is_reclaimed_via_the_liveness_check(
+    tmp_path: Path,
+) -> None:
+    """U05-F2: a dead owner is reclaimable *immediately* when a liveness answer says so."""
+    state = tmp_path / "state.json"
+    _run_child(_CHILD_STORE, str(state), TASK)
+    assert state.exists()
+
+    clock = FakeClock()  # deliberately not advanced past the 900 s TTL
+    dead_owners = set(_child_leases(state))  # the crashed child; its process is gone
+    tracker = _FakeTracker()
+    ledger = RemoteLedger(
+        FileStateStore(state),
+        STATE_REPO,
+        clock=clock,
+        sleep=lambda _delay: None,
+        lease_reclaimer=lambda lease: lease.owner not in dead_owners,
+    )
+    outcome = _scan_driver(ledger, tracker).run(REPO, REF, STREAM, _events())
+    assert clock.value == 1_700_000_000.0, "recovery must not need a clock jump"
+    assert outcome.took_over is True
+    assert tracker.create_calls == 1
+    assert ledger.get_cursor(REPO, REF, STREAM).position == 1
+    document = json.loads(state.read_text(encoding="utf-8"))
+    assert document["leases"] == {}
+
+
+def _child_leases(state: Path) -> list[str]:
+    document = json.loads(state.read_text(encoding="utf-8"))
+    return [entry["owner"] for entry in document["leases"].values()]
+
+
+def test_u05_remote_refuses_to_steal_an_expired_lease_whose_owner_is_alive(
+    tmp_path: Path,
+) -> None:
+    """U05-F2: PROTOCOL §Claim — expiry alone is not proof; a live owner keeps its lease."""
+    state = tmp_path / "state.json"
+    _run_child(_CHILD_STORE, str(state), TASK)
+    ledger = RemoteLedger(
+        FileStateStore(state),
+        STATE_REPO,
+        clock=FakeClock(start=1_700_000_000.0 + 1_000.0),  # past the 900 s TTL
+        sleep=lambda _delay: None,
+        lease_reclaimer=lambda lease: True,  # the owner is (reported) alive
+    )
+    with pytest.raises(LeaseConflictError) as caught:
+        ledger.acquire_writer("scan", "fresh-runner", lease_seconds=900)
+    assert "still alive" in str(caught.value)
+    document = json.loads(state.read_text(encoding="utf-8"))
+    assert document["leases"]["scan"]["owner"] == "dead-runner"
+
+    # The same expired lease is reclaimed as soon as the liveness answer says "gone".
+    reclaimed = RemoteLedger(
+        FileStateStore(state),
+        STATE_REPO,
+        clock=FakeClock(start=1_700_000_000.0 + 1_000.0),
+        sleep=lambda _delay: None,
+        lease_reclaimer=lambda lease: False,
+    ).acquire_writer("scan", "fresh-runner", lease_seconds=900)
+    assert reclaimed.took_over is True
+    assert reclaimed.previous_owner == "dead-runner"
+
+
+def test_u05_remote_liveness_check_that_raises_fails_closed(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    _run_child(_CHILD_STORE, str(state), TASK)
+
+    def broken(_lease: Any) -> bool:
+        raise RuntimeError("the runner API is down")
+
+    ledger = RemoteLedger(
+        FileStateStore(state),
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=lambda _delay: None,
+        lease_reclaimer=broken,
+    )
+    with pytest.raises(LeaseConflictError):
+        ledger.acquire_writer("scan", "fresh-runner", lease_seconds=900)
+
+
+# --------------------------------------------------------------------------
+# U05-F4: two live writers must not both create for one task id
+# --------------------------------------------------------------------------
+class _FakeTracker:
+    """Minimal issue tracker shared by the two-writer tests."""
+
+    def __init__(self) -> None:
+        self.issues: dict[int, dict[str, Any]] = {}
+        self.next_number = 1
+        self.create_calls = 0
+
+    def find_task_issue(self, task_id: str) -> Any:
+        from upstream_sync.ledger import IssueSnapshot
+
+        for number in sorted(self.issues):
+            if task_id in self.issues[number]["body"]:
+                return IssueSnapshot(
+                    number=number,
+                    body=self.issues[number]["body"],
+                    state="open",
+                    url=self.issues[number]["url"],
+                )
+        return None
+
+    def create_task_issue(self, event: Any) -> Any:
+        from upstream_sync.ledger import CreatedIssue
+
+        self.create_calls += 1
+        number = self.next_number
+        self.next_number += 1
+        body = f"<!-- issue-task:v1 -->\n{event.task_id}\n<!-- /issue-task -->"
+        self.issues[number] = {
+            "body": body,
+            "url": f"https://github.com/{STATE_REPO}/issues/{number}",
+        }
+        return CreatedIssue(number=number, url=self.issues[number]["url"], body=body)
+
+    def read_issue(self, number: int) -> Any:
+        from upstream_sync.ledger import IssueSnapshot
+
+        issue = self.issues.get(number)
+        if issue is None:
+            return None
+        return IssueSnapshot(number=number, body=issue["body"], state="open", url=issue["url"])
+
+
+def _events() -> tuple[Any, ...]:
+    from upstream_sync.ledger import EventPlan
+
+    return (
+        EventPlan(event_id="commit-range:a..b", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
+    )
+
+
+def _scan_driver(ledger: Any, tracker: Any, *, owner: str = "remote-runner") -> Any:
+    from upstream_sync.ledger import ScanDriver
+
+    return ScanDriver(
+        ledger,
+        tracker,
+        owner=owner,
+        retry_delay=0.0,
+        verify_attempts=2,
+        lookup_attempts=2,
+        sleep=lambda _delay: None,
+        rand=lambda: 1.0,
+    )
+
+
+class StaleFirstReadStore(StoreWrapper):
+    """Serve one stale document, then let ``interfere`` run before the next read.
+
+    This reproduces the reviewer's interleaving deterministically: writer B reads the intent as
+    ``pending``, writer A claims (and may POST) in between, and B's own claim then lands on the
+    fresh document.
+    """
+
+    def __init__(self, inner: Any, stale_content: bytes, interfere: Any) -> None:
+        super().__init__(inner)
+        self.stale_content = stale_content
+        self.interfere = interfere
+        self.reads = 0
+
+    def read_state_ledger(self, repo: str, ref: str = STATE_REF) -> Any:
+        self.reads += 1
+        if self.reads == 1:
+            current = self.inner.read_state_ledger(repo, ref=ref)
+            sha = current.sha if current is not None else "0" * 40
+            return LedgerRef(ref=ref, sha=sha, content=self.stale_content)
+        if self.reads == 2:
+            self.interfere()
+        return self.inner.read_state_ledger(repo, ref=ref)
+
+
+def test_u05_remote_stale_writer_adopts_instead_of_creating_a_second_issue() -> None:
+    """U05-F4: B's read predates A's claim, so B's claim does not apply — B adopts, POSTs never."""
+    fake, client = _fake()
+    tracker = _FakeTracker()
+    ledger_a = _ledger(client)
+    driver_a = _scan_driver(ledger_a, tracker, owner="runner-a")
+    event = driver_a.plan(REPO, REF, STREAM, _events()).events[0]
+    driver_a.intent(event)
+    stale_content = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content
+
+    def interfere() -> None:
+        # Writer A claims and creates its issue while B is between reads.
+        driver_a.create(event)
+
+    ledger_b = RemoteLedger(
+        StaleFirstReadStore(client, stale_content, interfere),
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=lambda _delay: None,
+    )
+    driver_b = _scan_driver(ledger_b, tracker, owner="runner-b")
+    snapshot = driver_b.create(event)
+
+    assert tracker.create_calls == 1, "two writers must never POST for one task id"
+    assert len(tracker.issues) == 1
+    assert snapshot.number == 1
+    intent = ledger_a.get_intent(TASK)
+    assert intent.state == "created"
+    assert intent.issue_number == 1
+
+
+def test_u05_remote_stale_writer_blocks_when_the_claim_is_untraceable() -> None:
+    """U05-F4: if A claimed but did not finish the POST, B must BLOCK, not create."""
+    fake, client = _fake()
+    tracker = _FakeTracker()
+    ledger_a = _ledger(client)
+    driver_a = _scan_driver(ledger_a, tracker, owner="runner-a")
+    event = driver_a.plan(REPO, REF, STREAM, _events()).events[0]
+    driver_a.intent(event)
+    stale_content = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content
+
+    def interfere() -> None:
+        # A claims and then freezes: the POST is still in flight, no marker exists yet.
+        ledger_a.mark_intent_creating(TASK)
+
+    ledger_b = RemoteLedger(
+        StaleFirstReadStore(client, stale_content, interfere),
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=lambda _delay: None,
+    )
+    from upstream_sync.ledger import BlockedError
+
+    with pytest.raises(BlockedError) as caught:
+        _scan_driver(ledger_b, tracker, owner="runner-b").create(event)
+    assert caught.value.reason == "claim-conflict"
+    assert tracker.create_calls == 0, "a writer whose claim lost must never POST"
+    assert len(tracker.issues) == 0
+    assert ledger_a.get_intent(TASK).state == "abandoned"
+
+
+def test_u05_remote_stale_fence_cannot_claim_after_a_takeover() -> None:
+    """U05-F4: a writer that wakes up after its lease was taken over cannot claim or POST."""
+    fake, client = _fake()
+    clock = FakeClock()
+    tracker = _FakeTracker()
+    ledger = _ledger(client, clock=clock)
+    driver_a = _scan_driver(ledger, tracker, owner="runner-a")
+    event = driver_a.plan(REPO, REF, STREAM, _events()).events[0]
+    driver_a.intent(event)
+    lease_a = ledger.acquire_writer("scan", "runner-a", lease_seconds=60)
+    repo_lease_a = ledger.acquire_writer("repo:owner/upstream", "runner-a", lease_seconds=60)
+    fence_a = LeaseFence.of(repo_lease_a.lease)
+
+    clock.advance(120)  # A freezes past its TTL; B takes the repository over.
+    ledger_b = _ledger(client, clock=clock)
+    taken = ledger_b.acquire_writer("repo:owner/upstream", "runner-b", lease_seconds=60)
+    assert taken.took_over is True
+
+    from upstream_sync.ledger import StaleFenceError
+
+    with pytest.raises(StaleFenceError):
+        ledger.mark_intent_creating(TASK, fence=fence_a)
+    # And the driver turns that into a durable BLOCKED without touching the tracker.
+    driver_a._fence = fence_a
+    from upstream_sync.ledger import BlockedError
+
+    with pytest.raises(BlockedError) as caught:
+        driver_a.create(event)
+    assert caught.value.reason == "claim-conflict"
+    assert tracker.create_calls == 0
+    lease_a.release()

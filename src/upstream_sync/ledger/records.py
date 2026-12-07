@@ -37,10 +37,25 @@ Unconfirmed work blocks the cursor
     until it is verified **and** its disposition is recorded.  That single rule is what makes
     "no silent skip" a property of the store rather than a promise of the driver.
 
-Evidence is a closed vocabulary
-    ``record_disposition`` accepts only the keys in :data:`ALLOWED_EVIDENCE_KEYS` with scalar
-    or list-of-scalar values.  A closed vocabulary cannot accidentally carry a prompt, a diff
-    or a token to the remote document, and it keeps the remote ledger small and reviewable.
+Evidence is a closed vocabulary of *shaped* values, not free text
+    ``record_disposition`` accepts only the keys in :data:`EVIDENCE_KINDS`, and every key has a
+    shape (commit sha, event id, issue number, https URL, timestamp, boolean).  There is no
+    free-text key at all.  An earlier version allowed ``note``/``summary`` strings, and that
+    let arbitrary private text — including prompt text — reach the public ``upstream-state``
+    ref, so the claim "a closed vocabulary cannot carry a prompt" was simply false.  Now a
+    shape violation is a :class:`~upstream_sync.errors.ContractError`, and
+    :func:`assert_public_document` additionally refuses any string *value* longer than
+    :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters, so a free-text field
+    cannot reappear by accident.  The promise is deliberately narrow and true: the evidence
+    carries no free text and no control characters.
+
+A claim is fenced, and a lost claim is BLOCKED
+    :meth:`~upstream_sync.ledger.base.Ledger.mark_intent_creating` is a *claim*, not a flag: it
+    reports whether this call performed ``pending -> creating``, and it is validated against
+    the caller's :class:`LeaseFence`.  A caller whose claim did not apply (another writer
+    claimed first, or the store already moved on) must not create an issue: it searches for the
+    marker and otherwise fails BLOCKED.  Without that, a ``creating -> creating`` no-op looked
+    like success and two live writers could each POST the same task id.
 
 Exception types live here
     ``base.py`` imports this module, so the exceptions both the policy functions and the two
@@ -95,23 +110,42 @@ MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_EVIDENCE_BYTES = 16 * 1024
 #: Upper bound for one remote ledger document; a larger document is a bug, not state.
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+#: Longest string *value* a public ledger document may contain.  Every legitimate value
+#: (sha, digest, url, timestamp, owner, event id) is far shorter; free text is not allowed.
+MAX_PUBLIC_STRING_LENGTH = 300
+#: Longest string *key* a public ledger document may contain (``repo|ref|stream`` keys are long).
+MAX_PUBLIC_KEY_LENGTH = 512
+#: Longest human-readable BLOCKED detail kept in the *local* store (never published).
+MAX_REASON_DETAIL = 1024
 
-#: Keys the disposition evidence may use.  Closed on purpose: see the module docstring.
-ALLOWED_EVIDENCE_KEYS: frozenset[str] = frozenset(
-    {
-        "commit_sha",
-        "cursor_sha",
-        "event_id",
-        "issue_number",
-        "issue_url",
-        "note",
-        "pr_number",
-        "pr_url",
-        "reason",
-        "references",
-        "summary",
-        "verified_at",
-    }
+#: Shape of every disposition-evidence key.  There is deliberately no free-text shape.
+EVIDENCE_KINDS: dict[str, str] = {
+    "commit_sha": "sha",
+    "cursor_sha": "sha",
+    "event_id": "event_id",
+    "issue_number": "count",
+    "issue_url": "issue_url",
+    "pr_number": "count",
+    "pr_url": "https_url",
+    "recovered": "bool",
+    "references": "https_urls",
+    "verified_at": "timestamp",
+}
+#: The closed key set of the evidence vocabulary (kept as a frozenset for callers/reports).
+ALLOWED_EVIDENCE_KEYS: frozenset[str] = frozenset(EVIDENCE_KINDS)
+
+#: Closed set of machine reasons an intent may be BLOCKED for.  The reason is published in the
+#: remote document, so it is an enum and never free text; the human detail stays local.
+BLOCK_REASONS: tuple[str, ...] = (
+    "caller-blocked",
+    "claim-conflict",
+    "create-body-mismatch",
+    "create-failed",
+    "create-outcome-unknown",
+    "issue-not-visible",
+    "issue-number-unknown",
+    "marker-number-mismatch",
+    "verify-failed",
 )
 
 _STREAM_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -124,7 +158,10 @@ _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_FENCE_RE = re.compile(r"^[0-9a-f]{32}$")
 _ISSUE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$")
+_HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~%+/-]{0,240}$")
+_CONTROL_CHARACTERS = frozenset(chr(code) for code in [*range(0x00, 0x20), 0x7F])
 
 #: Prefixes of GitHub credential shapes (used as a *denylist* for the remote document).
 #: Written as data, not as a regular expression, so this module is never itself a
@@ -177,6 +214,17 @@ class LeaseConflictError(LedgerError):
     """Another owner holds a live writer lease; the caller must not queue behind it."""
 
     kind = "lease"
+
+
+class StaleFenceError(LeaseConflictError):
+    """The caller's lease fence is not the current holder's: it lost the lease by takeover.
+
+    Raised for a claim or a lease release that arrives with the fence of a lease that has since
+    been taken over.  Inheriting :class:`LeaseConflictError` keeps "the lease moved" one error
+    family (exit code 6).
+    """
+
+    kind = "stale-fence"
 
 
 class CursorRegressionError(LedgerError):
@@ -462,37 +510,69 @@ def payload_digest(payload: Mapping[str, Any] | None) -> str:
     return digest_value(validate_payload(payload))
 
 
+def _validate_evidence_value(key: str, kind: str, value: Any) -> Any:
+    """Validate one evidence value against the shape its key declares."""
+    if value is None:
+        raise ContractError(f"evidence {key} must not be null; omit the key instead when there is no value")
+    if kind == "sha":
+        return _require_full_sha(key, value)
+    if kind == "event_id":
+        return validate_event_id(value)
+    if kind == "count":
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ContractError(f"evidence {key} must be a positive integer", detail=repr(value))
+        return value
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ContractError(f"evidence {key} must be a boolean", detail=repr(value))
+        return value
+    if kind == "issue_url":
+        return validate_issue_url(value)
+    if kind == "https_url":
+        if not isinstance(value, str) or _HTTPS_URL_RE.fullmatch(value) is None:
+            raise ContractError(f"evidence {key} must be an https URL", detail=repr(value)[:80])
+        return value
+    if kind == "timestamp":
+        if not isinstance(value, str):
+            raise ContractError(f"evidence {key} must be an ISO-8601 string", detail=repr(value))
+        return validate_timestamp(value, key)
+    if kind == "https_urls":
+        if isinstance(value, str) or not isinstance(value, (list, tuple)):
+            raise ContractError(f"evidence {key} must be a list of https URLs")
+        if len(value) > 16:
+            raise ContractError(f"evidence {key} may hold at most 16 entries")
+        return [_validate_evidence_value(key, "https_url", item) for item in value]
+    raise ContractError(f"unknown evidence shape {kind!r}", detail=key)
+
+
+def _require_full_sha(key: str, value: Any) -> str:
+    if not isinstance(value, str) or _SHA_RE.fullmatch(value) is None:
+        raise ContractError(
+            f"evidence {key} must be a full 40-character lowercase commit sha",
+            detail=repr(value)[:80],
+        )
+    return value
+
+
 def validate_evidence(evidence: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Validate disposition evidence against the closed vocabulary of :data:`ALLOWED_EVIDENCE_KEYS`."""
+    """Validate disposition evidence against the shaped vocabulary of :data:`EVIDENCE_KINDS`.
+
+    Values are never free text: each key has a shape (sha, event id, count, https URL,
+    timestamp, boolean, list of URLs).  Anything else — a note, a summary, a prompt, a diff —
+    is refused rather than published, because the remote ledger document lives on a public ref.
+    """
     if evidence is None:
         return {}
     if not isinstance(evidence, Mapping):
         raise ContractError("evidence must be a JSON object", detail=type(evidence).__name__)
     materialised: dict[str, Any] = {}
     for key, value in evidence.items():
-        if key not in ALLOWED_EVIDENCE_KEYS:
+        if key not in EVIDENCE_KINDS:
             raise ContractError(
                 "evidence key is not part of the ledger vocabulary",
-                detail=f"{key!r} not in {sorted(ALLOWED_EVIDENCE_KEYS)}",
+                detail=f"{key!r} not in {sorted(EVIDENCE_KINDS)}; there are no free-text keys",
             )
-        if isinstance(value, (list, tuple)):
-            items = list(value)
-            for item in items:
-                if not isinstance(item, str) or len(item) > 512:
-                    raise ContractError(
-                        "evidence list values must be strings of at most 512 characters",
-                        detail=str(key),
-                    )
-            materialised[key] = items
-            continue
-        if value is not None and not isinstance(value, (str, int, bool)):
-            raise ContractError(
-                "evidence values must be strings, integers, booleans, null or lists of strings",
-                detail=f"{key}={type(value).__name__}",
-            )
-        if isinstance(value, str) and len(value) > 2048:
-            raise ContractError("evidence string is too long", detail=f"{key}: {len(value)} chars")
-        materialised[key] = value
+        materialised[key] = _validate_evidence_value(key, EVIDENCE_KINDS[key], value)
     size = len(canonical_json(materialised).encode("utf-8"))
     if size > MAX_EVIDENCE_BYTES:
         raise ContractError(
@@ -500,6 +580,81 @@ def validate_evidence(evidence: Mapping[str, Any] | None) -> dict[str, Any]:
             detail=f"{size} bytes > {MAX_EVIDENCE_BYTES}",
         )
     return materialised
+
+
+def validate_block_reason(reason: str) -> str:
+    """Validate the machine reason of a BLOCKED intent against :data:`BLOCK_REASONS`."""
+    if reason not in BLOCK_REASONS:
+        raise ContractError(
+            f"BLOCKED reason must be one of {', '.join(BLOCK_REASONS)}",
+            detail=repr(reason),
+        )
+    return reason
+
+
+def validate_reason_detail(detail: str | None) -> str | None:
+    """Validate the human-readable BLOCKED detail.  It is stored **locally only**."""
+    if detail is None:
+        return None
+    if not isinstance(detail, str) or not detail.strip():
+        raise ContractError("reason detail must be a non-empty string", detail=repr(detail))
+    if len(detail) > MAX_REASON_DETAIL:
+        raise ContractError("reason detail is too long", detail=f"max {MAX_REASON_DETAIL} chars")
+    if "\n" in detail or "\r" in detail:
+        raise ContractError("reason detail must be a single line")
+    return detail
+
+
+def validate_operator_note(note: str) -> str:
+    """Validate the note of an explicit BLOCKED resolution (local audit trail only)."""
+    if not isinstance(note, str) or not note.strip():
+        raise ContractError("a resolution needs a non-empty note")
+    if len(note) > 500:
+        raise ContractError("the resolution note is too long (max 500 characters)")
+    if "\n" in note or "\r" in note:
+        raise ContractError("the resolution note must be a single line")
+    return note
+
+
+def validate_lease_fence(fence: LeaseFence | None) -> LeaseFence | None:
+    """Validate a caller-supplied lease fence before it is compared with the store."""
+    if fence is None:
+        return None
+    if not isinstance(fence, LeaseFence):
+        raise ContractError("fence must be a LeaseFence", detail=type(fence).__name__)
+    validate_scope(fence.scope)
+    validate_owner(fence.owner)
+    if not isinstance(fence.fence, str) or _FENCE_RE.fullmatch(fence.fence) is None:
+        raise ContractError("fence must be 32 lowercase hex characters", detail=repr(fence.fence))
+    if isinstance(fence.epoch, bool) or not isinstance(fence.epoch, int) or fence.epoch < 1:
+        raise ContractError("fence epoch must be a positive integer", detail=repr(fence.epoch))
+    return fence
+
+
+def check_fence(fence: LeaseFence | None, current: WriterLease | None) -> None:
+    """Refuse a write whose fence is not the current lease holder's (taken-over lease).
+
+    ``fence=None`` means "unfenced caller" and is accepted: the step-by-step API must stay
+    usable without a lease, and the claim-applied rule still protects it.  A *fenced* caller
+    whose lease was taken over is refused, which is what stops a frozen writer from waking up
+    and creating an issue after someone else took the repository.
+    """
+    validated = validate_lease_fence(fence)
+    if validated is None:
+        return
+    if current is None:
+        raise StaleFenceError(
+            "the lease this fence belongs to no longer exists",
+            detail=f"{validated.scope}: no current holder",
+        )
+    if current.fence != validated.fence:
+        raise StaleFenceError(
+            "this writer lost its lease (taken over by another owner); refusing the write",
+            detail=(
+                f"{validated.scope}: fence {validated.fence[:8]}… is not the current holder's "
+                f"(epoch {current.epoch}, owner {current.owner!r})"
+            ),
+        )
 
 
 def validate_issue_url(url: str | None) -> str | None:
@@ -621,7 +776,12 @@ class Intent:
     verified_at: str | None = None
     body_digest: str | None = None
     attempts: int = 0
+    #: Machine reason (a :data:`BLOCK_REASONS` member), always persisted, published.
     reason: str | None = None
+    #: Human-readable detail.  Stored in the *local* store only, never in the remote document.
+    reason_detail: str | None = None
+    #: Owner that claimed the create step (structured: :func:`validate_owner` shape).
+    claimed_by: str | None = None
 
     def is_expired(self, now: float) -> bool:
         """Whether ``expires_at`` is in the past (never authorises a re-create)."""
@@ -649,6 +809,8 @@ class Intent:
             "body_digest": self.body_digest,
             "attempts": self.attempts,
             "reason": self.reason,
+            "reason_detail": self.reason_detail,
+            "claimed_by": self.claimed_by,
         }
         if self.payload is not None:
             data["payload"] = dict(self.payload)
@@ -702,6 +864,50 @@ def record_digest(record: Record) -> str:
             "evidence_digest": record.evidence_digest,
         }
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseFence:
+    """Who a write believes it is: the lease scope, owner, fencing token and epoch.
+
+    Carried by the create *claim* so that a writer whose lease was taken over (it froze past the
+    TTL and somebody else took the repository) cannot claim a task and POST an issue after the
+    new owner started working on the same event.
+    """
+
+    scope: str
+    owner: str
+    fence: str
+    epoch: int
+
+    @classmethod
+    def of(cls, lease: WriterLease) -> LeaseFence:
+        """Build the fence of a held lease."""
+        return cls(scope=lease.scope, owner=lease.owner, fence=lease.fence, epoch=lease.epoch)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready projection."""
+        return {
+            "scope": self.scope,
+            "owner": self.owner,
+            "fence": self.fence,
+            "epoch": self.epoch,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """Result of the create claim (:meth:`Ledger.mark_intent_creating`).
+
+    ``applied`` is the whole point: ``True`` means *this* call performed ``pending -> creating``
+    and the caller may POST.  ``False`` means somebody else (or an earlier call of ours) already
+    claimed, so the caller must search for the marker instead of creating; posting anyway is how
+    two live writers end up creating two issues for one task id.
+    """
+
+    applied: bool
+    previous_state: str
+    intent: Intent
 
 
 @dataclass(frozen=True, slots=True)
@@ -976,10 +1182,14 @@ def decide_lease(
 ) -> Literal["acquire", "takeover", "held"]:
     """Decide whether a writer may take ``scope``.
 
-    ``held`` means another owner's lease is still live: the caller fails fast with
+    ``held`` means a lease is still live: the caller fails fast with
     :class:`LeaseConflictError` instead of waiting (a waiting writer would deadlock a scan and
-    hide the misconfiguration).  ``takeover`` means the previous lease expired and this
-    acquisition must be visible as such.
+    hide the misconfiguration).  That includes a re-acquire by the *same* owner: one scope has
+    one holder, and double-acquiring it without releasing is a bug worth surfacing.  ``takeover``
+    means the previous lease expired and this acquisition must be visible as such.
+
+    ``owner`` has to be unique per live writer (a run id, a pid, a hostname); two processes that
+    share an owner string would be indistinguishable in the lease record.
     """
     validate_scope(scope)
     validate_owner(owner)
@@ -988,6 +1198,66 @@ def decide_lease(
     if existing.is_expired(now):
         return "takeover"
     return "held"
+
+
+def decide_claim_intent(
+    existing: Intent,
+    *,
+    fence: LeaseFence | None = None,
+    lease: WriterLease | None = None,
+) -> Literal["apply", "noop"]:
+    """Decide whether a create claim is mine to make.
+
+    ``apply`` means the intent was ``pending`` and *this* call moved it to ``creating``.  A
+    ``noop`` (already ``creating``, or ``created``/``verified``) is **not** success: a create
+    attempt may already be in flight or may have created the issue, so the caller must adopt an
+    existing marker or block — never POST.  A fenced claim from a lease that was taken over is
+    refused outright (:class:`StaleFenceError`).
+    """
+    check_fence(fence, lease)
+    if existing.state in ("creating", "created", "verified"):
+        # Somebody (maybe an earlier call of ours) already claimed the create step.  This is not
+        # success: the caller must look for the marker instead of POSTing.
+        return "noop"
+    if existing.state == "abandoned":
+        raise IntentStateError(
+            "cannot claim a create step for a BLOCKED intent; resolve the block first",
+            detail=f"{existing.task_id}: {existing.reason or 'no reason recorded'}",
+        )
+    decision = decide_intent_transition(existing, action="mark_creating", target_state="creating")
+    return "apply" if decision == "apply" else "noop"
+
+
+def decide_lease_renewal(
+    existing: WriterLease | None,
+    *,
+    fence: LeaseFence | None,
+    scope: str,
+    owner: str,
+    now: float,
+) -> bool:
+    """Decide whether ``renew_writer`` may extend the lease (heartbeat).
+
+    Returns ``True`` when the lease should be re-stamped, ``False`` when it is already fresh
+    enough that a renewal would be a pointless write (that is what keeps an idle scan from
+    committing).  Raises when the lease is gone or was taken over.
+    """
+    check_fence(fence, existing)
+    if existing is None:
+        raise StaleFenceError(
+            "cannot renew a lease that no longer exists", detail=f"{scope} owned by {owner!r}"
+        )
+    if existing.owner != owner:
+        raise StaleFenceError(
+            "cannot renew a lease owned by another owner",
+            detail=f"{scope}: owner is {existing.owner!r}",
+        )
+    if existing.is_expired(now):
+        raise StaleFenceError(
+            "cannot renew an expired lease; re-acquire it",
+            detail=f"{scope} expired at {existing.expires_at}",
+        )
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -1013,6 +1283,10 @@ def _walk_document(value: Any, *, path: str, findings: list[str]) -> None:
             if not isinstance(key, str):
                 findings.append(f"{path}: non-string key")
                 continue
+            if len(key) > MAX_PUBLIC_KEY_LENGTH:
+                findings.append(f"{path}: key longer than {MAX_PUBLIC_KEY_LENGTH} characters")
+            if _has_control_characters(key):
+                findings.append(f"{path}: key contains control characters")
             if key.casefold() in FORBIDDEN_DOCUMENT_KEYS:
                 findings.append(f"{path}.{key}: forbidden key")
             _walk_document(item, path=f"{path}.{key}", findings=findings)
@@ -1021,17 +1295,31 @@ def _walk_document(value: Any, *, path: str, findings: list[str]) -> None:
         for index, item in enumerate(value):
             _walk_document(item, path=f"{path}[{index}]", findings=findings)
         return
-    if isinstance(value, str) and looks_like_credential(value):
-        findings.append(f"{path}: credential-shaped value")
+    if isinstance(value, str):
+        if looks_like_credential(value):
+            findings.append(f"{path}: credential-shaped value")
+        if len(value) > MAX_PUBLIC_STRING_LENGTH:
+            findings.append(
+                f"{path}: string longer than {MAX_PUBLIC_STRING_LENGTH} characters "
+                "(free text is not allowed in the public ledger document)"
+            )
+        if _has_control_characters(value):
+            findings.append(f"{path}: string contains control characters")
+
+
+def _has_control_characters(value: str) -> bool:
+    return any(character in _CONTROL_CHARACTERS for character in value)
 
 
 def assert_public_document(document: Mapping[str, Any]) -> None:
     """Fail closed if a remote ledger document could carry private data.
 
-    The remote ledger stores *only* public metadata by construction (payloads are reduced to
-    their digest), but defence in depth is cheap: a forbidden key name or a credential-shaped
-    value refuses the whole write with :class:`~upstream_sync.errors.PolicyError` (exit 7) and
-    nothing is sent.  The finding text never repeats the offending value — logs are a leak
+    Three rules, all exercised by tests: no forbidden key name (``token``, ``prompt``, ``body``,
+    ``diff``, ...), no credential-shaped value, and no string longer than
+    :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters — a free-text field
+    cannot reappear and smuggle a prompt, a file body or a diff into the public ref.  A
+    violation refuses the whole write with :class:`~upstream_sync.errors.PolicyError` (exit 7)
+    and nothing is sent.  The finding text never repeats the offending value: logs are a leak
     surface too.
     """
     findings: list[str] = []

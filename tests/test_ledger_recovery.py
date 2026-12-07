@@ -27,6 +27,9 @@ from support.fake_github import FakeGitHub, FakeTransport
 from upstream_sync.errors import ContractError, StateError
 from upstream_sync.github.api import STATE_LEDGER_PATH, STATE_REF, GitHubClient
 from upstream_sync.ledger import (
+    DEFAULT_CAS_BACKOFF,
+    DEFAULT_MAX_RETRY_DELAY,
+    DEFAULT_RETRY_DELAY,
     BlockedError,
     Cursor,
     EventPlan,
@@ -244,10 +247,18 @@ def workspace(tmp_path: Path):
         space.close()
 
 
-def _driver(ledger: Any, backend: FakeBackend, **options: Any) -> ScanDriver:
+def _driver(ledger: Any, backend: FakeBackend, *, owner: str = "u05-runner", **options: Any) -> ScanDriver:
     options.setdefault("verify_attempts", 2)
     options.setdefault("lookup_attempts", 2)
-    return ScanDriver(ledger, backend, owner="u05-runner", retry_delay=0.0, sleep=lambda _d: None, **options)
+    return ScanDriver(
+        ledger,
+        backend,
+        owner=owner,
+        retry_delay=0.0,
+        sleep=lambda _d: None,
+        rand=lambda: 1.0,
+        **options,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -381,7 +392,7 @@ def test_u05_lost_create_response_without_marker_blocks(workspace: Any, backend:
     assert caught.value.task_id == TASK
     intent = ledger.get_intent(TASK)
     assert intent.state == "abandoned"
-    assert "create call raised" in (intent.reason or "")
+    assert intent.reason == "create-failed"
     assert tracker.create_calls == 1
     assert ledger.get_cursor(REPO, REF, STREAM) is None
     # No retry loop: the next run refuses before touching the tracker.
@@ -475,7 +486,7 @@ def test_u05_verification_gives_up_blocked_after_bounded_reads(workspace: Any, b
 
     assert tracker.read_calls == 3, "read-back retries must be bounded"
     assert tracker.create_calls == 1
-    assert "did not show the exact task_id" in (caught.value.reason or "")
+    assert caught.value.reason == "verify-failed"
     assert ledger.get_cursor(REPO, REF, STREAM) is None
     assert ledger.get_intent(TASK).state == "abandoned"
 
@@ -511,7 +522,7 @@ def test_u05_blocked_event_stops_the_stream_before_any_write(workspace: Any, bac
         payload={"title": "one"},
         position=1,
     )
-    ledger.abandon_intent(TASK, "ambiguous create outcome")
+    ledger.abandon_intent(TASK, "create-outcome-unknown")
     revision = ledger.revision
 
     events = (
@@ -589,7 +600,7 @@ def test_u05_two_writers_exactly_one_acquires(workspace: Any, backend: str) -> N
 
     with first.begin_scan(REPO) as lease:
         assert lease.took_over is False
-        second = _driver(space.open_peer(), tracker)
+        second = _driver(space.open_peer(), tracker, owner="u05-other-runner")
         with pytest.raises(LeaseConflictError):
             second.begin_scan(REPO)
         assert tracker.create_calls == 0
@@ -619,8 +630,8 @@ def test_u05_second_scan_scope_is_global(workspace: Any, backend: str) -> None:
     space = workspace(backend)
     tracker = FakeBackend()
     ledger = space.open()
-    first = _driver(ledger, tracker)
-    second = _driver(space.open_peer(), tracker)
+    first = _driver(ledger, tracker, owner="runner-a")
+    second = _driver(space.open_peer(), tracker, owner="runner-b")
     with first.begin_scan("Owner/Other"), pytest.raises(LeaseConflictError):
         second.begin_scan(REPO)
 
@@ -723,7 +734,7 @@ def test_u05_recover_records_finishes_an_interrupted_record_step(workspace: Any,
     assert [record.task_id for record in recovered] == [TASK]
     record = space.current.find_task(TASK)
     assert record is not None
-    assert record.evidence["note"] == "disposition recovered after an interrupted scan"
+    assert record.evidence["recovered"] is True
     assert record.evidence["issue_url"].endswith("/issues/1")
     # Recovering twice writes nothing new.
     revision = space.current.revision
@@ -747,3 +758,244 @@ def test_u05_disposition_survives_and_updates_are_controlled(workspace: Any, bac
     with pytest.raises(StateError):
         ledger.record_disposition(TASK, "deferred")
     assert ledger.record_disposition(TASK, "deferred", allow_override=True).disposition == "deferred"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 1
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_idle_scan_writes_nothing(workspace: Any, backend: str) -> None:
+    """U05-F1: a scan with no pending event must not write — no PUT, no lease churn."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    _driver(ledger, tracker).run(REPO, REF, STREAM, EVENTS)
+    document_before = space.document()
+    revision = ledger.revision
+    lease_epoch_before = None if document_before is None else document_before["lease_epoch"]
+    puts_before = (
+        0 if space.fake is None else sum(1 for request in space.fake.requests if request.method == "PUT")
+    )
+
+    for _ in range(3):
+        outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+        assert outcome.created == () and outcome.adopted == () and outcome.recorded == ()
+        assert outcome.skipped == (TASK,)
+        assert outcome.took_over is False
+
+    assert tracker.create_calls == 1
+    assert space.current.revision == revision
+    if space.fake is not None:
+        puts_after = sum(1 for request in space.fake.requests if request.method == "PUT")
+        assert puts_after == puts_before, "an idle scan must not PUT the state document"
+        assert space.document() == document_before, "an idle scan must leave the document identical"
+        assert space.document()["lease_epoch"] == lease_epoch_before
+    else:
+        assert _lease_rows(space) == 0, "an idle scan must not write a lease row"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_first_scan_with_no_events_writes_nothing(workspace: Any, backend: str) -> None:
+    """U05-F1: on a pristine store an empty plan is also a pure read."""
+    space = workspace(backend)
+    ledger = space.open()
+    outcome = _driver(ledger, FakeBackend()).run(REPO, REF, STREAM, ())
+    assert outcome.created == () and outcome.skipped == ()
+    assert space.current.revision == 0
+    if space.fake is not None:
+        assert not any(request.method == "PUT" for request in space.fake.requests)
+        assert space.document() is None
+    else:
+        assert _lease_rows(space) == 0
+
+
+def _lease_rows(space: Any) -> int:
+    import sqlite3
+
+    with sqlite3.connect(str(space.tmp_path / "state.sqlite")) as raw:
+        return int(raw.execute("SELECT COUNT(*) FROM writer_leases").fetchone()[0])
+
+
+# --------------------------------------------------------------------------
+# U05-F5: the shipped eventual-consistency retry has a real delay
+# --------------------------------------------------------------------------
+def test_u05_retry_backoff_defaults_are_non_zero() -> None:
+    assert DEFAULT_RETRY_DELAY > 0, "four immediate reads are not a retry policy"
+    assert DEFAULT_MAX_RETRY_DELAY >= DEFAULT_RETRY_DELAY
+    assert DEFAULT_CAS_BACKOFF > 0
+
+
+def test_u05_verify_and_lookup_backoff_sleeps_between_attempts(tmp_path: Path) -> None:
+    """U05-F5: the driver must actually wait (recorded through the injected sleep)."""
+    tracker = FakeBackend()
+    tracker.return_body = False
+    tracker.read_lag = 3
+    sleeps: list[float] = []
+    with LocalLedger(tmp_path / "backoff.sqlite", clock=FakeClock()) as ledger:
+        driver = ScanDriver(
+            ledger,
+            tracker,
+            owner="backoff-runner",
+            verify_attempts=4,
+            sleep=sleeps.append,
+            rand=lambda: 1.0,
+        )
+        outcome = driver.run(REPO, REF, STREAM, EVENTS)
+    assert outcome.verified == (TASK,)
+    assert len(sleeps) == 3, "three gaps between four read-back attempts"
+    assert all(delay > 0 for delay in sleeps), f"no zero-delay retries allowed: {sleeps}"
+    assert sleeps == sorted(sleeps), "the delay must grow (exponential backoff)"
+    assert sleeps[0] <= DEFAULT_RETRY_DELAY + 1e-9
+
+
+def test_u05_backoff_is_capped_and_never_above_the_cap(tmp_path: Path) -> None:
+    with LocalLedger(tmp_path / "backoff.sqlite", clock=FakeClock()) as ledger:
+        driver = ScanDriver(
+            ledger,
+            FakeBackend(),
+            owner="cap-runner",
+            retry_delay=1.0,
+            max_retry_delay=4.0,
+            retry_jitter=0.0,
+            rand=lambda: 0.5,
+        )
+        assert [driver.backoff(n) for n in (1, 2, 3, 4, 20)] == [1.0, 2.0, 4.0, 4.0, 4.0]
+        assert driver.backoff(0) == 0.0
+
+
+# --------------------------------------------------------------------------
+# U05-M8: verify() must prove the *exact* task id on a read-back body
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_verify_rejects_a_read_back_body_without_the_task_id(workspace: Any, backend: str) -> None:
+    """A body that is merely non-empty is not proof: the exact id must be there."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    tracker.return_body = False  # force the read-back path (the mutant the review found alive)
+    tracker.body_without_task_id = True
+    ledger = space.open()
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, tracker).run(REPO, REF, STREAM, EVENTS)
+    assert caught.value.reason == "verify-failed"
+    assert tracker.create_calls == 1
+    assert ledger.get_cursor(REPO, REF, STREAM) is None
+    assert ledger.get_intent(TASK).state == "abandoned"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_verify_rejects_a_read_back_body_with_a_different_task_id(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    created = driver.create(event)
+    # The issue body at read time carries somebody else's id.
+    tracker.issues[created.number]["body"] = f"<!-- issue-task:v1 -->\n{TASK_B}\n"
+    with pytest.raises(BlockedError) as caught:
+        driver.verify(event, None)
+    assert caught.value.reason == "verify-failed"
+    assert ledger.get_intent(TASK).state == "abandoned"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_verify_rejects_a_marker_whose_body_lacks_the_id(workspace: Any, backend: str) -> None:
+    """A marker search hit whose body lost the id must not be verified (or re-created)."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    number = tracker.seed("a body that never mentions the task id")
+    ledger.mark_intent_created(TASK, number, f"https://github.com/{STATE_REPO}/issues/{number}")
+    with pytest.raises(BlockedError) as caught:
+        driver.verify(event, None)
+    assert caught.value.reason == "verify-failed"
+    assert ledger.get_cursor(REPO, REF, STREAM) is None
+
+
+# --------------------------------------------------------------------------
+# BLOCKED resolution path (evidence decision 2 from the review)
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_requires_an_operator_and_never_duplicates(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    number = tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")  # the issue does exist
+    ledger.mark_intent_creating(TASK)
+    ledger.abandon_intent(TASK, "create-outcome-unknown", detail="create call raised RuntimeError")
+    with pytest.raises(BlockedError):
+        _driver(ledger, tracker).run(REPO, REF, STREAM, EVENTS)
+    assert tracker.create_calls == 0
+
+    resolved = space.current.resolve_block(
+        TASK, operator="ops-bot", note=f"verified issue #{number} by hand", evidence=number
+    )
+    assert resolved.state == "pending"
+    assert resolved.reason is None
+    if space.backend == "local":
+        audit = space.current.resolutions(TASK)
+        assert audit[0]["operator"] == "ops-bot"
+        assert audit[0]["evidence"] == number
+        assert audit[0]["reason"] == "create-outcome-unknown"
+    else:
+        resolutions = space.document()["resolutions"]
+        assert resolutions[-1]["task_id"] == TASK
+        assert resolutions[-1]["operator"] == "ops-bot"
+        assert resolutions[-1]["issue"] == number
+        assert resolutions[-1]["reason"] == "create-outcome-unknown"
+        # The human note is not published in the public document.
+        assert "by hand" not in json.dumps(space.document())
+
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+    assert outcome.adopted == (TASK,)
+    assert outcome.created == ()
+    assert tracker.create_calls == 0, "after unblocking, the marker must be adopted, not re-created"
+    assert space.current.get_cursor(REPO, REF, STREAM).position == 1
+    assert space.current.find_task(TASK) is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_refuses_a_non_blocked_intent(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    ledger = space.open()
+    ledger.begin_intent(
+        TASK,
+        event_id="commit-range:a..b",
+        repo=REPO,
+        ref=REF,
+        stream=STREAM,
+        payload={"title": "one"},
+        position=1,
+    )
+    with pytest.raises(StateError):
+        ledger.resolve_block(TASK, operator="ops-bot", note="not blocked")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_marker_whose_number_differs_from_the_intent_is_blocked(workspace: Any, backend: str) -> None:
+    """A second, different issue for one task id is a duplicate: BLOCKED, never merged."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    ledger.mark_intent_creating(TASK)
+    ledger.mark_intent_created(TASK, 1, f"https://github.com/{STATE_REPO}/issues/1")
+    tracker.seed("another issue entirely")  # issue #1 in the tracker is somebody else's
+    other = tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")
+    assert other != 1
+    snapshot = tracker.snapshot(other)
+    assert snapshot is not None
+    with pytest.raises(BlockedError) as caught:
+        driver.verify(event, snapshot)
+    assert caught.value.reason == "marker-number-mismatch"
+    assert ledger.get_cursor(REPO, REF, STREAM) is None
