@@ -1,0 +1,37 @@
+# UpstreamSync configuration (schema 1.0.0) — example.
+#
+# Copy this file, replace the placeholder owner/name values, then run:
+#   upstream-sync validate --config upstream-sync.toml
+#   upstream-sync scan --config upstream-sync.toml --dry-run
+#
+# Every key below is required; unknown keys are rejected at every level.
+# repository is the target repository that receives issues.
+# scan_owner / execution_owner are each one of local, cloud, disabled and may
+# not both be a concrete executor.
+# Repeat [[upstream]] for every monitored repository; the id must be unique and
+# a repository may not monitor itself. ref is "default" (resolved to the actual
+# default branch during a scan), refs/heads/<branch> or refs/tags/<tag>.
+
+schema_version = "1.0.0"
+repository = "your-org/your-fork"     # receives the generated issues
+scan_owner = "local"                  # local | cloud | disabled
+execution_owner = "disabled"          # local | cloud | disabled
+priority = "P2"                       # default priority hint: P0 | P1 | P2 | P3 | P4
+state_mode = "local"                  # local | remote
+
+[watch]
+interval_hours = 6                    # 1..168
+
+[[upstream]]
+id = "upstream-main"
+repository = "upstream-org/upstream-project"
+ref = "default"                       # follow the upstream default branch
+track = ["commits", "releases", "security"]
+baseline = "explicit"                 # explicit | head
+
+[[upstream]]
+id = "upstream-pinned-tag"
+repository = "upstream-org/other-project"
+ref = "refs/tags/v1.2.3"              # canonical ref: refs/heads/... or refs/tags/...
+track = ["releases"]
+baseline = "head"
