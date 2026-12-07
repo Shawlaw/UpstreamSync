@@ -82,10 +82,11 @@ from .records import (
     WriterLease,
     canonical_json,
     cursor_digest,
+    decide_abandon,
     decide_begin_intent,
+    decide_block_resolution,
     decide_claim_intent,
     decide_cursor_advance,
-    decide_intent_transition,
     decide_lease,
     decide_lease_renewal,
     decide_mark_created,
@@ -119,7 +120,7 @@ from .records import (
 )
 
 #: Current schema version.  A store written by a newer version is refused, never downgraded.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 #: Bytes locked in the sidecar file (any non-empty range works for both platforms).
 LOCK_BYTES = 1
 #: SQLite's own timeout, for the pathological case of an external connection in the file.
@@ -237,6 +238,14 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             )
             """,
             "CREATE INDEX IF NOT EXISTS resolutions_task ON resolutions (task_id, id)",
+        ),
+    ),
+    (
+        3,
+        (
+            # Which state a resolution restored (``created``/``creating``/``pending``), so the
+            # audit says what the operator's decision actually did.
+            "ALTER TABLE resolutions ADD COLUMN restored_state TEXT",
         ),
     ),
 )
@@ -964,9 +973,8 @@ class LocalLedger(Ledger):
         detail = validate_reason_detail(detail)
         with self._transaction() as connection:
             intent = self._intent_in_tx(connection, task_id)
-            if intent.state == "abandoned":
+            if decide_abandon(intent, reason=reason) == "noop":
                 return intent
-            decide_intent_transition(intent, action="abandon", target_state="abandoned")
             connection.execute(
                 "UPDATE intents SET state = 'abandoned', reason = ?, reason_detail = ?, "
                 "updated_at = ? WHERE task_id = ?",
@@ -983,29 +991,27 @@ class LocalLedger(Ledger):
         operator: str,
         note: str,
         evidence: int | None = None,
+        allow_retry: bool = False,
     ) -> Intent:
         task_id = validate_task_id(task_id)
         operator = validate_owner(operator)
         note = validate_operator_note(note)
-        if evidence is not None and (
-            isinstance(evidence, bool) or not isinstance(evidence, int) or evidence < 1
-        ):
-            raise ContractError("evidence must be a positive issue number", detail=repr(evidence))
         with self._transaction() as connection:
             intent = self._intent_in_tx(connection, task_id)
-            if intent.state != "abandoned":
-                raise IntentStateError(
-                    "only a BLOCKED intent can be resolved", detail=f"{task_id} is {intent.state}"
-                )
+            restored_state, number = decide_block_resolution(
+                intent, evidence_issue=evidence, allow_retry=allow_retry
+            )
+            now = utc_now(self._clock)
             connection.execute(
-                "INSERT INTO resolutions (task_id, operator, note, evidence, reason, resolved_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (task_id, operator, note, evidence, intent.reason, utc_now(self._clock)),
+                "INSERT INTO resolutions (task_id, operator, note, evidence, reason, "
+                "restored_state, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (task_id, operator, note, evidence, intent.reason, restored_state, now),
             )
             connection.execute(
-                "UPDATE intents SET state = 'pending', reason = NULL, reason_detail = NULL, "
-                "claimed_by = NULL, updated_at = ? WHERE task_id = ?",
-                (utc_now(self._clock), task_id),
+                "UPDATE intents SET state = ?, issue_number = COALESCE(?, issue_number), "
+                "reason = NULL, reason_detail = NULL, claimed_by = NULL, updated_at = ? "
+                "WHERE task_id = ?",
+                (restored_state, number, now, task_id),
             )
             self._fault("after_intent_row")
             self._bump_revision(connection)
@@ -1015,8 +1021,8 @@ class LocalLedger(Ledger):
         """The audit trail of explicit BLOCKED resolutions for one task (oldest first)."""
         task_id = validate_task_id(task_id)
         rows = self._read_all(
-            "SELECT operator, note, evidence, reason, resolved_at FROM resolutions "
-            "WHERE task_id = ? ORDER BY id",
+            "SELECT operator, note, evidence, reason, restored_state, resolved_at "
+            "FROM resolutions WHERE task_id = ? ORDER BY id",
             (task_id,),
         )
         return [dict(row) for row in rows]

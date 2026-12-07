@@ -22,7 +22,11 @@ Public metadata only, payloads reduced to digests
     so the remote state stays small, reviewable and free of upstream content.  On top of that,
     :func:`~upstream_sync.ledger.records.assert_public_document` refuses the whole write when a
     forbidden key name or a credential-shaped value appears anywhere in the document
-    (``PolicyError``, exit 7).  Two independent layers, both tested.
+    (``PolicyError``, exit 7), when any string is longer than 300 characters or holds control
+    characters, and when an ``https://`` value points at a repository outside the allow-list
+    (``evidence_repositories``, default: the repository that owns the state ref).  Event ids are
+    validated against the four canonical contract shapes, so a free-form blob cannot be
+    published as an id either.  Four layers, all tested.
 
 Read-your-own-write is tolerated, not assumed
     GitHub's contents API is eventually consistent: a read issued right after a successful
@@ -33,12 +37,15 @@ Read-your-own-write is tolerated, not assumed
     in the first place, because the driver always searches for the existing marker before
     creating (see :mod:`upstream_sync.ledger.base`).
 
-The document is versioned and deterministic
-    ``schema_version`` is checked on every read (an unknown version is refused, never guessed),
-    every stored digest is recomputed (a hand-edited document is ``StoreCorruptionError``), and
-    the bytes written are key-sorted compact JSON with a trailing newline — identical state
-    produces identical bytes, so a diff of the state ref is reviewable.  The document is also
-    size bounded: an oversized document is a bug, and a bug must not be committed.
+The document is versioned, migratable and deterministic
+    ``schema_version`` is checked on every read (an unknown version is refused, never guessed)
+    and version ``1`` documents are upgraded in memory and written back as ``2`` on the next
+    mutation, so a state ref written by an earlier build stays readable instead of failing
+    closed on an incompatible field.  Every stored digest is recomputed (a hand-edited document
+    is ``StoreCorruptionError``), and the bytes written are key-sorted compact JSON with a
+    trailing newline — identical state produces identical bytes, so a diff of the state ref is
+    reviewable.  The document is also size bounded: an oversized document is a bug, and a bug
+    must not be committed.
 
 Leases live in the document but do not bump ``revision``
     ``revision`` counts content mutations; a lease acquire/release is ephemeral coordination.
@@ -74,7 +81,7 @@ import base64
 import copy
 import random
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -100,10 +107,11 @@ from .records import (
     assert_public_document,
     canonical_json,
     cursor_digest,
+    decide_abandon,
     decide_begin_intent,
+    decide_block_resolution,
     decide_claim_intent,
     decide_cursor_advance,
-    decide_intent_transition,
     decide_lease,
     decide_lease_renewal,
     decide_mark_created,
@@ -137,7 +145,12 @@ from .records import (
 )
 
 #: Schema version of the remote document (independent of the SQLite schema version).
-DOCUMENT_SCHEMA_VERSION = "1"
+#: ``2`` added ``intents.*.claimed_by`` and the ``resolutions`` audit list.  ``1`` documents are
+#: still *read* (upgraded in memory, written back as ``2`` on the next mutation) so a state ref
+#: written by an earlier build does not become unreadable.
+DOCUMENT_SCHEMA_VERSION = "2"
+#: Document versions this build can read.
+SUPPORTED_DOCUMENT_VERSIONS: tuple[str, ...] = ("1", "2")
 #: CAS attempts before the write is reported as lost.
 DEFAULT_CAS_ATTEMPTS = 5
 #: First (injectable) delay between CAS attempts, in seconds.  Non-zero: a retry loop that never
@@ -214,7 +227,7 @@ _TOP_LEVEL_FIELDS = frozenset(
         "resolutions",
     }
 )
-_RESOLUTION_FIELDS = frozenset({"task_id", "operator", "issue", "reason", "at"})
+_RESOLUTION_FIELDS = frozenset({"task_id", "operator", "issue", "reason", "state", "at"})
 
 
 class StateStore(Protocol):
@@ -259,6 +272,7 @@ class RemoteLedger(Ledger):
         cas_jitter: float = DEFAULT_CAS_JITTER,
         max_document_bytes: int = MAX_DOCUMENT_BYTES,
         lease_reclaimer: Callable[[WriterLease], bool] | None = None,
+        evidence_repositories: Collection[str] | None = None,
         rand: Callable[[], float] = random.random,
     ) -> None:
         self._store = store
@@ -302,6 +316,13 @@ class RemoteLedger(Ledger):
         self._max_document_bytes = max_document_bytes
         self._lease_reclaimer = lease_reclaimer
         self._rand = rand
+        if evidence_repositories is None:
+            # Public metadata may name the repository that owns the state ref, and nothing else:
+            # an issue URL of some *other* repository could name a private project.
+            allowed: tuple[str, ...] = (self._state_repo,)
+        else:
+            allowed = tuple(validate_repo(item) for item in evidence_repositories)
+        self._evidence_repositories = frozenset(item.casefold() for item in allowed)
 
     # -- introspection ----------------------------------------------------
     @property
@@ -311,6 +332,11 @@ class RemoteLedger(Ledger):
     @property
     def ref(self) -> str:
         return self._ref
+
+    @property
+    def evidence_repositories(self) -> frozenset[str]:
+        """Repositories whose URLs may appear in the public document (case-folded)."""
+        return self._evidence_repositories
 
     @property
     def executor_mode(self) -> str:
@@ -376,14 +402,16 @@ class RemoteLedger(Ledger):
                 "the remote ledger document has unknown top-level fields",
                 detail=", ".join(sorted(unknown)),
             )
-        if document.get("schema_version") != DOCUMENT_SCHEMA_VERSION:
+        version = document.get("schema_version")
+        if version not in SUPPORTED_DOCUMENT_VERSIONS:
             raise StoreCorruptionError(
                 "the remote ledger uses an unsupported schema version",
                 detail=(
-                    f"found {document.get('schema_version')!r}, "
-                    f"supported {DOCUMENT_SCHEMA_VERSION!r}; refusing to guess"
+                    f"found {version!r}, supported {list(SUPPORTED_DOCUMENT_VERSIONS)!r}; refusing to guess"
                 ),
             )
+        if version != DOCUMENT_SCHEMA_VERSION:
+            self._upgrade_document(document, str(version))
         revision = document.get("revision")
         if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
             raise StoreCorruptionError("the remote ledger revision is not a non-negative integer")
@@ -409,6 +437,20 @@ class RemoteLedger(Ledger):
                 raise StoreCorruptionError("malformed resolution entry")
         self._validate_entries(document)
         return document
+
+    @staticmethod
+    def _upgrade_document(document: dict[str, Any], version: str) -> None:
+        """Bring a ``1`` document up to the current shape *in memory* (the next write emits 2)."""
+        if version != "1":  # pragma: no cover - defensive: supported but unhandled version
+            raise StoreCorruptionError(
+                "the remote ledger document cannot be upgraded",
+                detail=f"no upgrade path from schema {version!r}",
+            )
+        document.setdefault("resolutions", [])
+        for entry in document["intents"].values():
+            if isinstance(entry, dict):
+                entry.setdefault("claimed_by", None)
+        document["schema_version"] = DOCUMENT_SCHEMA_VERSION
 
     def _validate_entries(self, document: dict[str, Any]) -> None:
         """Recompute every stored digest, so a hand-edited document is refused."""
@@ -445,7 +487,7 @@ class RemoteLedger(Ledger):
 
     def _encode(self, document: Mapping[str, Any]) -> str:
         """Validate and deterministically encode the document as base64 for the contents API."""
-        assert_public_document(document)
+        assert_public_document(document, allowed_repositories=self._evidence_repositories)
         data = encode_document(document)
         if len(data) > self._max_document_bytes:
             raise StateError(
@@ -929,9 +971,8 @@ class RemoteLedger(Ledger):
             if entry is None:
                 raise IntentStateError("no intent is recorded for this task", detail=task_id)
             intent = self._intent_from_entry(task_id, entry)
-            if intent.state == "abandoned":
+            if decide_abandon(intent, reason=reason) == "noop":
                 return "noop", intent
-            decide_intent_transition(intent, action="abandon", target_state="abandoned")
             updated = replace(intent, state="abandoned", reason=reason, updated_at=utc_now(self._clock))
             document["intents"][task_id] = self._intent_entry(updated)
             return "write", updated
@@ -945,34 +986,41 @@ class RemoteLedger(Ledger):
         operator: str,
         note: str,
         evidence: int | None = None,
+        allow_retry: bool = False,
     ) -> Intent:
         task_id = validate_task_id(task_id)
         operator = validate_owner(operator)
-        validate_operator_note(note)  # validated, then *not* published (audit note is local)
-        if evidence is not None and (
-            isinstance(evidence, bool) or not isinstance(evidence, int) or evidence < 1
-        ):
-            raise ContractError("evidence must be a positive issue number", detail=repr(evidence))
+        validate_operator_note(note)  # validated, then *not* published (the state ref is public)
 
         def apply(document: dict[str, Any]) -> tuple[str, Any]:
             entry = document["intents"].get(task_id)
             if entry is None:
                 raise IntentStateError("no intent is recorded for this task", detail=task_id)
             intent = self._intent_from_entry(task_id, entry)
-            if intent.state != "abandoned":
-                raise IntentStateError(
-                    "only a BLOCKED intent can be resolved", detail=f"{task_id} is {intent.state}"
-                )
+            restored_state, number = decide_block_resolution(
+                intent, evidence_issue=evidence, allow_retry=allow_retry
+            )
             now = utc_now(self._clock)
-            updated = replace(intent, state="pending", reason=None, claimed_by=None, updated_at=now)
+            # The URL is not synthesized here: ``intent.repo`` is the *upstream* repository, and
+            # the issue lives in the target repository that owns this state ref.  The number is
+            # the durable knowledge; the backend re-reads it and the URL comes back from the API.
+            updated = replace(
+                intent,
+                state=restored_state,
+                issue_number=number if number is not None else intent.issue_number,
+                reason=None,
+                claimed_by=None,
+                updated_at=now,
+            )
             document["intents"][task_id] = self._intent_entry(updated)
             audit = document.setdefault("resolutions", [])
             audit.append(
                 {
                     "task_id": task_id,
                     "operator": operator,
-                    "issue": evidence,
+                    "issue": number,
                     "reason": intent.reason,
+                    "state": restored_state,
                     "at": now,
                 }
             )
@@ -980,6 +1028,23 @@ class RemoteLedger(Ledger):
             return "write", updated
 
         return self._mutate(apply, message=f"upstream-sync: resolve block {task_id}")
+
+    def resolutions(self, task_id: str) -> list[dict[str, Any]]:
+        """Audit trail of BLOCKED resolutions for one task (oldest first, note never published)."""
+        task_id = validate_task_id(task_id)
+        document, _sha = self._read_document()
+        return [
+            {
+                "operator": entry["operator"],
+                "note": None,
+                "evidence": entry["issue"],
+                "reason": entry["reason"],
+                "restored_state": entry["state"],
+                "resolved_at": entry["at"],
+            }
+            for entry in document.get("resolutions", [])
+            if isinstance(entry, dict) and entry.get("task_id") == task_id
+        ]
 
     def pending_intents(
         self,
@@ -1157,13 +1222,11 @@ class RemoteLedger(Ledger):
             existing = None if entry is None else self._lease_from_entry(scope, entry)
             moment = self.now()
             decision = decide_lease(existing, scope=scope, owner=owner, now=moment)
-            # PROTOCOL.md §Claim: a takeover has to check liveness, not only a clock.
-            if (
-                decision == "held"
-                and existing is not None
-                and existing.owner != owner
-                and not self._owner_is_alive(existing)
-            ):
+            # PROTOCOL.md §Claim: a takeover has to check liveness, not only a clock.  The check
+            # also runs for a lease with the *same* owner string: a workflow re-run naturally
+            # reuses its run id, and a dead owner must be reclaimed immediately rather than
+            # after the TTL.  Same owner + alive is still a conflict (two live writers).
+            if decision == "held" and existing is not None and not self._owner_is_alive(existing):
                 decision = "takeover"
             if (
                 decision == "takeover"

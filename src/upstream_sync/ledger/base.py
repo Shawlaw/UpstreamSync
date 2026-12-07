@@ -53,6 +53,15 @@ A create failure is never retried
     A failure of the *lookup* itself (network flake) propagates instead of blocking: nothing
     was created, the intent stays ``creating``, and the next run re-enters this table.
 
+Re-observed identity with changed content is BLOCKED, never skipped
+    ``docs/architecture.md`` (ruling #10) and ``PROTOCOL.md`` §幂等键: an edited release keeps its
+    ``release:<id>`` identity, so its task id is unchanged and the ledger must report BLOCKED
+    instead of treating the event as handled.  :meth:`ScanDriver.plan` compares the planned
+    payload digest with the stored one for *accounted-for* events too — the path
+    ``begin_intent`` never reaches — and ``run`` durably abandons the intent with reason
+    ``content-changed`` before raising.  That is the only reason allowed to retire a *verified*
+    intent (:func:`~upstream_sync.ledger.records.decide_abandon`).
+
 Executor mode is enforced in two places
     The driver refuses to be constructed against a ledger configured for the other mode
     (:class:`~upstream_sync.ledger.records.ExecutorModeError`), and each backend refuses a
@@ -68,6 +77,7 @@ Everything is injectable
 
 from __future__ import annotations
 
+import contextlib
 import random
 import time
 from abc import ABC, abstractmethod
@@ -77,6 +87,7 @@ from typing import Any, Protocol
 
 from ..errors import ContractError
 from .records import (
+    CONTENT_CHANGED_REASON,
     DEFAULT_LEASE_SECONDS,
     SCAN_SCOPE,
     BlockedError,
@@ -90,6 +101,7 @@ from .records import (
     StaleFenceError,
     WriterLease,
     digest_text,
+    parse_timestamp,
     payload_digest,
     repo_scope,
     utc_now,
@@ -184,6 +196,11 @@ class WriterLeaseHandle:
         )
 
     # -- lifecycle ------------------------------------------------------
+    def renew(self, lease_seconds: int | float) -> WriterLease:
+        """Heartbeat: extend this lease without changing its fence or epoch."""
+        self._lease = self._ledger.renew_writer(self, lease_seconds=lease_seconds)
+        return self._lease
+
     def release(self) -> bool:
         """Release the lease.  Idempotent; returns whether this call released it."""
         if self._released:
@@ -304,14 +321,48 @@ class Ledger(ABC):
         """
 
     @abstractmethod
-    def resolve_block(self, task_id: str, *, operator: str, note: str, evidence: int | None = None) -> Intent:
-        """Explicitly un-block a BLOCKED intent (``abandoned -> pending``), with an audit trail.
+    def resolve_block(
+        self,
+        task_id: str,
+        *,
+        operator: str,
+        note: str,
+        evidence: int | None = None,
+        allow_retry: bool = False,
+    ) -> Intent:
+        """Explicitly un-block a BLOCKED intent, restoring the state that matches what is known.
 
         This is the only way out of BLOCKED.  It requires a named ``operator`` and a short
-        ``note``, appends an audit record (``resolutions``) and returns the intent to
-        ``pending`` so the next scan re-verifies it — which still means: search for the marker
-        before creating.  ``evidence`` is the issue number the operator verified by hand, when
-        there is one.
+        ``note``, appends an audit record and restores the intent to:
+
+        * ``created`` with the known issue number (recorded on the intent, or ``evidence`` —
+          the number the operator verified by hand).  The next scan re-reads that issue with
+          bounded retries before it searches for the marker, so a lagging *search* can no longer
+          turn a known issue into a second one.
+        * ``creating`` when no number is known: the next scan performs a bounded marker search
+          and BLOCKS when the marker never appears.  It does not create.
+        * ``pending`` only when the operator explicitly passes ``allow_retry=True`` ("I checked:
+          no issue exists, try once more").  Even that path searches with the full retry budget
+          (and reads a recorded number back) before it POSTs.
+
+        Resolving a ``content-changed`` block does **not** accept the new content: the recorded
+        payload digest is never overwritten, so the next scan blocks again unless the offered
+        payload returns to the recorded one.  A real content change has to be realised as a new
+        event (a new identity), which is exactly what the ruling asks for.
+
+        Who may call this is an authorization decision the caller owns: the ledger binds the
+        operator name into the audit trail but cannot authenticate it, so the CLI must gate the
+        command.  In cloud mode the human ``note`` is validated and then discarded (the state
+        ref is public); the local store keeps it.
+        """
+
+    @abstractmethod
+    def resolutions(self, task_id: str) -> list[dict[str, Any]]:
+        """Audit trail of explicit BLOCKED resolutions for one task, oldest first.
+
+        Each entry has ``operator``, ``note`` (``None`` in the remote backend: the note is not
+        published), ``evidence`` (issue number or ``None``), ``reason`` (the block reason that
+        was resolved) and ``resolved_at``.
         """
 
     @abstractmethod
@@ -427,6 +478,21 @@ class PlannedEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentConflict:
+    """A re-observed event whose identity is unchanged but whose payload is not.
+
+    ``docs/architecture.md`` (ruling #10) and ``PROTOCOL.md`` §幂等键: the task id stays the
+    same, so the ledger must report BLOCKED — never quietly treat the event as already handled
+    and never overwrite the recorded digest.
+    """
+
+    task_id: str
+    event_id: str
+    stored_digest: str
+    offered_digest: str
+
+
+@dataclass(frozen=True, slots=True)
 class ScanPlan:
     """Result of :meth:`ScanDriver.plan`."""
 
@@ -436,6 +502,7 @@ class ScanPlan:
     events: tuple[PlannedEvent, ...]
     skipped: tuple[str, ...]
     cursor: Cursor | None
+    conflicts: tuple[ContentConflict, ...] = ()
 
     @property
     def pending_task_ids(self) -> tuple[str, ...]:
@@ -678,6 +745,8 @@ class ScanDriver:
         ref: str,
         stream: str,
         events: Sequence[EventPlan],
+        *,
+        block_conflicts: bool = False,
     ) -> ScanPlan:
         """Compute the events still pending, with ledger-assigned sequence positions.
 
@@ -686,6 +755,15 @@ class ScanDriver:
         or when its intent is ``verified`` *and* its disposition is recorded.  A repeated scan
         over unchanged upstream therefore produces an empty plan: no intent, no issue, no
         cursor write (``DESIGN.md`` §状态与幂等: 若上游无变动不建 Issue).
+
+        **A re-observed identity is only "accounted for" if its content did not change.**  The
+        planned payload digest is compared with the digest the ledger stored for that task id —
+        for skipped events too, which is the path ``begin_intent`` never reaches.  On a mismatch
+        the event is reported in :attr:`ScanPlan.conflicts` (never silently skipped); with
+        ``block_conflicts=True`` the intent is durably abandoned with reason
+        :data:`~upstream_sync.ledger.records.CONTENT_CHANGED_REASON` and
+        :class:`BlockedError` is raised.  Booking a block is a write, so ``block_conflicts``
+        requires the caller to hold the writer lease (``run`` does).
         """
         repo = validate_repo(repo)
         ref = validate_ref(ref)
@@ -696,6 +774,7 @@ class ScanDriver:
         position = cursor.position if cursor is not None else 0
         planned: list[PlannedEvent] = []
         skipped: list[str] = []
+        conflicts: list[ContentConflict] = []
         seen: set[str] = set()
         for item in events:
             if not isinstance(item, EventPlan):
@@ -706,11 +785,23 @@ class ScanDriver:
                 raise ContractError("duplicate event_id in one scan plan", detail=event_id)
             seen.add(event_id)
             validate_sha(item.cursor_sha, stream=stream)
-            if cursor is not None and cursor.event_id == event_id and cursor.sha != item.cursor_sha:
-                raise ContractError(
-                    "the cursor already names this event with a different sha",
-                    detail=f"{event_id}: committed sha {cursor.sha or '-'}, offered {item.cursor_sha or '-'}",
+            payload = dict(item.payload) if item.payload is not None else {}
+            offered_digest = payload_digest(payload)
+            existing = self._ledger.get_intent(task_id)
+            if (
+                existing is not None
+                and existing.state != "abandoned"
+                and existing.payload_digest != offered_digest
+            ):
+                conflicts.append(
+                    ContentConflict(
+                        task_id=task_id,
+                        event_id=event_id,
+                        stored_digest=existing.payload_digest,
+                        offered_digest=offered_digest,
+                    )
                 )
+                continue
             if self._is_accounted_for(task_id, cursor, event_id, item.cursor_sha):
                 skipped.append(task_id)
                 continue
@@ -737,6 +828,8 @@ class ScanDriver:
                     ),
                 )
             )
+        if conflicts and block_conflicts:
+            self._block_content_changes(conflicts)
         return ScanPlan(
             repo=repo,
             ref=ref,
@@ -744,6 +837,36 @@ class ScanDriver:
             events=tuple(planned),
             skipped=tuple(skipped),
             cursor=cursor,
+            conflicts=tuple(conflicts),
+        )
+
+    def _block_content_changes(self, conflicts: Sequence[ContentConflict]) -> None:
+        """Durably abandon each conflicted intent, then raise BLOCKED (never a silent skip).
+
+        Retiring a *verified* intent is only legal for this exact reason
+        (:func:`~upstream_sync.ledger.records.decide_abandon`), which is what lets the ruling be
+        enforced without weakening "terminal intents are never rewritten".
+        """
+        first = conflicts[0]
+        for conflict in conflicts:
+            detail = (
+                f"re-observed {conflict.event_id} with different content "
+                f"(stored digest {conflict.stored_digest[:12]}…, offered "
+                f"{conflict.offered_digest[:12]}…): the task id is unchanged, so per "
+                "PROTOCOL.md §幂等键 the event is BLOCKED instead of silently skipped"
+            )
+            with contextlib.suppress(IntentStateError):
+                # Already blocked by a concurrent run in the same lease-less window; the raise
+                # below still refuses the scan, so nothing is silently skipped.
+                self._ledger.abandon_intent(conflict.task_id, CONTENT_CHANGED_REASON, detail=detail)
+        raise BlockedError(
+            "a re-observed event changed its content while keeping its identity",
+            task_id=first.task_id,
+            reason=CONTENT_CHANGED_REASON,
+            detail=(
+                f"{first.event_id}: task {first.task_id} is BLOCKED; realise the change as a new "
+                "event or resolve the block explicitly"
+            ),
         )
 
     def _is_accounted_for(self, task_id: str, cursor: Cursor | None, event_id: str, cursor_sha: str) -> bool:
@@ -1053,9 +1176,18 @@ class ScanDriver:
         self._assert_executor_mode()
         # A scan with no pending event and no lost record has nothing to write, so it must not
         # take a lease either: on the remote store every lease write is a git commit, and
-        # "若上游无变动不建 Issue、不写无意义 commit" includes the state ref itself.
+        # "若上游无变动不建 Issue、不写无意义 commit" includes the state ref itself.  That early
+        # return is *not* a success signal for a stuck stream, though: the blocked check below is
+        # read-only and runs before it.
         probe = self.plan(repo, ref, stream, events)
-        if not probe.events and not self.recoverable_intents(repo, ref=ref, stream=stream):
+        blocked_probe = self._ledger.blocked_intents(repo, ref=ref, stream=stream)
+        if blocked_probe:
+            self._raise_blocked(repo, ref, stream, blocked_probe)
+        if (
+            not probe.events
+            and not probe.conflicts
+            and not self.recoverable_intents(repo, ref=ref, stream=stream)
+        ):
             return ScanOutcome(
                 repo=repo,
                 ref=ref,
@@ -1074,7 +1206,7 @@ class ScanDriver:
             try:
                 self._refuse_when_blocked(repo, ref, stream)
                 self.recover_records(repo, ref=ref, stream=stream)
-                plan = self.plan(repo, ref, stream, events)
+                plan = self.plan(repo, ref, stream, events, block_conflicts=True)
                 return self._execute(plan, lease)
             finally:
                 self._fence = None
@@ -1087,6 +1219,7 @@ class ScanDriver:
         verified: list[str] = []
         recorded: list[str] = []
         for event in plan.events:
+            self._keep_leases(lease)
             intent = self.intent(event)
             if intent.state == "verified":
                 # Recovered after a crash between verify and commit_cursor: the proof is
@@ -1122,6 +1255,18 @@ class ScanDriver:
             took_over=lease.took_over,
         )
 
+    def _keep_leases(self, lease: ScanLease) -> None:
+        """Renew the writer leases when less than a third of the TTL is left.
+
+        A scan that outlives ``lease_seconds`` looks dead: another runner may take the
+        repository over (PROTOCOL.md §Claim), which is legal but wasteful.  Renewing between
+        events keeps a long scan *and* a recovered crash distinguishable; the write cost is one
+        lease update per third of the TTL, not per event.
+        """
+        if lease.remaining(self._ledger.now()) > (self._lease_seconds / 3.0):
+            return
+        lease.renew(self._lease_seconds)
+
     def _resolve(self, event: PlannedEvent, intent: Intent | None = None) -> tuple[bool, IssueSnapshot]:
         """Return ``(was_created_now, snapshot)`` for one planned event, following the table.
 
@@ -1131,7 +1276,15 @@ class ScanDriver:
         if intent is None:
             intent = self._require_intent(event)
         if intent.state == "pending":
-            snapshot = self.lookup(event, attempts=1)
+            # ``pending`` is "no create was attempted *by us*", but a marker can still exist:
+            # an operator may have created it, an older build may have lost the response, or a
+            # resolved block may have left one behind.  One immediate search is not a search, so
+            # the full retry budget applies — and a recorded issue number is read back first.
+            if intent.issue_number is not None:
+                known = self._read_known_issue(event, intent)
+                if known is not None:
+                    return False, known
+            snapshot = self.lookup(event, attempts=self._lookup_attempts)
             if snapshot is not None:
                 # An issue carrying this exact id already exists: adopt it, never duplicate it.
                 self._ledger.mark_intent_created(event.task_id, snapshot.number, snapshot.url)
@@ -1181,8 +1334,11 @@ class ScanDriver:
 
     def _refuse_when_blocked(self, repo: str, ref: str, stream: str) -> None:
         blocked = self._ledger.blocked_intents(repo, ref=ref, stream=stream)
-        if not blocked:
-            return
+        if blocked:
+            self._raise_blocked(repo, ref, stream, blocked)
+
+    @staticmethod
+    def _raise_blocked(repo: str, ref: str, stream: str, blocked: Sequence[Intent]) -> None:
         first = blocked[0]
         raise BlockedError(
             "the stream is BLOCKED and will not advance until the task is resolved explicitly",
@@ -1228,6 +1384,16 @@ class ScanLease:
     def __init__(self, scan_handle: WriterLeaseHandle, repo_handle: WriterLeaseHandle) -> None:
         self._handles = (scan_handle, repo_handle)
         self._released = False
+
+    # -- lifetime --------------------------------------------------------
+    def remaining(self, now: float) -> float:
+        """Seconds until the *earliest* of the two leases expires (may be negative)."""
+        return min(parse_timestamp(handle.expires_at) - now for handle in self._handles)
+
+    def renew(self, lease_seconds: int | float) -> None:
+        """Heartbeat both leases, so a scan that outlives the TTL does not look dead."""
+        for handle in self._handles:
+            handle.renew(lease_seconds)
 
     @property
     def scan(self) -> WriterLease:

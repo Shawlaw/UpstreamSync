@@ -50,7 +50,7 @@ TASK = "task-" + "d" * 64
 TASK_B = "task-" + "e" * 64
 SHA_1 = "1" * 40
 SHA_2 = "2" * 40
-EVENTS = (EventPlan(event_id="commit-range:a..b", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),)
+EVENTS = (EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),)
 BACKENDS = ("local", "remote")
 
 
@@ -343,7 +343,7 @@ def test_u05_kill_at_every_stage_recovers_without_duplicates(
     if point.record_after_recovery:
         assert record is not None
         assert record.disposition == "deferred"
-        assert record.evidence["event_id"] == "commit-range:a..b"
+        assert record.evidence["event_id"] == "commit-range:range"
         assert ledger.pending_intents(REPO) == []
     else:
         assert record is None
@@ -515,7 +515,7 @@ def test_u05_blocked_event_stops_the_stream_before_any_write(workspace: Any, bac
     ledger = space.open()
     ledger.begin_intent(
         TASK,
-        event_id="commit-range:a..b",
+        event_id="commit-range:range",
         repo=REPO,
         ref=REF,
         stream=STREAM,
@@ -526,8 +526,8 @@ def test_u05_blocked_event_stops_the_stream_before_any_write(workspace: Any, bac
     revision = ledger.revision
 
     events = (
-        EventPlan(event_id="commit-range:a..b", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
-        EventPlan(event_id="commit-range:b..c", task_id=TASK_B, payload={"title": "two"}, cursor_sha=SHA_2),
+        EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
+        EventPlan(event_id="release:7", task_id=TASK_B, payload={"title": "two"}, cursor_sha=SHA_2),
     )
     with pytest.raises(BlockedError) as caught:
         _driver(ledger, tracker).run(REPO, REF, STREAM, events)
@@ -547,7 +547,7 @@ def test_u05_pending_event_missing_from_the_plan_cannot_be_skipped(workspace: An
     ledger = space.open()
     ledger.begin_intent(
         TASK,
-        event_id="commit-range:a..b",
+        event_id="commit-range:range",
         repo=REPO,
         ref=REF,
         stream=STREAM,
@@ -572,7 +572,7 @@ def test_u05_cursor_cannot_skip_a_pending_event(workspace: Any, backend: str) ->
     ledger = space.open()
     ledger.begin_intent(
         TASK,
-        event_id="commit-range:a..b",
+        event_id="commit-range:range",
         repo=REPO,
         ref=REF,
         stream=STREAM,
@@ -584,7 +584,7 @@ def test_u05_cursor_cannot_skip_a_pending_event(workspace: Any, backend: str) ->
             REPO,
             REF,
             STREAM,
-            Cursor.design(REPO, REF, STREAM, sha=SHA_2, event_id="commit-range:b..c", position=2),
+            Cursor.design(REPO, REF, STREAM, sha=SHA_2, event_id="commit-range:range", position=2),
         )
     assert ledger.get_cursor(REPO, REF, STREAM) is None
 
@@ -669,26 +669,35 @@ def test_u05_plan_rejects_duplicate_events(workspace: Any, backend: str) -> None
     space = workspace(backend)
     driver = _driver(space.open(), FakeBackend())
     events = (
-        EventPlan(event_id="commit-range:a..b", task_id=TASK, cursor_sha=SHA_1),
-        EventPlan(event_id="commit-range:a..b", task_id=TASK_B, cursor_sha=SHA_1),
+        EventPlan(event_id="commit-range:range", task_id=TASK, cursor_sha=SHA_1),
+        EventPlan(event_id="commit-range:range", task_id=TASK_B, cursor_sha=SHA_1),
     )
     with pytest.raises(ContractError):
         driver.plan(REPO, REF, STREAM, events)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_u05_plan_rejects_a_replayed_event_with_a_new_sha(workspace: Any, backend: str) -> None:
+def test_u05_plan_treats_a_new_range_as_a_new_event(workspace: Any, backend: str) -> None:
+    """``commit-range:range`` is the canonical key for *every* range, so a new range is planned."""
     space = workspace(backend)
     tracker = FakeBackend()
     _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
     driver = _driver(space.open(), tracker)
-    with pytest.raises(ContractError):
-        driver.plan(
-            REPO,
-            REF,
-            STREAM,
-            (EventPlan(event_id="commit-range:a..b", task_id=TASK, cursor_sha=SHA_2),),
-        )
+    new_range = EventPlan(
+        event_id="commit-range:range", task_id=TASK_B, payload={"title": "next"}, cursor_sha=SHA_2
+    )
+    plan = driver.plan(REPO, REF, STREAM, (new_range,))
+    assert [item.task_id for item in plan.events] == [TASK_B]
+    assert plan.events[0].position == 2
+    assert plan.skipped == ()
+    outcome = driver.run(REPO, REF, STREAM, (new_range,))
+    assert outcome.created == (TASK_B,)
+    # Once accounted for, replaying the identical event is skipped.
+    replay = _driver(space.open(), tracker).plan(REPO, REF, STREAM, (new_range,))
+    assert replay.events == ()
+    assert replay.skipped == (TASK_B,)
+    trailing = space.current.get_cursor(REPO, REF, STREAM)
+    assert trailing is not None and trailing.position == 2
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -698,7 +707,7 @@ def test_u05_plan_assigns_contiguous_positions_from_the_cursor(workspace: Any, b
     ledger = space.open()
     driver = _driver(ledger, tracker)
     events = (
-        EventPlan(event_id="commit-range:a..b", task_id=TASK, cursor_sha=SHA_1),
+        EventPlan(event_id="commit-range:range", task_id=TASK, cursor_sha=SHA_1),
         EventPlan(event_id="release:7", task_id=TASK_B, cursor_sha=SHA_2),
     )
     plan = driver.plan(REPO, REF, STREAM, events)
@@ -751,10 +760,10 @@ def test_u05_disposition_survives_and_updates_are_controlled(workspace: Any, bac
     assert ledger.find_task(TASK).disposition == "deferred"
 
     ported = ledger.record_disposition(
-        TASK, "ported", evidence={"commit_sha": SHA_1, "pr_url": "https://example.test/pull/9"}
+        TASK, "ported", evidence={"commit_sha": SHA_1, "pr_url": "https://github.com/Owner/Target/pull/9"}
     )
     assert ported.disposition == "ported"
-    assert ledger.find_task(TASK).evidence["pr_url"] == "https://example.test/pull/9"
+    assert ledger.find_task(TASK).evidence["pr_url"] == "https://github.com/Owner/Target/pull/9"
     with pytest.raises(StateError):
         ledger.record_disposition(TASK, "deferred")
     assert ledger.record_disposition(TASK, "deferred", allow_override=True).disposition == "deferred"
@@ -837,15 +846,41 @@ def test_u05_verify_and_lookup_backoff_sleeps_between_attempts(tmp_path: Path) -
             tracker,
             owner="backoff-runner",
             verify_attempts=4,
+            lookup_attempts=1,
             sleep=sleeps.append,
             rand=lambda: 1.0,
         )
-        outcome = driver.run(REPO, REF, STREAM, EVENTS)
-    assert outcome.verified == (TASK,)
+        event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+        driver.intent(event)
+        created = driver.create(event)
+        tracker.read_lag = 3
+        driver.verify(event, created)
+        assert ledger.get_intent(TASK).state == "verified"
     assert len(sleeps) == 3, "three gaps between four read-back attempts"
     assert all(delay > 0 for delay in sleeps), f"no zero-delay retries allowed: {sleeps}"
     assert sleeps == sorted(sleeps), "the delay must grow (exponential backoff)"
     assert sleeps[0] <= DEFAULT_RETRY_DELAY + 1e-9
+
+
+def test_u05_lookup_backoff_sleeps_between_marker_searches(tmp_path: Path) -> None:
+    tracker = FakeBackend()
+    tracker.lookup_lag = 2
+    sleeps: list[float] = []
+    with LocalLedger(tmp_path / "backoff2.sqlite", clock=FakeClock()) as ledger:
+        driver = ScanDriver(
+            ledger,
+            tracker,
+            owner="backoff-runner",
+            lookup_attempts=3,
+            sleep=sleeps.append,
+            rand=lambda: 1.0,
+        )
+        event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+        driver.intent(event)
+        assert driver.lookup(event, attempts=3) is None
+    assert len(sleeps) == 2
+    assert all(delay > 0 for delay in sleeps)
+    assert sleeps[0] < sleeps[1]
 
 
 def test_u05_backoff_is_capped_and_never_above_the_cap(tmp_path: Path) -> None:
@@ -938,7 +973,8 @@ def test_u05_resolve_block_requires_an_operator_and_never_duplicates(workspace: 
     resolved = space.current.resolve_block(
         TASK, operator="ops-bot", note=f"verified issue #{number} by hand", evidence=number
     )
-    assert resolved.state == "pending"
+    assert resolved.state == "created", "a known issue number must be restored, not discarded"
+    assert resolved.issue_number == number
     assert resolved.reason is None
     if space.backend == "local":
         audit = space.current.resolutions(TASK)
@@ -968,7 +1004,7 @@ def test_u05_resolve_block_refuses_a_non_blocked_intent(workspace: Any, backend:
     ledger = space.open()
     ledger.begin_intent(
         TASK,
-        event_id="commit-range:a..b",
+        event_id="commit-range:range",
         repo=REPO,
         ref=REF,
         stream=STREAM,
@@ -999,3 +1035,338 @@ def test_u05_marker_whose_number_differs_from_the_intent_is_blocked(workspace: A
         driver.verify(event, snapshot)
     assert caught.value.reason == "marker-number-mismatch"
     assert ledger.get_cursor(REPO, REF, STREAM) is None
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — F1: resolve_block must not create a duplicate
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_with_a_known_issue_number_adopts_it(workspace: Any, backend: str) -> None:
+    """Repro A: the intent knows issue #1 and the operator confirms #1; the search lags."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    number = tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")  # the issue exists ...
+    ledger.mark_intent_creating(TASK)
+    ledger.mark_intent_created(TASK, number, tracker.issues[number]["url"])
+    ledger.abandon_intent(TASK, "issue-not-visible", detail="the issue was not readable")
+    tracker.lookup_lag = 99  # ... but the *search* never sees it
+    assert number == 1
+
+    resolved = space.current.resolve_block(
+        TASK, operator="ops-bot", note=f"checked issue #{number}", evidence=number
+    )
+    assert resolved.state == "created"
+    assert resolved.issue_number == number
+    assert resolved.reason is None
+
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+    assert outcome.adopted == (TASK,)
+    assert outcome.created == ()
+    assert tracker.create_calls == 0, "a known issue number must never be re-created"
+    assert len(tracker.issues) == 1
+    assert space.current.get_cursor(REPO, REF, STREAM).position == 1
+    assert space.current.find_task(TASK) is not None
+    audit = space.current.resolutions(TASK)
+    assert audit[-1]["evidence"] == number
+    assert audit[-1]["restored_state"] == "created"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_after_a_lost_create_response_adopts_when_the_search_lags(
+    workspace: Any, backend: str
+) -> None:
+    """Repro B: the POST landed, the search lags one attempt, no number was recorded."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    ledger.mark_intent_creating(TASK)  # ... and then the response was lost
+    tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")
+    ledger.abandon_intent(TASK, "create-outcome-unknown", detail="no marker was visible")
+    tracker.lookup_lag = 1  # the first search after the resolution still lags
+
+    resolved = space.current.resolve_block(TASK, operator="ops-bot", note="no number known")
+    assert resolved.state == "creating", "without a number the next run must search, not create"
+
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+    assert outcome.adopted == (TASK,)
+    assert tracker.create_calls == 0, "the create happened before the crash, not now"
+    assert len(tracker.issues) == 1
+    assert space.current.get_cursor(REPO, REF, STREAM).position == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_without_knowledge_reblocks_instead_of_creating(
+    workspace: Any, backend: str
+) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    ledger.mark_intent_creating(TASK)
+    ledger.abandon_intent(TASK, "create-failed", detail="the request never left")
+    spaces = space.current
+    assert spaces.resolve_block(TASK, operator="ops-bot", note="no marker anywhere").state == "creating"
+
+    with pytest.raises(BlockedError):
+        _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+    assert tracker.create_calls == 0
+    assert space.current.get_cursor(REPO, REF, STREAM) is None
+    assert space.current.get_intent(TASK).state == "abandoned"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_can_explicitly_allow_one_retry(workspace: Any, backend: str) -> None:
+    """An operator who verified that no issue exists may authorise exactly one more attempt."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    ledger.mark_intent_creating(TASK)
+    ledger.abandon_intent(TASK, "create-failed", detail="the request never left")
+
+    resolved = space.current.resolve_block(
+        TASK, operator="ops-bot", note="searched by hand, nothing exists", allow_retry=True
+    )
+    assert resolved.state == "pending"
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+    assert outcome.created == (TASK,)
+    assert tracker.create_calls == 1
+    assert len(tracker.issues) == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_retry_still_searches_before_creating(workspace: Any, backend: str) -> None:
+    """Even the explicit ``allow_retry`` path searches with the full budget before it creates."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    number = tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")  # the issue does exist
+    ledger.abandon_intent(TASK, "caller-blocked", detail="needs a human")
+    tracker.lookup_lag = 1  # the first search after the resolution lags
+    assert number == 1
+
+    resolved = space.current.resolve_block(
+        TASK, operator="ops-bot", note="no answer from search, retry", allow_retry=True
+    )
+    assert resolved.state == "pending"
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, EVENTS)
+    assert outcome.adopted == (TASK,)
+    assert tracker.create_calls == 0, "the retry path must search before it creates"
+    assert len(tracker.issues) == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolve_block_rejects_a_conflicting_issue_number(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    driver = _driver(ledger, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    ledger.mark_intent_creating(TASK)
+    ledger.mark_intent_created(TASK, 7, "https://github.com/Owner/Target/issues/7")
+    ledger.abandon_intent(TASK, "verify-failed")
+    with pytest.raises(StateError):
+        space.current.resolve_block(TASK, operator="ops-bot", note="wrong issue", evidence=8)
+    assert space.current.get_intent(TASK).state == "abandoned"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — F2: changed content with the same identity is BLOCKED
+# --------------------------------------------------------------------------
+def _release_payload(title: str) -> dict[str, Any]:
+    return {"title": title, "markdown": f"## {title}", "type": "upstream.port"}
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_changed_payload_is_blocked_not_skipped(workspace: Any, backend: str) -> None:
+    """``docs/architecture.md``: same id + different content = BLOCKED, never a silent skip."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    first_event = EventPlan(
+        event_id="release:9",
+        task_id=TASK,
+        payload=_release_payload("old"),
+        cursor_sha=SHA_1,
+    )
+    _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (first_event,))
+    stored = space.current.get_intent(TASK)
+    assert stored is not None and stored.state == "verified"
+    revision = space.current.revision
+    issue_body = tracker.issues[1]["body"]
+
+    edited_event = EventPlan(
+        event_id="release:9",
+        task_id=TASK,
+        payload=_release_payload("EDITED"),
+        cursor_sha=SHA_1,
+    )
+    with pytest.raises(BlockedError) as caught:
+        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (edited_event,))
+    assert caught.value.reason == "content-changed"
+    assert caught.value.task_id == TASK
+    blocked = space.current.blocked_intents("Owner/Upstream", ref=REF, stream="releases")
+    assert [item.task_id for item in blocked] == [TASK]
+    assert blocked[0].reason == "content-changed"
+    # The recorded identity and the issue are untouched; nothing was re-created.
+    after = space.current.get_intent(TASK)
+    assert after.payload_digest == stored.payload_digest
+    assert tracker.create_calls == 1
+    assert tracker.issues[1]["body"] == issue_body
+    assert space.current.revision > revision
+
+    # And it stays blocked: a later scan refuses instead of reporting success.
+    with pytest.raises(BlockedError):
+        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (edited_event,))
+
+    # Resolving the block does not silently accept the new content: the ledger never overwrites
+    # the recorded digest, so the next scan blocks again until the caller offers the old payload.
+    space.current.resolve_block(
+        TASK, operator="ops-bot", note="checked: the release really was edited", evidence=1
+    )
+    with pytest.raises(BlockedError) as again:
+        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (edited_event,))
+    assert again.value.reason == "content-changed"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_changed_payload_is_reported_by_plan(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    first_event = EventPlan(
+        event_id="release:9", task_id=TASK, payload=_release_payload("old"), cursor_sha=SHA_1
+    )
+    _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (first_event,))
+    edited_event = EventPlan(
+        event_id="release:9", task_id=TASK, payload=_release_payload("EDITED"), cursor_sha=SHA_1
+    )
+    plan = _driver(space.open(), tracker).plan("Owner/Upstream", REF, "releases", (edited_event,))
+    assert [conflict.task_id for conflict in plan.conflicts] == [TASK]
+    assert plan.conflicts[0].event_id == "release:9"
+    assert plan.conflicts[0].stored_digest != plan.conflicts[0].offered_digest
+    assert plan.skipped == (), "a content change must never be reported as skipped"
+    # A pure plan does not write: the durable block is booked by run()/block_conflicts.
+    assert space.current.get_intent(TASK).state == "verified"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_unchanged_payload_is_still_skipped(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    event = EventPlan(event_id="release:9", task_id=TASK, payload=_release_payload("old"), cursor_sha=SHA_1)
+    _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (event,))
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (event,))
+    assert outcome.skipped == (TASK,)
+    assert outcome.created == ()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — F3: a blocked stream is never reported as success
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_blocked_stream_fails_even_with_an_empty_plan(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    ledger = space.open()
+    ledger.begin_intent(
+        TASK,
+        event_id="commit-range:range",
+        repo=REPO,
+        ref=REF,
+        stream=STREAM,
+        payload={"title": "one"},
+        position=1,
+    )
+    ledger.abandon_intent(TASK, "create-failed", detail="no marker")
+    revision = ledger.revision
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, FakeBackend()).run(REPO, REF, STREAM, ())
+    assert caught.value.task_id == TASK
+    assert caught.value.reason == "create-failed"
+    assert ledger.revision == revision, "refusing must not write"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — also noted: heartbeat, protocol surface
+# --------------------------------------------------------------------------
+def test_u05_scan_renews_its_leases_when_the_ttl_runs_low(tmp_path: Path) -> None:
+    """A scan that outlives half its budget must heartbeat instead of looking dead."""
+    clock = FakeClock()
+
+    class SlowBackend(FakeBackend):
+        def create_task_issue(self, event: Any) -> Any:
+            clock.advance(50)  # a slow API call eats most of the 60 s lease
+            return super().create_task_issue(event)
+
+    tracker = SlowBackend()
+    renewals: list[str] = []
+    ledger = LocalLedger(tmp_path / "renew.sqlite", clock=clock)
+    original = ledger.renew_writer
+
+    def counting(handle: Any, *, lease_seconds: int | float = 900) -> Any:
+        renewals.append(handle.scope)
+        return original(handle, lease_seconds=lease_seconds)
+
+    ledger.renew_writer = counting  # type: ignore[method-assign]
+    try:
+        driver = ScanDriver(
+            ledger,
+            tracker,
+            owner="slow-runner",
+            lease_seconds=60,
+            sleep=lambda _d: None,
+            rand=lambda: 1.0,
+            retry_delay=0.0,
+        )
+        events = (
+            EventPlan(
+                event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1
+            ),
+            EventPlan(event_id="release:7", task_id=TASK_B, payload={"title": "two"}, cursor_sha=SHA_2),
+        )
+        outcome = driver.run(REPO, REF, STREAM, events)
+    finally:
+        ledger.close()
+    assert outcome.created == (TASK, TASK_B)
+    assert "scan" in renewals and "repo:owner/upstream" in renewals, renewals
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_resolutions_is_part_of_the_ledger_protocol(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    ledger = space.open()
+    ledger.begin_intent(
+        TASK,
+        event_id="release:9",
+        repo=REPO,
+        ref=REF,
+        stream="releases",
+        payload={"title": "one"},
+        position=1,
+    )
+    ledger.abandon_intent(TASK, "caller-blocked", detail="needs a human")
+    ledger.resolve_block(TASK, operator="ops-bot", note="checked", allow_retry=True)
+    audit = ledger.resolutions(TASK)
+    assert len(audit) == 1
+    assert audit[0]["operator"] == "ops-bot"
+    assert audit[0]["reason"] == "caller-blocked"
+    assert audit[0]["restored_state"] == "pending"
+    assert audit[0]["resolved_at"]
+    if backend == "remote":
+        assert audit[0]["note"] is None, "the human note is never published"
+    else:
+        assert audit[0]["note"] == "checked"

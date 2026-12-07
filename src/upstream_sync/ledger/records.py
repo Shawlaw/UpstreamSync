@@ -39,15 +39,19 @@ Unconfirmed work blocks the cursor
 
 Evidence is a closed vocabulary of *shaped* values, not free text
     ``record_disposition`` accepts only the keys in :data:`EVIDENCE_KINDS`, and every key has a
-    shape (commit sha, event id, issue number, https URL, timestamp, boolean).  There is no
-    free-text key at all.  An earlier version allowed ``note``/``summary`` strings, and that
-    let arbitrary private text — including prompt text — reach the public ``upstream-state``
-    ref, so the claim "a closed vocabulary cannot carry a prompt" was simply false.  Now a
-    shape violation is a :class:`~upstream_sync.errors.ContractError`, and
-    :func:`assert_public_document` additionally refuses any string *value* longer than
-    :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters, so a free-text field
-    cannot reappear by accident.  The promise is deliberately narrow and true: the evidence
-    carries no free text and no control characters.
+    shape (commit sha, canonical event id, issue number, https URL, timestamp, boolean).  There
+    is no free-text key at all.  An earlier version allowed ``note``/``summary`` strings, and
+    that let arbitrary private text — including prompt text — reach the public ``upstream-state``
+    ref, so the claim "a closed vocabulary cannot carry a prompt" was simply false.
+
+    Three layers now, and the promise is stated exactly as narrowly as it is enforced:
+    :func:`validate_event_id` only accepts the four *canonical* contract shapes (so a base64
+    blob is not an event id), :func:`assert_public_document` refuses string values longer than
+    :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters, and the remote backend
+    only allows URLs that point at an allow-listed repository (by default the repository that
+    owns the state ref).  What remains possible is a *structured identifier of a private
+    resource* chosen from that allow-list; the ledger cannot judge whether the caller's own
+    repository name is sensitive, and it does not pretend to.
 
 A claim is fenced, and a lost claim is BLOCKED
     :meth:`~upstream_sync.ledger.base.Ledger.mark_intent_creating` is a *claim*, not a flag: it
@@ -70,7 +74,7 @@ import hashlib
 import json
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -117,6 +121,8 @@ MAX_PUBLIC_STRING_LENGTH = 300
 MAX_PUBLIC_KEY_LENGTH = 512
 #: Longest human-readable BLOCKED detail kept in the *local* store (never published).
 MAX_REASON_DETAIL = 1024
+#: Longest canonical ``event_id`` (mirrors ``taskgen.MAX_EVENT_ID_LENGTH``).
+MAX_EVENT_ID_LENGTH = 256
 
 #: Shape of every disposition-evidence key.  There is deliberately no free-text shape.
 EVIDENCE_KINDS: dict[str, str] = {
@@ -139,6 +145,7 @@ ALLOWED_EVIDENCE_KEYS: frozenset[str] = frozenset(EVIDENCE_KINDS)
 BLOCK_REASONS: tuple[str, ...] = (
     "caller-blocked",
     "claim-conflict",
+    "content-changed",
     "create-body-mismatch",
     "create-failed",
     "create-outcome-unknown",
@@ -147,6 +154,11 @@ BLOCK_REASONS: tuple[str, ...] = (
     "marker-number-mismatch",
     "verify-failed",
 )
+#: The only reason allowed to retire an already-*verified* intent.  ``docs/architecture.md``
+#: (§ ledger, ruling #10) makes a re-observed event with changed content the same identity, so
+#: the intent must become BLOCKED even though it was verified; nothing else may rewrite a
+#: terminal intent.
+CONTENT_CHANGED_REASON = "content-changed"
 
 _STREAM_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -160,6 +172,18 @@ _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _FENCE_RE = re.compile(r"^[0-9a-f]{32}$")
 _ISSUE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$")
+#: ``https://<host>/<owner>/<repo>/...`` — used to confine URL evidence to allowed repositories.
+_REPO_URL_PARTS_RE = re.compile(r"^https://[A-Za-z0-9.-]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#].*)?$")
+#: Canonical event ids (PROTOCOL.md §幂等键, mirrored from ``taskgen``/``contracts``; the ledger
+#: does not import them and re-implements only the frozen *shapes*, never the id derivation).
+_EVENT_KINDS: frozenset[str] = frozenset({"commit-range", "release", "security", "history-reset"})
+_COMMIT_RANGE_EVENT_ID = "commit-range:range"
+_RELEASE_EVENT_ID_RE = re.compile(r"^release:[0-9]{1,20}$")
+_SECURITY_INSTANT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+_SECURITY_EVENT_ID_RE = re.compile(
+    r"^security:GHSA-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}@" + _SECURITY_INSTANT + r"$"
+)
+_HISTORY_RESET_EVENT_ID_RE = re.compile(r"^history-reset:[0-9a-f]{40}$")
 _HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~%+/-]{0,240}$")
 _CONTROL_CHARACTERS = frozenset(chr(code) for code in [*range(0x00, 0x20), 0x7F])
 
@@ -450,12 +474,40 @@ def validate_reason(reason: str) -> str:
 
 
 def validate_event_id(event_id: str) -> str:
-    """Validate an event id from ``taskgen`` (``commit-range:<a>..<b>``, ``release:<id>`` ...)."""
-    if not isinstance(event_id, str) or not event_id or len(event_id) > 512:
-        raise ContractError("event_id must be a non-empty string of at most 512 characters")
-    if any(character.isspace() for character in event_id):
-        raise ContractError("event_id must not contain whitespace", detail=repr(event_id))
-    return event_id
+    """Validate an event id against the four canonical contract shapes.
+
+    ``commit-range:range``, ``release:<id>``, ``security:<GHSA>@<instant>`` and
+    ``history-reset:<40-hex sha>`` are the only shapes ``PROTOCOL.md`` §幂等键 defines, and the
+    remote document is public, so anything else (a base64 blob, a free-form note, a path) is
+    refused rather than published.  The shapes mirror ``taskgen``/``contracts``; the ledger does
+    not import them and never re-derives an id.
+    """
+    if not isinstance(event_id, str) or not event_id:
+        raise ContractError("event_id must be a non-empty string", detail=repr(event_id))
+    if len(event_id) > MAX_EVENT_ID_LENGTH:
+        raise ContractError(
+            f"event_id must be at most {MAX_EVENT_ID_LENGTH} characters",
+            detail=f"{len(event_id)} characters",
+        )
+    if any(character in _CONTROL_CHARACTERS or character.isspace() for character in event_id):
+        raise ContractError("event_id must not contain whitespace or control characters")
+    if event_id == _COMMIT_RANGE_EVENT_ID:
+        return event_id
+    if _RELEASE_EVENT_ID_RE.fullmatch(event_id) is not None:
+        return event_id
+    if _SECURITY_EVENT_ID_RE.fullmatch(event_id) is not None:
+        return event_id
+    if _HISTORY_RESET_EVENT_ID_RE.fullmatch(event_id) is not None:
+        return event_id
+    kind = event_id.split(":", 1)[0]
+    raise ContractError(
+        "event_id is not a canonical event identity",
+        detail=(
+            f"kind {kind!r} must be one of {sorted(_EVENT_KINDS)} with its frozen key shape "
+            "(commit-range:range, release:<id>, security:<GHSA>@<instant>, "
+            "history-reset:<40-hex sha>)"
+        ),
+    )
 
 
 def _validate_json_value(value: Any, *, depth: int = 0) -> None:
@@ -777,6 +829,8 @@ class Intent:
     body_digest: str | None = None
     attempts: int = 0
     #: Machine reason (a :data:`BLOCK_REASONS` member), always persisted, published.
+    #: ``content-changed`` is the only reason a previously *verified* intent may be retired
+    #: (``docs/architecture.md``: a re-observed event with changed content keeps its identity).
     reason: str | None = None
     #: Human-readable detail.  Stored in the *local* store only, never in the remote document.
     reason_detail: str | None = None
@@ -1009,6 +1063,79 @@ def decide_intent_transition(
             detail=f"{existing.task_id}",
         )
     return "apply"
+
+
+def decide_abandon(existing: Intent, *, reason: str) -> Literal["noop", "apply"]:
+    """Decide whether an intent may go BLOCKED.
+
+    Every non-terminal state may be abandoned.  A **verified** intent is terminal and may only
+    be retired for :data:`CONTENT_CHANGED_REASON` — the case ``docs/architecture.md`` rules on:
+    a re-observed event whose payload changed keeps its identity, so the verified intent has to
+    become BLOCKED instead of being silently ignored.  Nothing else rewrites a terminal intent.
+    """
+    validate_block_reason(reason)
+    if existing.state == "abandoned":
+        return "noop"
+    if existing.state == "verified" and reason != CONTENT_CHANGED_REASON:
+        raise IntentStateError(
+            "a verified intent can only be retired by a content change",
+            detail=f"{existing.task_id}: reason {reason!r} is not {CONTENT_CHANGED_REASON!r}",
+        )
+    return "apply"
+
+
+def decide_block_resolution(
+    existing: Intent,
+    *,
+    evidence_issue: int | None = None,
+    allow_retry: bool = False,
+) -> tuple[str, int | None]:
+    """Decide which state an explicitly resolved BLOCKED intent returns to.
+
+    Resetting to ``pending`` would be wrong: ``pending`` means "nothing was ever attempted", so
+    the next run would do a single marker search and POST — discarding the issue number the
+    intent already holds and the number the operator verified by hand (review U05R2-F1).  The
+    restored state therefore matches what is *known*:
+
+    * a number is known (recorded on the intent, or supplied as resolution evidence) -> the
+      record is filled in and the state becomes ``created``, so the next run re-reads that
+      issue with bounded retries before touching the marker search;
+    * no number is known -> ``creating``, so the next run performs a *bounded* marker search and
+      BLOCKS when the marker never appears instead of creating;
+    * ``allow_retry`` (an explicit operator decision that no issue exists) -> ``pending``, and
+      even that path searches with the full retry budget (and reads a recorded number back)
+      before it creates.
+
+    A *different* issue number in the evidence than the one recorded is a conflict: the operator
+    must not merge two issues by resolving a block.
+    """
+    if existing.state != "abandoned":
+        raise IntentStateError(
+            "only a BLOCKED intent can be resolved", detail=f"{existing.task_id} is {existing.state}"
+        )
+    if evidence_issue is not None and (
+        isinstance(evidence_issue, bool) or not isinstance(evidence_issue, int) or evidence_issue < 1
+    ):
+        raise ContractError(
+            "resolution evidence must be a positive issue number", detail=repr(evidence_issue)
+        )
+    if (
+        evidence_issue is not None
+        and existing.issue_number is not None
+        and existing.issue_number != evidence_issue
+    ):
+        raise IntentConflictError(
+            "the resolution names a different issue than the ledger recorded",
+            detail=(
+                f"{existing.task_id}: recorded #{existing.issue_number}, resolution says #{evidence_issue}"
+            ),
+        )
+    number = existing.issue_number if existing.issue_number is not None else evidence_issue
+    if number is not None:
+        return "created", number
+    if allow_retry:
+        return "pending", None
+    return "creating", None
 
 
 def decide_mark_created(
@@ -1263,6 +1390,16 @@ def decide_lease_renewal(
 # --------------------------------------------------------------------------
 # remote document policy (fail closed)
 # --------------------------------------------------------------------------
+def url_repository(value: str) -> str | None:
+    """``owner/name`` of a ``https://<host>/<owner>/<repo>/...`` URL, or ``None``."""
+    if not isinstance(value, str) or not value.startswith("https://"):
+        return None
+    match = _REPO_URL_PARTS_RE.match(value)
+    if match is None:
+        return None
+    return f"{match.group(1)}/{match.group(2)}"
+
+
 def looks_like_credential(value: str) -> bool:
     """Whether a string looks like a credential (prefix + high-entropy tail)."""
     if not isinstance(value, str):
@@ -1277,7 +1414,13 @@ def looks_like_credential(value: str) -> bool:
     return value.lower().startswith("bearer ") and len(value) > 16
 
 
-def _walk_document(value: Any, *, path: str, findings: list[str]) -> None:
+def _walk_document(
+    value: Any,
+    *,
+    path: str,
+    findings: list[str],
+    allowed_repositories: frozenset[str] | None = None,
+) -> None:
     if isinstance(value, Mapping):
         for key, item in value.items():
             if not isinstance(key, str):
@@ -1289,11 +1432,21 @@ def _walk_document(value: Any, *, path: str, findings: list[str]) -> None:
                 findings.append(f"{path}: key contains control characters")
             if key.casefold() in FORBIDDEN_DOCUMENT_KEYS:
                 findings.append(f"{path}.{key}: forbidden key")
-            _walk_document(item, path=f"{path}.{key}", findings=findings)
+            _walk_document(
+                item,
+                path=f"{path}.{key}",
+                findings=findings,
+                allowed_repositories=allowed_repositories,
+            )
         return
     if isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            _walk_document(item, path=f"{path}[{index}]", findings=findings)
+            _walk_document(
+                item,
+                path=f"{path}[{index}]",
+                findings=findings,
+                allowed_repositories=allowed_repositories,
+            )
         return
     if isinstance(value, str):
         if looks_like_credential(value):
@@ -1305,25 +1458,42 @@ def _walk_document(value: Any, *, path: str, findings: list[str]) -> None:
             )
         if _has_control_characters(value):
             findings.append(f"{path}: string contains control characters")
+        if allowed_repositories is not None and value.startswith("https://"):
+            repository = url_repository(value)
+            if repository is None:
+                findings.append(f"{path}: unparseable URL")
+            elif repository.casefold() not in allowed_repositories:
+                findings.append(f"{path}: URL points at a repository outside the ledger allow-list")
 
 
 def _has_control_characters(value: str) -> bool:
     return any(character in _CONTROL_CHARACTERS for character in value)
 
 
-def assert_public_document(document: Mapping[str, Any]) -> None:
+def assert_public_document(
+    document: Mapping[str, Any],
+    *,
+    allowed_repositories: Collection[str] | None = None,
+) -> None:
     """Fail closed if a remote ledger document could carry private data.
 
-    Three rules, all exercised by tests: no forbidden key name (``token``, ``prompt``, ``body``,
-    ``diff``, ...), no credential-shaped value, and no string longer than
-    :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters — a free-text field
-    cannot reappear and smuggle a prompt, a file body or a diff into the public ref.  A
-    violation refuses the whole write with :class:`~upstream_sync.errors.PolicyError` (exit 7)
+    Four rules, all exercised by tests: no forbidden key name (``token``, ``prompt``, ``body``,
+    ``diff``, ...), no credential-shaped value, no string longer than
+    :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters, and — when
+    ``allowed_repositories`` is given — every ``https://`` value must point at one of those
+    ``owner/name`` repositories.  That last rule is what stops a private repository's issue URL
+    from being published on the state ref; the remote backend always passes its allow-list
+    (default: the repository that owns the state ref).
+
+    A violation refuses the whole write with :class:`~upstream_sync.errors.PolicyError` (exit 7)
     and nothing is sent.  The finding text never repeats the offending value: logs are a leak
     surface too.
     """
     findings: list[str] = []
-    _walk_document(document, path="document", findings=findings)
+    allowed = (
+        None if allowed_repositories is None else frozenset(item.casefold() for item in allowed_repositories)
+    )
+    _walk_document(document, path="document", findings=findings, allowed_repositories=allowed)
     if findings:
         raise PolicyError(
             "refusing to write a remote ledger document that could carry private data",

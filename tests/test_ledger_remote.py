@@ -153,7 +153,7 @@ def _puts(fake: FakeGitHub) -> int:
 def _begin(ledger: RemoteLedger, task_id: str = TASK, *, position: int = 1, payload=None):
     return ledger.begin_intent(
         task_id,
-        event_id="commit-range:a..b",
+        event_id="commit-range:range",
         repo=REPO,
         ref=REF,
         stream=STREAM,
@@ -365,7 +365,7 @@ def test_u05_remote_rewind_refused_against_the_reread_document() -> None:
         REPO,
         REF,
         STREAM,
-        Cursor.design(REPO, REF, STREAM, sha=SHA_2, event_id="commit-range:a..b", position=2),
+        Cursor.design(REPO, REF, STREAM, sha=SHA_2, event_id="commit-range:range", position=2),
         via_intent=TASK,
     )
     other = _ledger(client)
@@ -374,7 +374,7 @@ def test_u05_remote_rewind_refused_against_the_reread_document() -> None:
             REPO,
             REF,
             STREAM,
-            Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:a..b", position=1),
+            Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
         )
     assert _document(fake)["cursors"][f"{REPO}|{REF}|{STREAM}"]["position"] == 2
 
@@ -443,20 +443,20 @@ def test_u05_remote_idempotent_replay_writes_nothing() -> None:
         REPO,
         REF,
         STREAM,
-        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:a..b", position=1),
+        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
         via_intent=TASK,
     )
-    ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:a..b"})
+    ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:range"})
     puts = _puts(fake)
     ledger.mark_intent_verified(TASK, "2024-01-01T00:00:00.000000Z", "c" * 64)
     ledger.put_cursor(
         REPO,
         REF,
         STREAM,
-        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:a..b", position=1),
+        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
         via_intent=TASK,
     )
-    ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:a..b"})
+    ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:range"})
     assert _puts(fake) == puts
 
 
@@ -476,11 +476,11 @@ def test_u05_remote_revision_is_monotone() -> None:
         REPO,
         REF,
         STREAM,
-        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:a..b", position=1),
+        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
         via_intent=TASK,
     )
     seen.append(ledger.revision)
-    ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:a..b"})
+    ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:range"})
     seen.append(ledger.revision)
     assert seen == [0, 1, 2, 3, 4, 5, 6]
 
@@ -509,7 +509,7 @@ def test_u05_remote_double_create_is_detected() -> None:
 # --------------------------------------------------------------------------
 def test_u05_remote_corrupt_document_is_refused() -> None:
     cases = {
-        "unknown-version": {"schema_version": "2"},
+        "unknown-version": {"schema_version": "9"},
         "bad-cursor-digest": {
             "cursors": {
                 f"{REPO}|{REF}|{STREAM}": {
@@ -584,7 +584,7 @@ def test_u05_remote_tolerates_a_lagging_replica_after_its_own_write() -> None:
         REPO,
         REF,
         STREAM,
-        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:a..b", position=1),
+        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
         via_intent=TASK,
     )
     assert cursor.position == 1
@@ -613,7 +613,7 @@ def test_u05_remote_gives_up_when_the_replica_never_catches_up() -> None:
             REPO,
             REF,
             STREAM,
-            Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:a..b", position=1),
+            Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
             via_intent=TASK,
         )
     assert "catch up" in str(caught.value) or "replica" in str(caught.value)
@@ -685,7 +685,7 @@ def test_u05_remote_cas_backoff_is_non_zero_and_capped() -> None:
     with pytest.raises(StateError):
         ledger.begin_intent(
             TASK,
-            event_id="commit-range:a..b",
+            event_id="commit-range:range",
             repo=REPO,
             ref=REF,
             stream=STREAM,
@@ -767,12 +767,13 @@ class FileStateStore:
 
 from upstream_sync.ledger import RemoteLedger
 
+owner = sys.argv[3] if len(sys.argv) > 3 else "dead-runner"
 ledger = RemoteLedger(FileStateStore(sys.argv[1]), "Owner/Target", clock=lambda: 1_700_000_000.0)
-ledger.acquire_writer("scan", "dead-runner", lease_seconds=900)
-ledger.acquire_writer("repo:owner/upstream", "dead-runner", lease_seconds=900)
+ledger.acquire_writer("scan", owner, lease_seconds=900)
+ledger.acquire_writer("repo:owner/upstream", owner, lease_seconds=900)
 ledger.begin_intent(
     sys.argv[2],
-    event_id="commit-range:a..b",
+    event_id="commit-range:range",
     repo="Owner/Upstream",
     ref="refs/heads/main",
     stream="commits",
@@ -925,7 +926,7 @@ def _events() -> tuple[Any, ...]:
     from upstream_sync.ledger import EventPlan
 
     return (
-        EventPlan(event_id="commit-range:a..b", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
+        EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
     )
 
 
@@ -1061,3 +1062,143 @@ def test_u05_remote_stale_fence_cannot_claim_after_a_takeover() -> None:
     assert caught.value.reason == "claim-conflict"
     assert tracker.create_calls == 0
     lease_a.release()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — F5: the reclaimer also covers a same-owner retry
+# --------------------------------------------------------------------------
+def test_u05_remote_same_owner_crash_retry_is_reclaimed_immediately(tmp_path: Path) -> None:
+    """A workflow re-run reuses its run id; the owner string must not hide a dead owner."""
+    state = tmp_path / "state.json"
+    _run_child(_CHILD_STORE, str(state), TASK, "workflow-run-42")
+    clock = FakeClock()  # not advanced: the 900 s TTL is still live
+    ledger = RemoteLedger(
+        FileStateStore(state),
+        STATE_REPO,
+        clock=clock,
+        sleep=lambda _delay: None,
+        lease_reclaimer=lambda lease: False,  # the previous owner is gone
+    )
+    taken = ledger.acquire_writer("scan", "workflow-run-42", lease_seconds=900)
+    assert taken.took_over is True
+    assert taken.previous_owner == "workflow-run-42"
+    assert taken.epoch == 2
+    assert clock.value == 1_700_000_000.0
+
+
+def test_u05_remote_same_owner_live_retry_still_conflicts(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    _run_child(_CHILD_STORE, str(state), TASK, "workflow-run-42")
+    ledger = RemoteLedger(
+        FileStateStore(state),
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=lambda _delay: None,
+        lease_reclaimer=lambda lease: True,  # the owner is still alive
+    )
+    with pytest.raises(LeaseConflictError):
+        ledger.acquire_writer("scan", "workflow-run-42", lease_seconds=900)
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — F4: URL evidence is confined to the allowed repositories
+# --------------------------------------------------------------------------
+def test_u05_remote_refuses_urls_outside_the_allowed_repositories() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    puts = _puts(fake)
+    private_url = "https://github.com/SecretOrg/SecretRepo/issues/4"
+    with pytest.raises(PolicyError) as caught:
+        ledger.record_disposition(TASK, "deferred", evidence={"issue_url": private_url})
+    assert "allow-list" in str(caught.value)
+    assert _puts(fake) == puts, "a refused write must not PUT anything"
+    assert ledger.find_task(TASK) is None
+    document = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8")
+    assert "SecretOrg" not in document
+
+    # The target repository's own URLs are fine ...
+    record = ledger.record_disposition(
+        TASK,
+        "deferred",
+        evidence={
+            "issue_url": "https://github.com/Owner/Target/issues/7",
+            "pr_url": "https://github.com/Owner/Target/pull/8",
+            "references": ["https://github.com/Owner/Target/releases/tag/v1"],
+        },
+    )
+    assert record.evidence["issue_url"] == "https://github.com/Owner/Target/issues/7"
+
+    # ... and an explicit allow-list widens the rule deliberately.
+    widened = RemoteLedger(
+        client,
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=lambda _delay: None,
+        evidence_repositories=["Owner/Target", "SecretOrg/SecretRepo"],
+    )
+    assert widened.evidence_repositories == frozenset({"owner/target", "secretorg/secretrepo"})
+    accepted = widened.record_disposition(
+        TASK, "deferred", evidence={"issue_url": private_url}, allow_override=True
+    )
+    assert accepted.evidence["issue_url"] == private_url
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — document schema v2 with a v1 upgrade path
+# --------------------------------------------------------------------------
+def _v1_document() -> dict[str, Any]:
+    intent = {
+        "event_id": "release:9",
+        "repo": REPO,
+        "ref": REF,
+        "stream": "releases",
+        "payload_digest": digest_value({"title": "old"}),
+        "position": 1,
+        "state": "verified",
+        "attempts": 1,
+        "created_at": "2024-01-01T00:00:00.000000Z",
+        "updated_at": "2024-01-01T00:00:00.000000Z",
+        "expires_at": None,
+        "issue_number": 1,
+        "issue_url": "https://github.com/Owner/Target/issues/1",
+        "verified_at": "2024-01-01T00:00:00.000000Z",
+        "body_digest": "c" * 64,
+        "reason": None,
+    }
+    return {
+        "schema_version": "1",
+        "revision": 3,
+        "updated_at": "2024-01-01T00:00:00.000000Z",
+        "executor_mode": "cloud",
+        "lease_epoch": 0,
+        "cursors": {},
+        "intents": {TASK: intent},
+        "records": {},
+        "leases": {},
+    }
+
+
+def test_u05_remote_reads_a_v1_document_and_writes_v2() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)  # creates the state ref so the fake serves our document
+    _write_document(fake, encode_document(_v1_document()))
+
+    intent = ledger.get_intent(TASK)
+    assert intent is not None
+    assert intent.state == "verified"
+    assert intent.issue_number == 1
+    assert intent.claimed_by is None, "the v1 document is upgraded in memory"
+    assert ledger.revision == 3
+    assert ledger.resolutions(TASK) == []
+
+    # A mutation rewrites the document as v2 and keeps the old data.
+    ledger.abandon_intent(TASK, "content-changed", detail="a re-observed release changed")
+    document = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8")
+    parsed = json.loads(document)
+    assert parsed["schema_version"] == DOCUMENT_SCHEMA_VERSION == "2"
+    assert parsed["resolutions"] == []
+    assert parsed["intents"][TASK]["state"] == "abandoned"
+    assert parsed["intents"][TASK]["reason"] == "content-changed"
+    assert parsed["intents"][TASK]["issue_number"] == 1

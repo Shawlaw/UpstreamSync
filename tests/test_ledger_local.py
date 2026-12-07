@@ -63,14 +63,14 @@ def _open(path: Path, clock: FakeClock | None = None, **kwargs: Any) -> LocalLed
     return LocalLedger(path, clock=clock or FakeClock(), **kwargs)
 
 
-def _cursor(position: int = 1, sha: str = SHA_1, event_id: str = "commit-range:a..b") -> Cursor:
+def _cursor(position: int = 1, sha: str = SHA_1, event_id: str = "commit-range:range") -> Cursor:
     return Cursor.design(REPO, REF, STREAM, sha=sha, event_id=event_id, position=position)
 
 
 def _begin(ledger: LocalLedger, task_id: str = TASK, *, position: int = 1, payload=None) -> Any:
     return ledger.begin_intent(
         task_id,
-        event_id="commit-range:a..b",
+        event_id="commit-range:range",
         repo=REPO,
         ref=REF,
         stream=STREAM,
@@ -197,7 +197,7 @@ def test_u05_local_hard_process_death_releases_the_lock(tmp_path: Path) -> None:
         "import os\n"
         "from upstream_sync.ledger import LocalLedger\n"
         f"ledger = LocalLedger({str(path)!r})\n"
-        f"ledger.begin_intent({TASK!r}, event_id='commit-range:a..b', repo={REPO!r}, "
+        f"ledger.begin_intent({TASK!r}, event_id='commit-range:range', repo={REPO!r}, "
         f"ref={REF!r}, stream={STREAM!r}, payload={{'title': 'survives'}}, position=1)\n"
         "os._exit(0)\n"
     )
@@ -328,7 +328,7 @@ def test_u05_local_cursor_roundtrip_is_sealed_and_verified(tmp_path: Path) -> No
 
 def test_u05_local_cursor_rewind_is_refused_unless_allowed(tmp_path: Path) -> None:
     with _open(tmp_path / "state.sqlite") as ledger:
-        ledger.put_cursor(REPO, REF, STREAM, _cursor(2, SHA_2, "commit-range:b..c"))
+        ledger.put_cursor(REPO, REF, STREAM, _cursor(2, SHA_2, "commit-range:range"))
         with pytest.raises(CursorRegressionError):
             ledger.put_cursor(REPO, REF, STREAM, _cursor(1, SHA_1))
         bumped = ledger.put_cursor(REPO, REF, STREAM, _cursor(1, SHA_1), allow_rewind=True)
@@ -344,7 +344,7 @@ def test_u05_local_cursor_same_position_conflict_and_replay(tmp_path: Path) -> N
         assert replay == stored
         assert ledger.revision == revision
         with pytest.raises(CursorConflictError):
-            ledger.put_cursor(REPO, REF, STREAM, _cursor(1, SHA_2, "commit-range:x..y"))
+            ledger.put_cursor(REPO, REF, STREAM, _cursor(1, SHA_2, "commit-range:range"))
 
 
 def test_u05_local_cursor_requires_verified_intent_and_blocks_on_pending(
@@ -373,7 +373,7 @@ def test_u05_local_cursor_blocks_later_position_while_intent_outstanding(
         _begin(ledger, TASK_B, position=2)
         # A verified intent at position 1 must not let position 3 skip position 2.
         with pytest.raises(IntentStateError):
-            ledger.put_cursor(REPO, REF, STREAM, _cursor(3, SHA_2, "commit-range:c..d"))
+            ledger.put_cursor(REPO, REF, STREAM, _cursor(3, SHA_2, "commit-range:range"))
 
 
 def test_u05_local_cursor_rejects_a_confirmation_from_another_stream(tmp_path: Path) -> None:
@@ -503,7 +503,7 @@ def test_u05_local_pending_and_blocked_intents_queries(tmp_path: Path) -> None:
         _verify(ledger, TASK)
         # verified but not recorded -> still pending work
         assert [item.task_id for item in ledger.pending_intents(REPO)] == [TASK]
-        ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:a..b"})
+        ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:range"})
         assert ledger.pending_intents(REPO) == []
 
         _begin(ledger, TASK_B, position=2)
@@ -529,11 +529,11 @@ def test_u05_local_record_replay_is_a_noop_and_terminal_is_protected(
     with _open(tmp_path / "state.sqlite") as ledger:
         _begin(ledger)
         record = ledger.record_disposition(
-            TASK, "ported", evidence={"commit_sha": SHA_1, "pr_url": "https://example.test/pull/1"}
+            TASK, "ported", evidence={"commit_sha": SHA_1, "pr_url": "https://github.com/Owner/Target/pull/1"}
         )
         revision = ledger.revision
         replay = ledger.record_disposition(
-            TASK, "ported", evidence={"commit_sha": SHA_1, "pr_url": "https://example.test/pull/1"}
+            TASK, "ported", evidence={"commit_sha": SHA_1, "pr_url": "https://github.com/Owner/Target/pull/1"}
         )
         assert replay == record
         assert ledger.revision == revision
@@ -698,7 +698,7 @@ def test_u05_local_repeated_operations_do_not_write_rows(tmp_path: Path) -> None
         _begin(ledger)
         _verify(ledger)
         ledger.put_cursor(REPO, REF, STREAM, _cursor(), via_intent=TASK)
-        ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:a..b"})
+        ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:range"})
         revision = ledger.revision
         rows = _count(path)
 
@@ -707,7 +707,7 @@ def test_u05_local_repeated_operations_do_not_write_rows(tmp_path: Path) -> None
             ledger.mark_intent_created(TASK, 7, "https://github.com/Owner/Target/issues/7")
             ledger.mark_intent_verified(TASK, "2024-01-01T00:00:00.000000Z", "c" * 64)
             ledger.put_cursor(REPO, REF, STREAM, _cursor(), via_intent=TASK)
-            ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:a..b"})
+            ledger.record_disposition(TASK, "deferred", evidence={"event_id": "commit-range:range"})
         assert ledger.revision == revision
         assert _count(path) == rows
 
@@ -801,7 +801,9 @@ class _Tracker:
         return IssueSnapshot(number=number, body=issue["body"], state="open", url=issue["url"])
 
 
-_EVENTS = (EventPlan(event_id="commit-range:a..b", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),)
+_EVENTS = (
+    EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
+)
 
 _CHILD_SCAN = """
 import os
@@ -812,7 +814,7 @@ ledger.acquire_writer("scan", "dead-runner", lease_seconds=900)
 ledger.acquire_writer("repo:owner/upstream", "dead-runner", lease_seconds=900)
 ledger.begin_intent(
     __import__("sys").argv[2],
-    event_id="commit-range:a..b",
+    event_id="commit-range:range",
     repo="Owner/Upstream",
     ref="refs/heads/main",
     stream="commits",
@@ -981,7 +983,7 @@ def test_u05_local_evidence_is_shaped_never_free_text(tmp_path: Path) -> None:
             TASK,
             "deferred",
             evidence={
-                "event_id": "commit-range:a..b",
+                "event_id": "commit-range:range",
                 "commit_sha": SHA_1,
                 "issue_number": 7,
                 "issue_url": "https://github.com/Owner/Target/issues/7",
@@ -993,3 +995,78 @@ def test_u05_local_evidence_is_shaped_never_free_text(tmp_path: Path) -> None:
         )
         assert record.evidence["issue_number"] == 7
         assert record.evidence["recovered"] is True
+
+
+# --------------------------------------------------------------------------
+# U05 review round 2 — F4: event ids are canonical, not arbitrary strings
+# --------------------------------------------------------------------------
+def test_u05_event_id_accepts_only_the_canonical_shapes() -> None:
+    from upstream_sync.errors import ContractError
+    from upstream_sync.ledger import validate_block_reason
+    from upstream_sync.ledger.records import validate_event_id
+
+    for canonical in (
+        "commit-range:range",
+        "release:7",
+        "release:1234567890",
+        "security:GHSA-1234-5678-9abc@2024-01-01T00:00:00Z",
+        f"history-reset:{SHA_1}",
+    ):
+        assert validate_event_id(canonical) == canonical
+
+    blob = "QUJD" * 40  # base64-ish, 160 chars: the exact thing the doc claims is refused
+    for rejected in (
+        blob,
+        "commit-range:a..b",  # the frozen key is literally "range"
+        "commit-range:range@1",
+        "release:abc",
+        "release:7@2024-01-01T00:00:00Z",  # the timestamp suffix the ruling forbids
+        "security:GHSA-1234-5678-9abc",  # missing the instant
+        "security:GHSA-1234-5678-9abc@2024-01-01T00:00:00+08:00",
+        "history-reset:deadbeef",  # not a full sha
+        "note:hello world",
+        "commit-range:range ",
+        "",
+        "x" * 300,
+    ):
+        with pytest.raises(ContractError):
+            validate_event_id(rejected)
+
+    with pytest.raises(ContractError):
+        validate_block_reason("not-a-reason")
+
+
+def test_u05_local_rejects_a_non_canonical_event_id(tmp_path: Path) -> None:
+    from upstream_sync.errors import ContractError
+
+    with _open(tmp_path / "state.sqlite") as ledger:
+        with pytest.raises(ContractError):
+            ledger.begin_intent(
+                TASK,
+                event_id="PRIVATE-content-blob-" + "A" * 80,
+                repo=REPO,
+                ref=REF,
+                stream=STREAM,
+                payload={"title": "one"},
+                position=1,
+            )
+        with pytest.raises(ContractError):
+            Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="not an event", position=1)
+        assert ledger.get_intent(TASK) is None
+
+
+def test_u05_local_resolution_audit_records_what_was_restored(tmp_path: Path) -> None:
+    with _open(tmp_path / "state.sqlite") as ledger:
+        _begin(ledger)
+        ledger.mark_intent_creating(TASK)
+        ledger.mark_intent_created(TASK, 7, "https://github.com/Owner/Target/issues/7")
+        ledger.abandon_intent(TASK, "issue-not-visible", detail="GET #7 failed")
+        resolved = ledger.resolve_block(TASK, operator="ops-bot", note="GET #7 works again")
+        assert resolved.state == "created"
+        assert resolved.issue_number == 7
+        assert resolved.reason is None
+        audit = ledger.resolutions(TASK)
+        assert audit[-1]["restored_state"] == "created"
+        assert audit[-1]["evidence"] is None
+        assert audit[-1]["reason"] == "issue-not-visible"
+        assert audit[-1]["note"] == "GET #7 works again"
