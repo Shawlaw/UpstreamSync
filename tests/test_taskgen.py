@@ -14,6 +14,9 @@ Acceptance evidence from the U04 review round:
   :func:`test_u04_point_event_identity_is_stable_across_ref_moves`,
   :func:`test_u04_history_reset_identity_is_stable_across_observations`,
   :func:`test_u04_distinct_point_events_never_collide`;
+* the anchor formula is pinned by literals, not just by helper round-trips
+  (round 3 review): :func:`test_u04_point_event_anchor_is_pinned_to_literal_values`,
+  :func:`test_u04_release_task_id_is_pinned_to_a_literal`;
 * maintainer identity needs a trusted input (F2/R2-F2):
   :func:`test_u04_parse_rejects_maintainer_identity_without_trusted_key`,
   :func:`test_u04_parse_rejects_expected_task_id_launder_for_maintainer`,
@@ -40,6 +43,7 @@ second envelope each makes a specific ``test_u04_*`` fail.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -447,6 +451,48 @@ def test_u04_history_reset_identity_is_stable_across_observations() -> None:
     assert first["upstream"]["from_sha"] is None
     assert first["upstream"]["to_sha"] == taskgen.point_event_anchor("history-reset", TO_SHA)
     contracts.verify_task_identity(first)
+
+
+def _swapped_component_anchor(event_kind: str, event_key: str) -> str:
+    """The anchor a ``[event_key, event_kind]`` mutant would produce (negative pin)."""
+    digest = hashlib.sha256(contracts.dumps_canonical([event_key, event_kind]).encode("ascii")).hexdigest()
+    return digest[:40]
+
+
+def test_u04_point_event_anchor_is_pinned_to_literal_values() -> None:
+    """Pin the anchor formula with literals: a component swap must fail here.
+
+    Point-event ``task_id`` values are seeded by this anchor, so silently
+    changing the hash input would orphan existing issues and ledger ids.  The
+    values were computed independently of this module (review round 3 reviewer)
+    and reproduced locally before being pinned.
+    """
+    assert taskgen.point_event_anchor("release", "12345") == "91faf973bfcbfaa117fa4d8a5057e53f65017a80"
+    assert (
+        taskgen.point_event_anchor("security", "GHSA-aaaa-bbbb-cccc@2024-01-02T03:04:05Z")
+        == "4396b23fe32f89ee050860f55e593881acead77f"
+    )
+    assert taskgen.point_event_anchor("history-reset", "9" * 40) == "0604759bfb047e2a95930bd482f777b831619df0"
+    # The components are hashed in [event_kind, event_key] order; swapping the
+    # two produces a different value, so order is part of the identity.
+    assert taskgen.point_event_anchor("release", "12345") != _swapped_component_anchor("release", "12345")
+
+
+def test_u04_release_task_id_is_pinned_to_a_literal() -> None:
+    """One point-event task_id is pinned end to end, not just via the helper."""
+    task = taskgen.task_from_fragment(
+        _point_fragment("release", RELEASE_ID),
+        target_repo=TARGET_REPO,
+        repository=UPSTREAM_REPO,
+        ref=REF,
+        title="Assess the release",
+        requirements=["Check the changelog"],
+        acceptance=["Record the assessment"],
+    )
+    assert task["upstream"]["event_id"] == "release:12345"
+    assert task["upstream"]["to_sha"] == "91faf973bfcbfaa117fa4d8a5057e53f65017a80"
+    assert task["task_id"] == "task-f6142ea57c2d7fd4ec09bd4edf2781118a19602aa3aab4c67e93a82e9b32ce95"
+    contracts.verify_task_identity(task)
 
 
 def test_u04_distinct_point_events_never_collide() -> None:
