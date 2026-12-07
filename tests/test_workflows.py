@@ -1,0 +1,80 @@
+"""Static checks for the GitHub Actions workflows.
+
+These tests catch the class of mistake that cannot be caught by ``pytest``
+alone once a workflow is already pushed: a YAML syntax error makes GitHub run
+zero jobs and report only a generic failure.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+yaml = pytest.importorskip("yaml")
+
+WORKFLOW_DIR = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+WORKFLOWS = sorted(WORKFLOW_DIR.glob("*.yml"))
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _load(path: Path) -> dict:
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(document, dict), f"{path.name} is not a mapping"
+    # ``on`` is parsed as the boolean True by YAML 1.1 parsers.
+    if True in document and "on" not in document:
+        document["on"] = document.pop(True)
+    return document
+
+
+def test_workflow_directory_is_not_empty() -> None:
+    assert WORKFLOWS, "no workflow files found"
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_workflow_parses(path: Path) -> None:
+    document = _load(path)
+    assert "on" in document, f"{path.name} has no trigger"
+    assert "jobs" in document, f"{path.name} has no jobs"
+    assert document["jobs"], f"{path.name} has no jobs"
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_every_job_declares_runner_and_steps(path: Path) -> None:
+    document = _load(path)
+    for name, job in document["jobs"].items():
+        assert "runs-on" in job, f"{path.name}:{name} has no runs-on"
+        assert job.get("steps"), f"{path.name}:{name} has no steps"
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_workflow_declares_explicit_permissions(path: Path) -> None:
+    document = _load(path)
+    if "permissions" in document:
+        assert document["permissions"], f"{path.name} declares empty permissions"
+        return
+    for name, job in document["jobs"].items():
+        assert "permissions" in job, f"{path.name}:{name} inherits default token permissions"
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_third_party_actions_are_pinned_to_full_shas(path: Path) -> None:
+    document = _load(path)
+    unpinned: list[str] = []
+    for job_name, job in document["jobs"].items():
+        for step in job.get("steps", []):
+            uses = step.get("uses")
+            if not uses or uses.startswith("./"):
+                continue
+            reference = uses.rsplit("@", 1)[-1]
+            if not FULL_SHA.match(reference):
+                unpinned.append(f"{job_name}: {uses}")
+    assert not unpinned, "actions must be pinned to a full commit SHA:\n" + "\n".join(unpinned)
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_no_credential_shaped_strings(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    assert not re.search(r"gh[pousr]_[A-Za-z0-9]{20,}", text)
+    assert not re.search(r"github_pat_[A-Za-z0-9_]{20,}", text)

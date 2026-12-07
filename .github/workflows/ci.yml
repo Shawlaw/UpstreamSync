@@ -93,12 +93,12 @@ jobs:
           test -f contracts/issue-task/v1/SHA256SUMS
           cd contracts/issue-task/v1
           python3 - <<'PY'
-import hashlib, pathlib, sys
-root = pathlib.Path('.')
-for line in (root / 'SHA256SUMS').read_text().splitlines():
-    expected, name = line.split('  ', 1)
-    actual = hashlib.sha256((root / name).read_bytes()).hexdigest()
-    if actual != expected:
-        sys.exit(f'hash mismatch: {name}')
-print('contract bundle hashes match')
-PY
+          import hashlib, pathlib, sys
+          root = pathlib.Path('.')
+          for line in (root / 'SHA256SUMS').read_text().splitlines():
+              expected, name = line.split('  ', 1)
+              actual = hashlib.sha256((root / name).read_bytes()).hexdigest()
+              if actual != expected:
+                  sys.exit(f'hash mismatch: {name}')
+          print('contract bundle hashes match')
+          PY
