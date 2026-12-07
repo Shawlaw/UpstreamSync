@@ -657,6 +657,13 @@ class GitHubClient:
         The original exception object is still the implicit ``__context__``, but
         ``raise ... from sanitised`` suppresses it in formatted tracebacks, so a
         credential echo in the transport layer never reaches a log.
+
+        The ``Transport`` contract allows :class:`~upstream_sync.errors.NetworkError`,
+        :class:`TimeoutError` and :class:`OSError` subclasses; those all accept a
+        single message argument, so rebuilding the same type preserves the cause
+        chain's shape.  Exotic multi-argument exceptions (for example
+        ``ExceptionGroup``) are outside that contract: they fall back to a
+        scrubbed ``NetworkError`` rather than risking an unscrubbed cause.
         """
         if isinstance(exc, NetworkError):
             detail = exc.detail
@@ -664,7 +671,10 @@ class GitHubClient:
                 self._scrub(exc.message),
                 detail=None if detail is None else self._scrub(detail),
             )
-        return type(exc)(self._scrub(str(exc)))
+        try:
+            return type(exc)(self._scrub(str(exc)))
+        except TypeError:  # pragma: no cover - outside the documented Transport contract
+            return NetworkError(self._scrub(str(exc)))
 
     def _require_token(self, action: str) -> None:
         if self._token is None:

@@ -35,8 +35,10 @@ from upstream_sync.github.api import (
 )
 from upstream_sync.github.transport import NotFoundError, Response, format_http_date
 
-#: The fake token used everywhere; the leak tests assert it never surfaces.
-TOKEN = "ghp_u02FakeTokenDoNotUse1234567890"
+#: The fake token used everywhere; deliberately not credential-shaped so the
+#: repository secret scan (and `test_u02_no_credential_shaped_strings_in_tests`)
+#: stays quiet.  The leak tests assert this exact value never escapes.
+TOKEN = "not-a-real-token"
 
 
 def _client(
@@ -1020,7 +1022,42 @@ def test_u02_token_is_scrubbed_from_every_error_channel() -> None:
     _assert_token_absent_from_every_channel(excinfo.value)
 
 
+def test_u02_timeout_and_oserror_causes_are_scrubbed() -> None:
+    # The retry loop has a separate catch for transport timeouts and OS errors;
+    # that call site chains its own sanitised cause, which must be pinned too.
+    class TokenEchoErrorTransport:
+        def __init__(self, error: BaseException) -> None:
+            self._error = error
+
+        def request(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> Response:
+            raise self._error
+
+    errors = [
+        TimeoutError(f"read timed out after sending Authorization: Bearer {TOKEN}"),
+        OSError(13, f"permission denied while sending Authorization: Bearer {TOKEN}"),
+        PermissionError(13, f"denied for request carrying {TOKEN}"),
+    ]
+    for error in errors:
+        client = GitHubClient(
+            TOKEN,
+            transport=TokenEchoErrorTransport(error),
+            max_attempts=2,
+            sleep=lambda _delay: None,
+            rand=lambda: 1.0,
+        )
+        with pytest.raises(NetworkError) as excinfo:
+            client.get_repo("Octo/Example")
+        raised = excinfo.value
+        assert "after 2 attempt(s)" in raised.message
+        assert raised.__cause__ is not None
+        assert type(raised.__cause__) is type(error)
+        _assert_token_absent_from_every_channel(raised)
+
+
 def test_u02_pagination_stops_at_page_cap() -> None:
+    # Pin the literal cap as well as the behaviour: growing the bound silently
+    # would otherwise keep both the request-count and message assertions green.
+    assert MAX_PAGINATION_PAGES == 1000
     # Every page advertises a brand-new next URL, so loop detection can never
     # fire; only the hard page cap prevents an unbounded walk.
     fake = FakeGitHub()
