@@ -113,6 +113,19 @@ baseline   = "explicit"               # explicit | head
   command.
 * `to_jsonl` / `parse_jsonl` handle the local-agent exchange format (one canonical object
   per line).
+* **Point events use a synthetic anchor.** `task.schema.json` requires `upstream.to_sha` to be
+  a 40-hex commit SHA, but a release, security advisory or history-reset event has no commit
+  range. Such events therefore set `from_sha: null` and a **derived** `to_sha` —
+  `point_event_anchor(event_kind, event_key) = sha256(canonical-json([kind, key]))[:40]` — so
+  that identity depends only on the event, never on what a scan happened to observe. A
+  caller-supplied or observed anchor is rejected. This is an implementation note, not a change
+  to the contract: event identity is still bound by `event_kind` + `event_key`, and the
+  synthetic value is never fetched, resolved or shown as a real commit.
+* **A re-observed event with changed content stays the same identity.** If a release is edited
+  so that its payload differs while `event_kind` + `event_key` are unchanged, the task id is
+  unchanged too, and the ledger must report `BLOCKED` ("same id, different content" —
+  PROTOCOL.md §幂等键). Do not invent a discriminator suffix such as `release:<id>@<instant>`:
+  the frozen contract names the release ID as the key, and the other two projects consume it.
 
 ## `ledger/`
 
