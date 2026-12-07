@@ -1144,9 +1144,59 @@ def test_u05_remote_refuses_urls_outside_the_allowed_repositories() -> None:
     assert accepted.evidence["issue_url"] == private_url
 
 
+def test_u05_remote_refuses_urls_from_a_foreign_host() -> None:
+    """The right path on the wrong host is still a leak (U05R3-F5)."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    puts = _puts(fake)
+    for forged in (
+        "https://evil.example/Owner/Target/issues/1",
+        "https://github.com.evil.example/Owner/Target/issues/1",
+        "https://gist.example/Owner/Target/issues/1",
+    ):
+        with pytest.raises(PolicyError) as caught:
+            ledger.record_disposition(TASK, "deferred", evidence={"issue_url": forged})
+        assert "host" in str(caught.value)
+    # A non-issue-shaped URL is refused one layer earlier, by the evidence shape.
+    with pytest.raises(ContractError):
+        ledger.record_disposition(
+            TASK, "deferred", evidence={"issue_url": "https://raw.githubusercontent.com/O/T/x#1"}
+        )
+    assert _puts(fake) == puts, "no refused document reached the state ref"
+    assert ledger.evidence_hosts == frozenset({"github.com"})
+
+    # The allow-list is explicit: widening the host is a deliberate, reviewable decision.
+    widened = RemoteLedger(
+        client,
+        STATE_REPO,
+        clock=FakeClock(),
+        sleep=lambda _delay: None,
+        evidence_hosts=["github.com", "evil.example"],
+    )
+    record = widened.record_disposition(
+        TASK,
+        "deferred",
+        evidence={"issue_url": "https://evil.example/Owner/Target/issues/1"},
+        allow_override=True,
+    )
+    assert record.evidence["issue_url"] == "https://evil.example/Owner/Target/issues/1"
+
+
 # --------------------------------------------------------------------------
 # U05 review round 2 — document schema v2 with a v1 upgrade path
 # --------------------------------------------------------------------------
+def _v1_resolution() -> dict[str, Any]:
+    """A schema-1 audit entry: five fields, no ``state`` (that build always restored pending)."""
+    return {
+        "task_id": TASK,
+        "operator": "ops-bot",
+        "issue": 3,
+        "reason": "issue-not-visible",
+        "at": "2024-01-01T00:00:00.000000Z",
+    }
+
+
 def _v1_document() -> dict[str, Any]:
     intent = {
         "event_id": "release:9",
@@ -1176,10 +1226,11 @@ def _v1_document() -> dict[str, Any]:
         "intents": {TASK: intent},
         "records": {},
         "leases": {},
+        "resolutions": [_v1_resolution()],
     }
 
 
-def test_u05_remote_reads_a_v1_document_and_writes_v2() -> None:
+def test_u05_remote_reads_a_v1_document_and_writes_v3() -> None:
     fake, client = _fake()
     ledger = _ledger(client)
     _begin(ledger)  # creates the state ref so the fake serves our document
@@ -1190,15 +1241,21 @@ def test_u05_remote_reads_a_v1_document_and_writes_v2() -> None:
     assert intent.state == "verified"
     assert intent.issue_number == 1
     assert intent.claimed_by is None, "the v1 document is upgraded in memory"
+    assert intent.observed_digest is None
     assert ledger.revision == 3
-    assert ledger.resolutions(TASK) == []
+    old_audit = ledger.resolutions(TASK)
+    assert len(old_audit) == 1, "a schema-1 audit entry is normalised, not rejected"
+    assert old_audit[0]["restored_state"] == "pending"
+    assert old_audit[0]["operator"] == "ops-bot"
 
     # A mutation rewrites the document as v2 and keeps the old data.
-    ledger.abandon_intent(TASK, "content-changed", detail="a re-observed release changed")
+    ledger.abandon_intent(
+        TASK, "content-changed", detail="a re-observed release changed", observed_digest="e" * 64
+    )
     document = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8")
     parsed = json.loads(document)
-    assert parsed["schema_version"] == DOCUMENT_SCHEMA_VERSION == "2"
-    assert parsed["resolutions"] == []
+    assert parsed["schema_version"] == DOCUMENT_SCHEMA_VERSION == "3"
+    assert [entry["state"] for entry in parsed["resolutions"]] == ["pending"]
     assert parsed["intents"][TASK]["state"] == "abandoned"
     assert parsed["intents"][TASK]["reason"] == "content-changed"
     assert parsed["intents"][TASK]["issue_number"] == 1

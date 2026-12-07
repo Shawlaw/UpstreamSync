@@ -1007,6 +1007,7 @@ def test_u05_event_id_accepts_only_the_canonical_shapes() -> None:
 
     for canonical in (
         "commit-range:range",
+        f"commit-range:{SHA_1}..{SHA_2}",  # the descriptive label history.RangeFragment carries
         "release:7",
         "release:1234567890",
         "security:GHSA-1234-5678-9abc@2024-01-01T00:00:00Z",
@@ -1017,7 +1018,8 @@ def test_u05_event_id_accepts_only_the_canonical_shapes() -> None:
     blob = "QUJD" * 40  # base64-ish, 160 chars: the exact thing the doc claims is refused
     for rejected in (
         blob,
-        "commit-range:a..b",  # the frozen key is literally "range"
+        "commit-range:a..b",  # the descriptive form must carry two *full* shas
+        f"commit-range:{SHA_1}..deadbeef",
         "commit-range:range@1",
         "release:abc",
         "release:7@2024-01-01T00:00:00Z",  # the timestamp suffix the ruling forbids

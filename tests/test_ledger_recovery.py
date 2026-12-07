@@ -665,15 +665,12 @@ def test_u05_remote_ledger_refuses_a_local_driver(workspace: Any) -> None:
 # planning
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_u05_plan_rejects_duplicate_events(workspace: Any, backend: str) -> None:
+def test_u05_plan_rejects_a_repeated_event(workspace: Any, backend: str) -> None:
     space = workspace(backend)
     driver = _driver(space.open(), FakeBackend())
-    events = (
-        EventPlan(event_id="commit-range:range", task_id=TASK, cursor_sha=SHA_1),
-        EventPlan(event_id="commit-range:range", task_id=TASK_B, cursor_sha=SHA_1),
-    )
+    event = EventPlan(event_id="commit-range:range", task_id=TASK, cursor_sha=SHA_1)
     with pytest.raises(ContractError):
-        driver.plan(REPO, REF, STREAM, events)
+        driver.plan(REPO, REF, STREAM, (event, event))
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -1233,14 +1230,13 @@ def test_u05_changed_payload_is_blocked_not_skipped(workspace: Any, backend: str
     with pytest.raises(BlockedError):
         _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (edited_event,))
 
-    # Resolving the block does not silently accept the new content: the ledger never overwrites
-    # the recorded digest, so the next scan blocks again until the caller offers the old payload.
-    space.current.resolve_block(
-        TASK, operator="ops-bot", note="checked: the release really was edited", evidence=1
-    )
-    with pytest.raises(BlockedError) as again:
-        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (edited_event,))
-    assert again.value.reason == "content-changed"
+    # A plain resolve is refused: the event is already recorded at this cursor position, so
+    # restoring a create step would be skipped and wedge the cursor (U05R3-F1).
+    with pytest.raises(StateError):
+        space.current.resolve_block(
+            TASK, operator="ops-bot", note="checked: the release really was edited", evidence=1
+        )
+    assert space.current.get_intent(TASK).state == "abandoned"
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -1370,3 +1366,179 @@ def test_u05_resolutions_is_part_of_the_ledger_protocol(workspace: Any, backend:
         assert audit[0]["note"] is None, "the human note is never published"
     else:
         assert audit[0]["note"] == "checked"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 3 — F1: a content-changed block must not wedge the cursor
+# --------------------------------------------------------------------------
+def _release_event(event_id: str, task_id: str, title: str) -> EventPlan:
+    return EventPlan(event_id=event_id, task_id=task_id, payload=_release_payload(title), cursor_sha=SHA_1)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_resolution_unblocks_the_cursor(workspace: Any, backend: str) -> None:
+    """content-changed -> resolve(accept_content) -> the next release is processed and the cursor moves."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    _driver(space.open(), tracker).run(
+        "Owner/Upstream", REF, "releases", (_release_event("release:9", TASK, "old"),)
+    )
+    with pytest.raises(BlockedError):
+        _driver(space.open(), tracker).run(
+            "Owner/Upstream", REF, "releases", (_release_event("release:9", TASK, "EDITED"),)
+        )
+    blocked = space.current.get_intent(TASK)
+    assert blocked.state == "abandoned"
+    assert blocked.observed_digest is not None
+    assert blocked.observed_digest != blocked.payload_digest
+    recorded_digest = blocked.payload_digest
+
+    resolved = space.current.resolve_block(
+        TASK,
+        operator="ops-bot",
+        note="reviewed the edit: the port task stands for the new content",
+        accept_content=True,
+    )
+    assert resolved.state == "verified"
+    assert resolved.reason is None
+    assert resolved.payload_digest == recorded_digest, "the recorded content is never overwritten"
+    assert resolved.observed_digest == blocked.observed_digest
+    audit = space.current.resolutions(TASK)
+    assert audit[-1]["restored_state"] == "verified"
+
+    # The acknowledged content no longer conflicts: the scan succeeds and the cursor is healthy.
+    outcome = _driver(space.open(), tracker).run(
+        "Owner/Upstream", REF, "releases", (_release_event("release:9", TASK, "EDITED"),)
+    )
+    assert outcome.skipped == (TASK,)
+    assert tracker.create_calls == 1
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+
+    # ... and the *next* release is processed, with the cursor advancing.
+    next_event = EventPlan(
+        event_id="release:10", task_id=TASK_B, payload=_release_payload("next"), cursor_sha=SHA_1
+    )
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (next_event,))
+    assert outcome.created == (TASK_B,)
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 2
+    assert space.current.get_intent(TASK).state == "verified"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_resolution_requires_accept_content(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    _driver(space.open(), tracker).run(
+        "Owner/Upstream", REF, "releases", (_release_event("release:9", TASK, "old"),)
+    )
+    with pytest.raises(BlockedError):
+        _driver(space.open(), tracker).run(
+            "Owner/Upstream", REF, "releases", (_release_event("release:9", TASK, "EDITED"),)
+        )
+    # Restoring a create state would be skipped by the cursor and wedge the stream: refused.
+    for kwargs in ({}, {"allow_retry": True}, {"evidence": 1}):
+        with pytest.raises((StateError, ContractError)):
+            space.current.resolve_block(TASK, operator="ops-bot", note="resolve", **kwargs)
+        assert space.current.get_intent(TASK).state == "abandoned"
+    # accept_content and allow_retry are different decisions; passing both is a contract error.
+    with pytest.raises((StateError, ContractError)):
+        space.current.resolve_block(
+            TASK, operator="ops-bot", note="both", accept_content=True, allow_retry=True
+        )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_accept_content_is_refused_for_an_ordinary_block(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    ledger = space.open()
+    driver = _driver(ledger, FakeBackend())
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    ledger.abandon_intent(TASK, "create-failed", detail="no request left")
+    with pytest.raises(StateError):
+        ledger.resolve_block(TASK, operator="ops-bot", note="nothing to accept", accept_content=True)
+    assert space.current.get_intent(TASK).state == "abandoned"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 3 — F2/F3: multi-fragment commit-range scans
+# --------------------------------------------------------------------------
+def _two_fragments(descriptive: bool) -> tuple[EventPlan, EventPlan]:
+    event_id_a = f"commit-range:{SHA_1}..{SHA_2}" if descriptive else "commit-range:range"
+    event_id_b = f"commit-range:{SHA_2}..{SHA_1}" if descriptive else "commit-range:range"
+    return (
+        EventPlan(event_id=event_id_a, task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
+        EventPlan(event_id=event_id_b, task_id=TASK_B, payload={"title": "two"}, cursor_sha=SHA_2),
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("descriptive", [False, True])
+def test_u05_multi_fragment_range_scan_processes_every_fragment(
+    workspace: Any, backend: str, descriptive: bool
+) -> None:
+    """>250 commits arrive as two <=250 fragments (DESIGN.md): both must be planned and created."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    driver = _driver(space.open(), tracker)
+    plan = driver.plan(REPO, REF, STREAM, _two_fragments(descriptive))
+    assert [event.task_id for event in plan.events] == [TASK, TASK_B]
+    assert [event.position for event in plan.events] == [1, 2]
+    assert plan.skipped == ()
+
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, _two_fragments(descriptive))
+    assert outcome.created == (TASK, TASK_B)
+    assert tracker.create_calls == 2
+    cursor = space.current.get_cursor(REPO, REF, STREAM)
+    assert cursor is not None and cursor.position == 2
+    assert space.current.get_intent(TASK).state == "verified"
+    assert space.current.get_intent(TASK_B).state == "verified"
+
+    # A repeat of the same two fragments is fully accounted for (no writes, no duplicates).
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, _two_fragments(descriptive))
+    assert outcome.created == ()
+    assert outcome.skipped == (TASK, TASK_B)
+    assert tracker.create_calls == 2
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_duplicate_task_id_in_one_plan_is_refused(workspace: Any, backend: str) -> None:
+    """The same range twice is a caller bug; two *different* ranges sharing a label is not."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    driver = _driver(space.open(), tracker)
+    same = (
+        EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
+        EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_2),
+    )
+    with pytest.raises(ContractError):
+        driver.plan(REPO, REF, STREAM, same)
+    assert tracker.create_calls == 0
+
+
+# --------------------------------------------------------------------------
+# U05 review round 3 — point events carry a derived, stable cursor sha
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_point_event_with_a_changing_sha_is_refused(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    _driver(space.open(), tracker).run(
+        "Owner/Upstream", REF, "releases", (_release_event("release:9", TASK, "one"),)
+    )
+    with pytest.raises(ContractError) as caught:
+        _driver(space.open(), tracker).plan(
+            "Owner/Upstream",
+            REF,
+            "releases",
+            (
+                EventPlan(
+                    event_id="release:9",
+                    task_id=TASK,
+                    payload=_release_payload("one"),
+                    cursor_sha=SHA_2,
+                ),
+            ),
+        )
+    assert "derived, stable cursor sha" in str(caught.value)
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1

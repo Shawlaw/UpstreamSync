@@ -60,7 +60,11 @@ Re-observed identity with changed content is BLOCKED, never skipped
     payload digest with the stored one for *accounted-for* events too — the path
     ``begin_intent`` never reaches — and ``run`` durably abandons the intent with reason
     ``content-changed`` before raising.  That is the only reason allowed to retire a *verified*
-    intent (:func:`~upstream_sync.ledger.records.decide_abandon`).
+    intent (:func:`~upstream_sync.ledger.records.decide_abandon`).  The block records both
+    digests, and the only way out is :meth:`Ledger.resolve_block` with ``accept_content=True``:
+    it restores ``verified`` (never a create state — the cursor already covers the event, so a
+    create state would be skipped and wedge every later advance) and keeps the observed digest
+    as the acknowledged content, because the recorded digest is never overwritten.
 
 Executor mode is enforced in two places
     The driver refuses to be constructed against a ledger configured for the other mode
@@ -89,6 +93,7 @@ from ..errors import ContractError
 from .records import (
     CONTENT_CHANGED_REASON,
     DEFAULT_LEASE_SECONDS,
+    POINT_EVENT_KINDS,
     SCAN_SCOPE,
     BlockedError,
     Claim,
@@ -313,11 +318,20 @@ class Ledger(ABC):
         """Record that the issue body was read back and contained the exact task id."""
 
     @abstractmethod
-    def abandon_intent(self, task_id: str, reason: str, *, detail: str | None = None) -> Intent:
+    def abandon_intent(
+        self,
+        task_id: str,
+        reason: str,
+        *,
+        detail: str | None = None,
+        observed_digest: str | None = None,
+    ) -> Intent:
         """Mark the intent BLOCKED (terminal; the first reason wins).
 
         ``reason`` is a :data:`~upstream_sync.ledger.records.BLOCK_REASONS` member and is the
         only thing published; ``detail`` is human-readable and stays in the local store.
+        ``observed_digest`` is the digest of the content that triggered a ``content-changed``
+        block (mandatory for that reason), so an operator can acknowledge it later.
         """
 
     @abstractmethod
@@ -329,6 +343,7 @@ class Ledger(ABC):
         note: str,
         evidence: int | None = None,
         allow_retry: bool = False,
+        accept_content: bool = False,
     ) -> Intent:
         """Explicitly un-block a BLOCKED intent, restoring the state that matches what is known.
 
@@ -345,10 +360,14 @@ class Ledger(ABC):
           no issue exists, try once more").  Even that path searches with the full retry budget
           (and reads a recorded number back) before it POSTs.
 
-        Resolving a ``content-changed`` block does **not** accept the new content: the recorded
-        payload digest is never overwritten, so the next scan blocks again unless the offered
-        payload returns to the recorded one.  A real content change has to be realised as a new
-        event (a new identity), which is exactly what the ruling asks for.
+        A ``content-changed`` block is resolved with ``accept_content=True`` instead: the intent
+        was *verified* and its event is already covered by the cursor, so restoring a create
+        state would make the next run skip the event and leave an outstanding intent behind the
+        cursor — every later advance would be refused.  ``accept_content`` restores ``verified``,
+        keeps the recorded payload digest (it is never overwritten) and keeps the observed digest
+        as the acknowledged content, so the stream keeps moving and the next event is processed.
+        Passing ``accept_content`` for any other block, or omitting it for ``content-changed``,
+        is refused.
 
         Who may call this is an authorization decision the caller owns: the ledger binds the
         operator name into the audit trail but cannot authenticate it, so the CLI must gate the
@@ -781,10 +800,33 @@ class ScanDriver:
                 raise ContractError("events must be a sequence of EventPlan", detail=repr(item))
             event_id = validate_event_id(item.event_id)
             task_id = validate_task_id(item.task_id)
-            if event_id in seen:
-                raise ContractError("duplicate event_id in one scan plan", detail=event_id)
-            seen.add(event_id)
+            # A multi-fragment catch-up (DESIGN.md: up to 250 commits per fragment) offers several
+            # commit-range events whose canonical id is the constant ``commit-range:range``; the
+            # *task id* is what identifies a range, so uniqueness is keyed on that and a shared
+            # event label is allowed.
+            if task_id in seen:
+                raise ContractError("duplicate task_id in one scan plan", detail=task_id)
+            seen.add(task_id)
             validate_sha(item.cursor_sha, stream=stream)
+            if (
+                event_id.split(":", 1)[0] in POINT_EVENT_KINDS
+                and cursor is not None
+                and cursor.event_id == event_id
+                and cursor.sha
+                and item.cursor_sha
+                and cursor.sha != item.cursor_sha
+            ):
+                # A point event's identity is the event itself and its anchor is *derived*
+                # (point_event_anchor), so its cursor sha is stable by construction.  A changing
+                # sha means the caller is passing an observed value, which would silently
+                # re-plan the event on every scan; refuse instead of churning.
+                raise ContractError(
+                    "a point event must carry its derived, stable cursor sha",
+                    detail=(
+                        f"{event_id}: the cursor already recorded {cursor.sha}, offered "
+                        f"{item.cursor_sha}; use point_event_anchor(event_kind, event_key)"
+                    ),
+                )
             payload = dict(item.payload) if item.payload is not None else {}
             offered_digest = payload_digest(payload)
             existing = self._ledger.get_intent(task_id)
@@ -792,6 +834,9 @@ class ScanDriver:
                 existing is not None
                 and existing.state != "abandoned"
                 and existing.payload_digest != offered_digest
+                # An operator who reviewed the change acknowledged this exact content: the
+                # recorded digest stands (it is never overwritten) and the stream keeps moving.
+                and existing.observed_digest != offered_digest
             ):
                 conflicts.append(
                     ContentConflict(
@@ -858,7 +903,12 @@ class ScanDriver:
             with contextlib.suppress(IntentStateError):
                 # Already blocked by a concurrent run in the same lease-less window; the raise
                 # below still refuses the scan, so nothing is silently skipped.
-                self._ledger.abandon_intent(conflict.task_id, CONTENT_CHANGED_REASON, detail=detail)
+                self._ledger.abandon_intent(
+                    conflict.task_id,
+                    CONTENT_CHANGED_REASON,
+                    detail=detail,
+                    observed_digest=conflict.offered_digest,
+                )
         raise BlockedError(
             "a re-observed event changed its content while keeping its identity",
             task_id=first.task_id,

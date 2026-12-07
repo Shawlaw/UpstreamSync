@@ -120,7 +120,7 @@ from .records import (
 )
 
 #: Current schema version.  A store written by a newer version is refused, never downgraded.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 #: Bytes locked in the sidecar file (any non-empty range works for both platforms).
 LOCK_BYTES = 1
 #: SQLite's own timeout, for the pathological case of an external connection in the file.
@@ -248,13 +248,22 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE resolutions ADD COLUMN restored_state TEXT",
         ),
     ),
+    (
+        4,
+        (
+            # The digest of the observed payload that raised a ``content-changed`` block.  It is
+            # what an ``accept_content`` resolution acknowledges: ``plan`` accepts either digest,
+            # while the recorded ``payload_digest`` is never overwritten.
+            "ALTER TABLE intents ADD COLUMN observed_digest TEXT",
+        ),
+    ),
 )
 
 _CURSOR_COLUMNS = "repo, ref, stream, sha, event_id, position, updated_at, digest"
 _INTENT_COLUMNS = (
     "task_id, event_id, repo, ref, stream, payload_digest, payload, position, state, attempts, "
     "created_at, updated_at, expires_at, issue_number, issue_url, verified_at, body_digest, "
-    "reason, reason_detail, claimed_by"
+    "reason, reason_detail, claimed_by, observed_digest"
 )
 _RECORD_COLUMNS = (
     "task_id, repo, ref, stream, event_id, disposition, evidence, evidence_digest, "
@@ -676,6 +685,7 @@ class LocalLedger(Ledger):
             reason=row["reason"],
             reason_detail=row["reason_detail"],
             claimed_by=row["claimed_by"],
+            observed_digest=row["observed_digest"],
         )
 
     @staticmethod
@@ -967,18 +977,25 @@ class LocalLedger(Ledger):
             self._bump_revision(connection)
             return self._intent_in_tx(connection, task_id)
 
-    def abandon_intent(self, task_id: str, reason: str, *, detail: str | None = None) -> Intent:
+    def abandon_intent(
+        self,
+        task_id: str,
+        reason: str,
+        *,
+        detail: str | None = None,
+        observed_digest: str | None = None,
+    ) -> Intent:
         task_id = validate_task_id(task_id)
         reason = validate_block_reason(reason)
         detail = validate_reason_detail(detail)
         with self._transaction() as connection:
             intent = self._intent_in_tx(connection, task_id)
-            if decide_abandon(intent, reason=reason) == "noop":
+            if decide_abandon(intent, reason=reason, observed_digest=observed_digest) == "noop":
                 return intent
             connection.execute(
                 "UPDATE intents SET state = 'abandoned', reason = ?, reason_detail = ?, "
-                "updated_at = ? WHERE task_id = ?",
-                (reason, detail, utc_now(self._clock), task_id),
+                "observed_digest = COALESCE(?, observed_digest), updated_at = ? WHERE task_id = ?",
+                (reason, detail, observed_digest, utc_now(self._clock), task_id),
             )
             self._fault("after_intent_row")
             self._bump_revision(connection)
@@ -992,6 +1009,7 @@ class LocalLedger(Ledger):
         note: str,
         evidence: int | None = None,
         allow_retry: bool = False,
+        accept_content: bool = False,
     ) -> Intent:
         task_id = validate_task_id(task_id)
         operator = validate_owner(operator)
@@ -999,7 +1017,10 @@ class LocalLedger(Ledger):
         with self._transaction() as connection:
             intent = self._intent_in_tx(connection, task_id)
             restored_state, number = decide_block_resolution(
-                intent, evidence_issue=evidence, allow_retry=allow_retry
+                intent,
+                evidence_issue=evidence,
+                allow_retry=allow_retry,
+                accept_content=accept_content,
             )
             now = utc_now(self._clock)
             connection.execute(
@@ -1056,7 +1077,7 @@ class LocalLedger(Ledger):
             "SELECT i.task_id, i.event_id, i.repo, i.ref, i.stream, i.payload_digest, i.payload, "
             "i.position, i.state, i.attempts, i.created_at, i.updated_at, i.expires_at, "
             "i.issue_number, i.issue_url, i.verified_at, i.body_digest, i.reason, "
-            "i.reason_detail, i.claimed_by "
+            "i.reason_detail, i.claimed_by, i.observed_digest "
             "FROM intents AS i LEFT JOIN records AS r ON r.task_id = i.task_id "
             "WHERE " + " AND ".join(clauses) + " ORDER BY i.created_at, i.task_id",
             params,

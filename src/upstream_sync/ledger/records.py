@@ -154,6 +154,9 @@ BLOCK_REASONS: tuple[str, ...] = (
     "marker-number-mismatch",
     "verify-failed",
 )
+#: Event kinds whose anchor is derived from the event (``point_event_anchor``) rather than from a
+#: commit range, so their cursor sha is stable by construction.
+POINT_EVENT_KINDS: frozenset[str] = frozenset({"release", "security", "history-reset"})
 #: The only reason allowed to retire an already-*verified* intent.  ``docs/architecture.md``
 #: (§ ledger, ruling #10) makes a re-observed event with changed content the same identity, so
 #: the intent must become BLOCKED even though it was verified; nothing else may rewrite a
@@ -173,11 +176,16 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _FENCE_RE = re.compile(r"^[0-9a-f]{32}$")
 _ISSUE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$")
 #: ``https://<host>/<owner>/<repo>/...`` — used to confine URL evidence to allowed repositories.
-_REPO_URL_PARTS_RE = re.compile(r"^https://[A-Za-z0-9.-]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#].*)?$")
+_REPO_URL_PARTS_RE = re.compile(r"^https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#].*)?$")
 #: Canonical event ids (PROTOCOL.md §幂等键, mirrored from ``taskgen``/``contracts``; the ledger
 #: does not import them and re-implements only the frozen *shapes*, never the id derivation).
 _EVENT_KINDS: frozenset[str] = frozenset({"commit-range", "release", "security", "history-reset"})
 _COMMIT_RANGE_EVENT_ID = "commit-range:range"
+#: ``commit-range:<from>..<to>`` — the *descriptive* label ``history.RangeFragment.event_id``
+#: carries (``docs/architecture.md``: the range is spelled into the key for logs and the ledger).
+#: Accepted in addition to the canonical ``commit-range:range`` so a multi-fragment catch-up can
+#: hand each fragment a distinct, bounded id; it is still two 40-hex shas, never free text.
+_DESCRIPTIVE_RANGE_EVENT_ID_RE = re.compile(r"^commit-range:[0-9a-f]{40}\.\.[0-9a-f]{40}$")
 _RELEASE_EVENT_ID_RE = re.compile(r"^release:[0-9]{1,20}$")
 _SECURITY_INSTANT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 _SECURITY_EVENT_ID_RE = re.compile(
@@ -493,6 +501,8 @@ def validate_event_id(event_id: str) -> str:
         raise ContractError("event_id must not contain whitespace or control characters")
     if event_id == _COMMIT_RANGE_EVENT_ID:
         return event_id
+    if _DESCRIPTIVE_RANGE_EVENT_ID_RE.fullmatch(event_id) is not None:
+        return event_id
     if _RELEASE_EVENT_ID_RE.fullmatch(event_id) is not None:
         return event_id
     if _SECURITY_EVENT_ID_RE.fullmatch(event_id) is not None:
@@ -504,8 +514,8 @@ def validate_event_id(event_id: str) -> str:
         "event_id is not a canonical event identity",
         detail=(
             f"kind {kind!r} must be one of {sorted(_EVENT_KINDS)} with its frozen key shape "
-            "(commit-range:range, release:<id>, security:<GHSA>@<instant>, "
-            "history-reset:<40-hex sha>)"
+            "(commit-range:range, commit-range:<from>..<to>, release:<id>, "
+            "security:<GHSA>@<instant>, history-reset:<40-hex sha>)"
         ),
     )
 
@@ -836,6 +846,11 @@ class Intent:
     reason_detail: str | None = None
     #: Owner that claimed the create step (structured: :func:`validate_owner` shape).
     claimed_by: str | None = None
+    #: Digest of the *observed* payload that raised a ``content-changed`` block.  It is recorded
+    #: when the block is booked and, once an operator accepts the change, it stops the stream
+    #: conflicting: ``plan`` accepts either :attr:`payload_digest` (the recorded identity) or
+    #: this acknowledged digest.  The recorded digest itself is never overwritten.
+    observed_digest: str | None = None
 
     def is_expired(self, now: float) -> bool:
         """Whether ``expires_at`` is in the past (never authorises a re-create)."""
@@ -1065,15 +1080,33 @@ def decide_intent_transition(
     return "apply"
 
 
-def decide_abandon(existing: Intent, *, reason: str) -> Literal["noop", "apply"]:
+def decide_abandon(
+    existing: Intent, *, reason: str, observed_digest: str | None = None
+) -> Literal["noop", "apply"]:
     """Decide whether an intent may go BLOCKED.
 
     Every non-terminal state may be abandoned.  A **verified** intent is terminal and may only
     be retired for :data:`CONTENT_CHANGED_REASON` — the case ``docs/architecture.md`` rules on:
     a re-observed event whose payload changed keeps its identity, so the verified intent has to
     become BLOCKED instead of being silently ignored.  Nothing else rewrites a terminal intent.
+
+    ``observed_digest`` is the digest of the content that triggered the block.  It is required
+    for ``content-changed`` (an operator needs to be able to acknowledge *what* changed) and
+    refused for any other reason.
     """
     validate_block_reason(reason)
+    if observed_digest is not None:
+        if reason != CONTENT_CHANGED_REASON:
+            raise ContractError(
+                "only a content-changed block records an observed payload digest",
+                detail=f"reason {reason!r}",
+            )
+        validate_digest(observed_digest, label="observed_digest")
+    elif reason == CONTENT_CHANGED_REASON:
+        raise ContractError(
+            "a content-changed block must record the observed payload digest",
+            detail=f"{existing.task_id}: the acknowledgement compares against it",
+        )
     if existing.state == "abandoned":
         return "noop"
     if existing.state == "verified" and reason != CONTENT_CHANGED_REASON:
@@ -1089,6 +1122,7 @@ def decide_block_resolution(
     *,
     evidence_issue: int | None = None,
     allow_retry: bool = False,
+    accept_content: bool = False,
 ) -> tuple[str, int | None]:
     """Decide which state an explicitly resolved BLOCKED intent returns to.
 
@@ -1108,10 +1142,39 @@ def decide_block_resolution(
 
     A *different* issue number in the evidence than the one recorded is a conflict: the operator
     must not merge two issues by resolving a block.
+
+    A ``content-changed`` block is different in kind: the intent was **verified** and its event
+    is already covered by the cursor, so restoring ``created``/``creating``/``pending`` would make
+    the next run *skip* the event (the cursor covers it) while the intent stays outstanding —
+    permanently blocking every later cursor advance.  It is therefore resolved by
+    ``accept_content=True``, which restores ``verified`` and keeps
+    :attr:`Intent.observed_digest` as the acknowledged content; ``plan`` then accepts either
+    digest and the cursor keeps moving.  ``allow_retry`` is meaningless here and is refused.
     """
     if existing.state != "abandoned":
         raise IntentStateError(
             "only a BLOCKED intent can be resolved", detail=f"{existing.task_id} is {existing.state}"
+        )
+    if existing.reason == CONTENT_CHANGED_REASON:
+        if accept_content and allow_retry:
+            raise ContractError(
+                "accepting a content change and retrying a create are different decisions",
+                detail=f"{existing.task_id}: pass only one of accept_content/allow_retry",
+            )
+        if not accept_content:
+            raise IntentStateError(
+                "a content-changed block is resolved by accepting the observed content",
+                detail=(
+                    f"{existing.task_id}: the event is already recorded at this cursor position, "
+                    "so restoring a create step would skip it and wedge the cursor; pass "
+                    "accept_content=True after reviewing the change"
+                ),
+            )
+        return "verified", None
+    if accept_content:
+        raise IntentStateError(
+            "there is no content change to accept",
+            detail=f"{existing.task_id} is blocked for {existing.reason!r}",
         )
     if evidence_issue is not None and (
         isinstance(evidence_issue, bool) or not isinstance(evidence_issue, int) or evidence_issue < 1
@@ -1390,14 +1453,20 @@ def decide_lease_renewal(
 # --------------------------------------------------------------------------
 # remote document policy (fail closed)
 # --------------------------------------------------------------------------
-def url_repository(value: str) -> str | None:
-    """``owner/name`` of a ``https://<host>/<owner>/<repo>/...`` URL, or ``None``."""
+def split_repo_url(value: str) -> tuple[str, str, str] | None:
+    """``(host, owner, name)`` of a ``https://<host>/<owner>/<repo>/...`` URL, or ``None``."""
     if not isinstance(value, str) or not value.startswith("https://"):
         return None
     match = _REPO_URL_PARTS_RE.match(value)
     if match is None:
         return None
-    return f"{match.group(1)}/{match.group(2)}"
+    return match.group(1), match.group(2), match.group(3)
+
+
+def url_repository(value: str) -> str | None:
+    """``owner/name`` of a ``https://<host>/<owner>/<repo>/...`` URL, or ``None``."""
+    parts = split_repo_url(value)
+    return None if parts is None else f"{parts[1]}/{parts[2]}"
 
 
 def looks_like_credential(value: str) -> bool:
@@ -1420,6 +1489,7 @@ def _walk_document(
     path: str,
     findings: list[str],
     allowed_repositories: frozenset[str] | None = None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> None:
     if isinstance(value, Mapping):
         for key, item in value.items():
@@ -1437,6 +1507,7 @@ def _walk_document(
                 path=f"{path}.{key}",
                 findings=findings,
                 allowed_repositories=allowed_repositories,
+                allowed_hosts=allowed_hosts,
             )
         return
     if isinstance(value, (list, tuple)):
@@ -1446,6 +1517,7 @@ def _walk_document(
                 path=f"{path}[{index}]",
                 findings=findings,
                 allowed_repositories=allowed_repositories,
+                allowed_hosts=allowed_hosts,
             )
         return
     if isinstance(value, str):
@@ -1458,12 +1530,19 @@ def _walk_document(
             )
         if _has_control_characters(value):
             findings.append(f"{path}: string contains control characters")
-        if allowed_repositories is not None and value.startswith("https://"):
-            repository = url_repository(value)
-            if repository is None:
+        if value.startswith("https://") and (allowed_repositories is not None or allowed_hosts is not None):
+            parts = split_repo_url(value)
+            if parts is None:
                 findings.append(f"{path}: unparseable URL")
-            elif repository.casefold() not in allowed_repositories:
-                findings.append(f"{path}: URL points at a repository outside the ledger allow-list")
+            else:
+                host, owner, name = parts
+                if allowed_hosts is not None and host.casefold() not in allowed_hosts:
+                    findings.append(f"{path}: URL host is outside the ledger allow-list")
+                if (
+                    allowed_repositories is not None
+                    and f"{owner}/{name}".casefold() not in allowed_repositories
+                ):
+                    findings.append(f"{path}: URL points at a repository outside the ledger allow-list")
 
 
 def _has_control_characters(value: str) -> bool:
@@ -1474,16 +1553,18 @@ def assert_public_document(
     document: Mapping[str, Any],
     *,
     allowed_repositories: Collection[str] | None = None,
+    allowed_hosts: Collection[str] | None = None,
 ) -> None:
     """Fail closed if a remote ledger document could carry private data.
 
-    Four rules, all exercised by tests: no forbidden key name (``token``, ``prompt``, ``body``,
+    Five rules, all exercised by tests: no forbidden key name (``token``, ``prompt``, ``body``,
     ``diff``, ...), no credential-shaped value, no string longer than
     :data:`MAX_PUBLIC_STRING_LENGTH` or containing control characters, and — when
-    ``allowed_repositories`` is given — every ``https://`` value must point at one of those
-    ``owner/name`` repositories.  That last rule is what stops a private repository's issue URL
-    from being published on the state ref; the remote backend always passes its allow-list
-    (default: the repository that owns the state ref).
+    ``allowed_repositories``/``allowed_hosts`` are given — every ``https://`` value must point
+    at one of those hosts *and* one of those ``owner/name`` repositories.  The host matters:
+    ``https://evil.example/Owner/Target/issues/1`` has the right path and the wrong origin.  The
+    remote backend always passes both lists (defaults: ``github.com`` and the repository that
+    owns the state ref).
 
     A violation refuses the whole write with :class:`~upstream_sync.errors.PolicyError` (exit 7)
     and nothing is sent.  The finding text never repeats the offending value: logs are a leak
@@ -1493,7 +1574,14 @@ def assert_public_document(
     allowed = (
         None if allowed_repositories is None else frozenset(item.casefold() for item in allowed_repositories)
     )
-    _walk_document(document, path="document", findings=findings, allowed_repositories=allowed)
+    hosts = None if allowed_hosts is None else frozenset(item.casefold() for item in allowed_hosts)
+    _walk_document(
+        document,
+        path="document",
+        findings=findings,
+        allowed_repositories=allowed,
+        allowed_hosts=hosts,
+    )
     if findings:
         raise PolicyError(
             "refusing to write a remote ledger document that could carry private data",

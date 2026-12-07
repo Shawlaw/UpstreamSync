@@ -145,12 +145,13 @@ from .records import (
 )
 
 #: Schema version of the remote document (independent of the SQLite schema version).
-#: ``2`` added ``intents.*.claimed_by`` and the ``resolutions`` audit list.  ``1`` documents are
-#: still *read* (upgraded in memory, written back as ``2`` on the next mutation) so a state ref
-#: written by an earlier build does not become unreadable.
-DOCUMENT_SCHEMA_VERSION = "2"
+#: ``2`` added ``intents.*.claimed_by`` and the ``resolutions`` audit list; ``3`` added
+#: ``intents.*.observed_digest`` (the acknowledged content of a ``content-changed`` block).
+#: Older documents are still *read* (upgraded in memory, written back as ``3`` on the next
+#: mutation) so a state ref written by an earlier build does not become unreadable.
+DOCUMENT_SCHEMA_VERSION = "3"
 #: Document versions this build can read.
-SUPPORTED_DOCUMENT_VERSIONS: tuple[str, ...] = ("1", "2")
+SUPPORTED_DOCUMENT_VERSIONS: tuple[str, ...] = ("1", "2", "3")
 #: CAS attempts before the write is reported as lost.
 DEFAULT_CAS_ATTEMPTS = 5
 #: First (injectable) delay between CAS attempts, in seconds.  Non-zero: a retry loop that never
@@ -185,6 +186,7 @@ _INTENT_FIELDS = frozenset(
         "body_digest",
         "reason",
         "claimed_by",
+        "observed_digest",
     }
 )
 _RECORD_FIELDS = frozenset(
@@ -273,6 +275,7 @@ class RemoteLedger(Ledger):
         max_document_bytes: int = MAX_DOCUMENT_BYTES,
         lease_reclaimer: Callable[[WriterLease], bool] | None = None,
         evidence_repositories: Collection[str] | None = None,
+        evidence_hosts: Collection[str] | None = None,
         rand: Callable[[], float] = random.random,
     ) -> None:
         self._store = store
@@ -323,6 +326,11 @@ class RemoteLedger(Ledger):
         else:
             allowed = tuple(validate_repo(item) for item in evidence_repositories)
         self._evidence_repositories = frozenset(item.casefold() for item in allowed)
+        hosts: tuple[str, ...] = ("github.com",) if evidence_hosts is None else tuple(evidence_hosts)
+        for host in hosts:
+            if not isinstance(host, str) or not host or "/" in host or " " in host:
+                raise ContractError("evidence_hosts must be bare host names", detail=repr(host))
+        self._evidence_hosts = frozenset(host.casefold() for host in hosts)
 
     # -- introspection ----------------------------------------------------
     @property
@@ -337,6 +345,11 @@ class RemoteLedger(Ledger):
     def evidence_repositories(self) -> frozenset[str]:
         """Repositories whose URLs may appear in the public document (case-folded)."""
         return self._evidence_repositories
+
+    @property
+    def evidence_hosts(self) -> frozenset[str]:
+        """Hosts whose URLs may appear in the public document (case-folded)."""
+        return self._evidence_hosts
 
     @property
     def executor_mode(self) -> str:
@@ -440,16 +453,29 @@ class RemoteLedger(Ledger):
 
     @staticmethod
     def _upgrade_document(document: dict[str, Any], version: str) -> None:
-        """Bring a ``1`` document up to the current shape *in memory* (the next write emits 2)."""
-        if version != "1":  # pragma: no cover - defensive: supported but unhandled version
+        """Bring an older document up to the current shape *in memory* (the next write emits 3).
+
+        Two different kinds of gap are filled: fields that simply did not exist yet, and entries
+        whose *shape* changed (the ``resolutions`` audit entries written by ``1`` have five fields
+        and no ``state``, so they are normalised here rather than rejected by the validator later).
+        """
+        if version not in ("1", "2"):  # pragma: no cover - defensive: supported but unhandled
             raise StoreCorruptionError(
                 "the remote ledger document cannot be upgraded",
                 detail=f"no upgrade path from schema {version!r}",
             )
-        document.setdefault("resolutions", [])
-        for entry in document["intents"].values():
-            if isinstance(entry, dict):
-                entry.setdefault("claimed_by", None)
+        intents = document.get("intents", {})
+        if isinstance(intents, dict):
+            for entry in intents.values():
+                if isinstance(entry, dict):
+                    entry.setdefault("claimed_by", None)
+                    entry.setdefault("observed_digest", None)
+        resolutions = document.setdefault("resolutions", [])
+        if isinstance(resolutions, list):
+            for entry in resolutions:
+                if isinstance(entry, dict):
+                    # A schema-1 entry predates ``state``: that build always restored ``pending``.
+                    entry.setdefault("state", "pending")
         document["schema_version"] = DOCUMENT_SCHEMA_VERSION
 
     def _validate_entries(self, document: dict[str, Any]) -> None:
@@ -487,7 +513,11 @@ class RemoteLedger(Ledger):
 
     def _encode(self, document: Mapping[str, Any]) -> str:
         """Validate and deterministically encode the document as base64 for the contents API."""
-        assert_public_document(document, allowed_repositories=self._evidence_repositories)
+        assert_public_document(
+            document,
+            allowed_repositories=self._evidence_repositories,
+            allowed_hosts=self._evidence_hosts,
+        )
         data = encode_document(document)
         if len(data) > self._max_document_bytes:
             raise StateError(
@@ -633,6 +663,7 @@ class RemoteLedger(Ledger):
             reason=entry["reason"],
             reason_detail=None,  # never published: it is human text (local store only)
             claimed_by=entry["claimed_by"],
+            observed_digest=entry["observed_digest"],
         )
 
     @staticmethod
@@ -655,6 +686,7 @@ class RemoteLedger(Ledger):
             "body_digest": intent.body_digest,
             "reason": intent.reason,
             "claimed_by": intent.claimed_by,
+            "observed_digest": intent.observed_digest,
         }
 
     @staticmethod
@@ -960,7 +992,14 @@ class RemoteLedger(Ledger):
 
         return self._mutate(apply, message=f"upstream-sync: verify intent {task_id}")
 
-    def abandon_intent(self, task_id: str, reason: str, *, detail: str | None = None) -> Intent:
+    def abandon_intent(
+        self,
+        task_id: str,
+        reason: str,
+        *,
+        detail: str | None = None,
+        observed_digest: str | None = None,
+    ) -> Intent:
         task_id = validate_task_id(task_id)
         reason = validate_block_reason(reason)
         # ``detail`` is human text: it is deliberately *not* written to the public document.
@@ -971,9 +1010,15 @@ class RemoteLedger(Ledger):
             if entry is None:
                 raise IntentStateError("no intent is recorded for this task", detail=task_id)
             intent = self._intent_from_entry(task_id, entry)
-            if decide_abandon(intent, reason=reason) == "noop":
+            if decide_abandon(intent, reason=reason, observed_digest=observed_digest) == "noop":
                 return "noop", intent
-            updated = replace(intent, state="abandoned", reason=reason, updated_at=utc_now(self._clock))
+            updated = replace(
+                intent,
+                state="abandoned",
+                reason=reason,
+                observed_digest=observed_digest,
+                updated_at=utc_now(self._clock),
+            )
             document["intents"][task_id] = self._intent_entry(updated)
             return "write", updated
 
@@ -987,6 +1032,7 @@ class RemoteLedger(Ledger):
         note: str,
         evidence: int | None = None,
         allow_retry: bool = False,
+        accept_content: bool = False,
     ) -> Intent:
         task_id = validate_task_id(task_id)
         operator = validate_owner(operator)
@@ -998,7 +1044,10 @@ class RemoteLedger(Ledger):
                 raise IntentStateError("no intent is recorded for this task", detail=task_id)
             intent = self._intent_from_entry(task_id, entry)
             restored_state, number = decide_block_resolution(
-                intent, evidence_issue=evidence, allow_retry=allow_retry
+                intent,
+                evidence_issue=evidence,
+                allow_retry=allow_retry,
+                accept_content=accept_content,
             )
             now = utc_now(self._clock)
             # The URL is not synthesized here: ``intent.repo`` is the *upstream* repository, and
