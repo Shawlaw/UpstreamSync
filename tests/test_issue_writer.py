@@ -42,8 +42,6 @@ from upstream_sync.issue_writer import (
     LABELS_BY_TYPE,
     IssueWriter,
     WriteRecord,
-    extract_envelope,
-    render_issue_body,
 )
 from upstream_sync.ledger import (
     EVIDENCE_KINDS,
@@ -55,6 +53,12 @@ from upstream_sync.ledger import (
     assert_public_document,
 )
 from upstream_sync.ledger.records import digest_text, validate_evidence
+from upstream_sync.taskgen import (
+    event_url,
+    parse_issue_body,
+    point_event_anchor,
+    render_issue_body,
+)
 
 #: Deliberately not credential-shaped: the repository secret audit greps the tree.
 TOKEN = "not-a-real-token"
@@ -109,28 +113,40 @@ def _task(
     upstream: str = UPSTREAM,
     event_id: str = "commit-range:range",
     from_sha: str | None = SHA_A,
-    to_sha: str = SHA_B,
+    to_sha: str | None = SHA_B,
     commits: tuple[str, ...] | None = None,
     title: str = "Port the synthetic upstream range",
+    ref: str = REF,
+    task_type: str | None = None,
 ) -> dict[str, Any]:
     """Build a contract-valid ``upstream-sync`` task with a freshly computed id."""
     kind, key = split_event_id(event_id)
     if kind == "commit-range":
-        range_commits = (to_sha,) if commits is None else commits
-        if from_sha is None:
-            compare_url = f"https://github.com/{upstream}/commit/{to_sha}"
-        else:
-            compare_url = f"https://github.com/{upstream}/compare/{from_sha}...{to_sha}"
+        resolved_to = SHA_B if to_sha is None else to_sha
+        range_commits = (resolved_to,) if commits is None else commits
+        resolved_from = from_sha
+        compare_url = event_url(
+            upstream, event_kind=kind, event_key=key, from_sha=from_sha, to_sha=resolved_to
+        )
+        resolved_type = task_type or "upstream.port"
     else:
         range_commits = ()
-        compare_url = f"https://github.com/{upstream}/releases"
+        resolved_from = None
+        anchor = point_event_anchor(kind, key) if to_sha is None else to_sha
+        resolved_to = anchor
+        compare_url = event_url(upstream, event_kind=kind, event_key=key, from_sha=None, to_sha=anchor)
+        resolved_type = task_type or {
+            "release": "upstream.port",
+            "security": "upstream.security",
+            "history-reset": "upstream.history-reset",
+        }.get(kind, "upstream.port")
     task_id = compute_task_id(
         source="upstream-sync",
         target_repo=repository,
         upstream_repo=upstream,
-        ref=REF,
-        from_sha=from_sha,
-        to_sha=to_sha,
+        ref=ref,
+        from_sha=resolved_from,
+        to_sha=resolved_to,
         event_kind=kind,
         event_key=key,
     )
@@ -138,7 +154,7 @@ def _task(
         "schema_version": "1.0.0",
         "task_id": task_id,
         "source": "upstream-sync",
-        "type": "upstream.port",
+        "type": resolved_type,
         "repository": repository,
         "priority_hint": "P2",
         "title": title,
@@ -146,9 +162,9 @@ def _task(
         "acceptance": ["Record the disposition and tests"],
         "upstream": {
             "repository": upstream,
-            "ref": REF,
-            "from_sha": from_sha,
-            "to_sha": to_sha,
+            "ref": ref,
+            "from_sha": resolved_from,
+            "to_sha": resolved_to,
             "event_id": event_id,
             "commits": list(range_commits),
             "compare_url": compare_url,
@@ -323,7 +339,7 @@ def test_u06_happy_path_creates_one_issue_with_exact_id_labels_and_one_record(
     body = issue["body"]
     assert body.count(ENVELOPE_MARKER) == 1
     assert body.count(ENVELOPE_END_MARKER) == 1
-    envelope = extract_envelope(body)
+    envelope = parse_issue_body(body)
     assert envelope["task_id"] == task["task_id"]
     assert envelope == task
     assert "display only" in body
@@ -364,7 +380,7 @@ def test_u06_frozen_fixture_task_is_accepted() -> None:
 
     assert record.created
     assert record.task_id == task["task_id"]
-    assert extract_envelope(fake.repo(task["repository"]).issues[0]["body"]) == task
+    assert parse_issue_body(fake.repo(task["repository"]).issues[0]["body"]) == task
 
 
 # --------------------------------------------------------------------------
@@ -498,7 +514,7 @@ def test_u06_broken_envelope_with_the_exact_id_blocks_instead_of_duplicating() -
         _writer(fake).write(task, target=TARGET)
 
     assert caught.value.task_id == task["task_id"]
-    assert "without a valid" in str(caught.value)
+    assert "malformed or belongs to another target" in str(caught.value)
     assert _post_issue_count(fake) == 0
 
 
@@ -1190,3 +1206,239 @@ def test_u06_read_issue_returns_the_snapshot_and_skips_pull_requests() -> None:
     assert writer.read_issue(pr["number"]) is None, "a PR is not an issue snapshot"
     with pytest.raises(ContractError):
         writer.read_issue(0)
+
+
+# --------------------------------------------------------------------------
+# U06-F1: identity comes only from the envelope; prose is inert
+# --------------------------------------------------------------------------
+def test_u06_prose_citation_of_another_task_id_never_blocks(ledgers: Any) -> None:
+    """A legitimate cross-reference must not stall the referenced task's stream.
+
+    Issue A carries a *valid* envelope for A and quotes B's task id in display prose
+    (the renderer puts the display summary outside the markers).  B and C must still be
+    created and the cursor must keep advancing - the pre-fix implementation raised
+    ``BlockedError`` for B forever, left the intent pending (not even resolvable) and
+    never reached C.
+    """
+    fake = _fake()
+    task_a = _task(event_id="release:7", to_sha=None, title="Follow-up work")
+    task_b = _task(event_id="release:8", to_sha=None, title="Second task")
+    task_c = _task(event_id="release:9", to_sha=None, title="Third task")
+    citing_body = (
+        render_issue_body(task_a)
+        + f"\n\nCross-reference: follow up with `{task_b['task_id']}` in another issue.\n"
+    )
+    fake.repo(TARGET).add_issue(title=task_a["title"], body=citing_body)
+    ledger = ledgers()
+    writer = _writer(fake)
+
+    found_a = writer.find_task_issue(task_a["task_id"])
+    assert found_a is not None and found_a.number == 1, "A's own envelope still matches"
+
+    outcome = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task_b), _event(task_c)])
+
+    assert outcome.created == (task_b["task_id"], task_c["task_id"])
+    assert len(fake.repo(TARGET).issues) == 3
+    cursor = ledger.get_cursor(TARGET, REF, "releases")
+    assert cursor is not None and cursor.position == 2, "the scan kept making progress"
+    assert ledger.get_intent(task_b["task_id"]).state == "verified"
+    assert ledger.get_intent(task_c["task_id"]).state == "verified"
+    assert ledger.blocked_intents(TARGET) == []
+
+
+def test_u06_display_text_that_embeds_a_task_id_is_refused() -> None:
+    """The writer must not mint the body that poisons another task's dedup."""
+    fake = _fake()
+    other = _task(event_id="release:3", to_sha=None)
+    task = _task(
+        event_id="release:4",
+        to_sha=None,
+        title=f"Follow-up for {other['task_id']}",
+    )
+
+    with pytest.raises(ContractError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert "must not embed a task id" in str(caught.value)
+    assert fake.requests == [], "the policy check runs before any client call"
+    assert fake.repo(TARGET).issues == []
+
+
+# --------------------------------------------------------------------------
+# U06-F2: the configured upstream allowlist is enforced
+# --------------------------------------------------------------------------
+def test_u06_non_allowlisted_upstream_is_refused_before_any_client_call() -> None:
+    fake = _fake()
+    task = _task(upstream="Other/Public", event_id="release:11", to_sha=None)
+
+    with pytest.raises(PolicyError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert "configured upstreams" in str(caught.value)
+    assert "Example/Upstream" in str(caught.value)
+    assert fake.requests == [], "an unconfigured upstream must never reach the API"
+    assert fake.repo(TARGET).issues == []
+
+
+def test_u06_upstream_allowlist_is_case_insensitive_against_canonical_full_name() -> None:
+    fake = _fake()
+    task = _task(event_id="release:12", to_sha=None)
+
+    record = _writer(fake, config=_config(upstream="example/upstream")).write(task, target=TARGET)
+
+    assert record.created
+    assert record.upstream_repo == UPSTREAM, "the payload must use the API's canonical name"
+
+
+# --------------------------------------------------------------------------
+# U06-F3: the display link is derived, never caller-supplied
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "compare_url",
+    [
+        f"https://github.com/SecretOrg/SecretRepo/compare/{SHA_A}...{SHA_B}",
+        f"https://github.com/{UPSTREAM}/compare/{SHA_A}...{'c' * 40}",
+        f"http://github.com/{UPSTREAM}/compare/{SHA_A}...{SHA_B}",
+        f"https://github.com/{UPSTREAM}/compare/{SHA_A}...{SHA_B}?x=1",
+    ],
+)
+def test_u06_foreign_compare_url_is_refused_before_any_write(compare_url: str) -> None:
+    fake = _fake()
+    task = _task()
+    task["upstream"] = dict(task["upstream"], compare_url=compare_url)
+
+    with pytest.raises(ContractError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert "derived GitHub link" in str(caught.value)
+    assert "SecretOrg" not in str(caught.value), "error text must not echo the foreign path"
+    assert fake.requests == [], "the link is validated before rendering or fetching"
+    assert fake.repo(TARGET).issues == []
+
+
+# --------------------------------------------------------------------------
+# U06-F4: the event id must be publishable in the scan record
+# --------------------------------------------------------------------------
+def test_u06_event_id_that_the_ledger_would_reject_is_refused_up_front() -> None:
+    fake = _fake()
+    task = _task(event_id="release:5", to_sha=None)
+    # The schema only says "string <= 256"; the ledger refuses whitespace.  Recompute
+    # the identity so the contract check passes and only the event-id policy can fire.
+    task["upstream"] = dict(task["upstream"], event_id="release:5 bad")
+    task["task_id"] = compute_task_id(
+        source="upstream-sync",
+        target_repo=TARGET,
+        upstream_repo=UPSTREAM,
+        ref=REF,
+        from_sha=None,
+        to_sha=task["upstream"]["to_sha"],
+        event_kind="release",
+        event_key="5 bad",
+    )
+
+    with pytest.raises(ContractError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert "must not contain whitespace" in str(caught.value)
+    assert fake.requests == []
+    assert fake.repo(TARGET).issues == []
+
+
+# --------------------------------------------------------------------------
+# U06-F5: mutation-pinning tests for the surviving branches
+# --------------------------------------------------------------------------
+def _malformed_201(fake: FakeGitHub, payload: dict[str, Any]) -> None:
+    def handler(_request: Any) -> tuple[int, dict[str, Any]]:
+        return 201, payload
+
+    _install_issue_create(fake, handler)
+
+
+def test_u06_malformed_created_issue_number_blocks(ledgers: Any) -> None:
+    """A 201 whose number cannot be an issue number must block, not invent an issue."""
+    fake = _fake()
+    task = _task()
+    # The echoed body is valid (so the echo check cannot be the one that fires); only
+    # the issue number is unusable, which isolates the number check.
+    _malformed_201(
+        fake,
+        {
+            "number": 0,
+            "title": task["title"],
+            "state": "open",
+            "body": render_issue_body(task),
+        },
+    )
+    ledger = ledgers()
+    writer = _writer(fake)
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert caught.value.reason == "create-failed"
+    assert _post_issue_count(fake) == 1, "a malformed 201 is never retried"
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_intent(task["task_id"]).state == "abandoned"
+    assert fake.repo(TARGET).issues == []
+    assert writer.record_for(task["task_id"]) is None
+
+
+def test_u06_created_issue_echo_without_the_task_id_is_refused(ledgers: Any) -> None:
+    """The API echo is checked: a response body that lost the id is not trusted."""
+    fake = _fake()
+    task = _task()
+
+    def handler(request: Any) -> tuple[int, dict[str, Any]]:
+        created = _create_like_github(fake, request)[1]
+        return 201, {**created, "body": "a body without the task id"}
+
+    _install_issue_create(fake, handler)
+    ledger = ledgers()
+    writer = _writer(fake)
+    driver = _driver(ledger, writer)
+    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    driver.intent(planned)
+
+    with pytest.raises(NetworkError) as caught:
+        writer.create_task_issue(planned)
+
+    assert "lost the task id" in str(caught.value)
+    assert writer.record_for(task["task_id"]) is None
+    # The issue does exist server-side, so the rescan adopts it instead of duplicating.
+    adopted = writer.write(task, target=TARGET)
+    assert adopted.adopted and adopted.issue_number == 1
+    assert _post_issue_count(fake) == 1
+
+
+def test_u06_same_task_id_with_different_content_blocks() -> None:
+    """PROTOCOL §幂等键: identical id + different content is BLOCKED, never adopted."""
+    fake = _fake()
+    task = _task(title="Original display title")
+    variant = dict(task, title="A different display title")
+    assert variant["task_id"] == task["task_id"]
+    _seed_marker(fake, variant, title="Previously created with other content")
+
+    with pytest.raises(BlockedError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert "different content" in str(caught.value)
+    assert _post_issue_count(fake) == 0
+    assert len(fake.repo(TARGET).issues) == 1
+
+
+@pytest.mark.parametrize("role", ["upstream", "target"])
+def test_u06_api_full_name_must_be_canonical(role: str) -> None:
+    """A non-canonical full_name from the API is a policy refusal, not a silent write."""
+    fake = _fake()
+    task = _task()
+    if role == "upstream":
+        fake.repo(UPSTREAM).full_name = "example/upstream"
+    else:
+        fake.repo(TARGET).full_name = "example/camera"
+
+    with pytest.raises(PolicyError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert "canonical full_name" in str(caught.value)
+    assert _issue_writes(fake) == []
+    assert fake.repo(TARGET).issues == []

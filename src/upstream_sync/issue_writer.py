@@ -17,24 +17,38 @@ The pipeline (``write`` and its driver-facing twin ``create_task_issue``)
    Callers are untrusted; "the scan validated it" is not evidence.  ``maintainer``
    payloads need their trusted ``maintainer_key`` because the contract cannot carry
    the maintainer identity (see ``contracts.verify_task_identity``).
-3. **Visibility gate.**  The upstream and target repositories are resolved with the
+3. **Upstream allowlist.**  A ``upstream-sync`` payload may only name a repository
+   from ``config.upstreams`` (case-insensitively, but the payload itself must use the
+   API's canonical ``full_name``).  The check runs before any client call, so a
+   hostile payload cannot make the writer fetch or publish data about an
+   unconfigured repository (``SECURITY.md``: 所有请求 repository/ref allowlist).
+4. **Display link derivation.**  ``upstream.compare_url`` is never trusted: it is
+   recomputed from the allowlisted upstream and the payload's ``from_sha``/``to_sha``
+   via :func:`upstream_sync.taskgen.event_url` and any mismatch is refused, so a
+   private repository path can never be smuggled into a public issue body.
+5. **Identity hygiene.**  ``upstream.event_id`` must be a ledger-valid event id (it
+   is published in the scan record, and the ledger refuses whitespace), and payload
+   display text must not embed a ``task-<64 hex>`` token: a body that names another
+   task's id in prose would poison that task's dedup.  Cross-references belong in
+   issue links, not raw ids (``PROTOCOL.md`` §幂等键).
+6. **Visibility gate.**  The upstream and target repositories are resolved with the
    GitHub API and handed to :func:`upstream_sync.github.api.assert_safe_target`, so a
    private/internal upstream can never be published into a public issue.  Unknown
    visibility fails closed.  The API's canonical ``full_name`` for both repositories
    must equal the configured spelling, so a case-confusion or a typo can never select
    a different target than the allowlist entry.
-4. **Dedup before create.**  The target repository's issues are searched with
+7. **Dedup before create.**  The target repository's issues are searched with
    ``state="all"`` (closed issues count), fully paginated and with pull requests
-   excluded, for the *exact* ``task_id`` inside a valid ``<!-- issue-task:v1 -->``
-   envelope.  A marker is adopted instead of duplicated; the search is re-read a
-   bounded number of times to ride out GitHub's eventual consistency before it may
-   conclude "absent".
-5. **Labels, then create.**  Labels are derived from ``task.type`` through the
+   excluded, for the *exact* ``task_id`` declared by a ``<!-- issue-task:v1 -->``
+   envelope (parsed by :func:`upstream_sync.taskgen.parse_issue_body`).  A marker is
+   adopted instead of duplicated; the search is re-read a bounded number of times to
+   ride out GitHub's eventual consistency before it may conclude "absent".
+8. **Labels, then create.**  Labels are derived from ``task.type`` through the
    documented :data:`LABELS_BY_TYPE` mapping, created idempotently with
    ``GitHubClient.ensure_labels`` (a concurrent ``already_exists`` is a reuse, never a
    failure), and only then attached to the new issue.  A label failure therefore
    cannot leave a half-provisioned issue behind.
-6. **No authorization is implied.**  The issue is opened, never closed, never
+9. **No authorization is implied.**  The issue is opened, never closed, never
    assigned and never labelled ``approved``/``ready``.  The body is machine metadata
    plus a display-only summary; nothing in it grants a permission, names a secret or
    selects a target.  The default state is unclaimed (``PROTOCOL.md`` §状态机).
@@ -45,21 +59,29 @@ Dedup/adopt algorithm (the part that must never duplicate an issue)
 
     for attempt in 1..search_attempts:
         scan every issue of the target (state=all, paginated, PRs skipped)
-            body has no exact task-id token ................. ignore
-            token only as a citation (no envelope markers) .. ignore (not an identity)
-            token + a valid envelope whose JSON carries
-              task_id == requested and repository == target
-              and the payload validates/is verifiable ..... adopt
-            token + a broken/mismatched envelope ........... BLOCKED (conflict)
-            two different issues both match ................. BLOCKED (ambiguous)
+            body parses as a validated issue-task envelope:
+                envelope declares a different task id ....... ignore (not our identity)
+                envelope declares our task id but another
+                  repository ................................ BLOCKED (same id, different content)
+                envelope declares our task id and our
+                  repository ................................ adopt
+            body does not parse (missing marker / malformed JSON / schema or
+            identity violation):
+                our exact task-id token appears INSIDE the envelope
+                  region (between the markers) ............... BLOCKED (ambiguous envelope)
+                otherwise .................................... ignore (prose only, no identity)
         if found: adopt it
         sleep(retry_delay)
     conclude "absent" and (only from a create path) create
 
-An issue is identified by the marker's JSON, never by a substring: a human quoting a
-task id in ordinary prose is not an identity.  A body that carries the exact id but
-does not parse back into a matching envelope is *ambiguous*, and ambiguity is a
-durable ``BLOCKED`` - never a second issue.
+Identity comes **only from the machine envelope**.  A prose citation of a task id -
+outside the markers, which is where the renderer puts the display summary - is not an
+identity and can never block a stream: cross-referencing issues is an intended
+workflow (``TASKS.json`` U10).  ``BLOCKED`` is reserved for "same id, different
+content" inside a valid envelope (``PROTOCOL.md`` §幂等键) and for an envelope region
+that claims the id but cannot be parsed.  A body that carries the exact id in a valid
+envelope but different display content is compared with the payload we are about to
+write and also becomes a durable ``BLOCKED``.
 
 Failure and eventual-consistency behaviour
 ------------------------------------------
@@ -84,19 +106,18 @@ timestamp, boolean, list of https URLs) so the ``record`` step of
 remote backend, whose public state document refuses free text.  There is deliberately
 no free-text key: the body digest travels on this record and durably in the intent
 (``Intent.body_digest``, written by ``mark_intent_verified``), never in the evidence.
-The projection carries no token, no body text and no file contents.
+The projection carries no token, no body text and no file contents.  The event id is
+validated before it can reach the record, so ``evidence()`` is always publishable.
 
-The taskgen dependency
-----------------------
-``docs/architecture.md`` §``taskgen.py`` owns ``render_issue_body``.  U04 lands on a
-parallel branch and is not in U06's base commit, so this module imports the function
-when it exists and otherwise falls back to :func:`_render_body_fallback`, a thin
-adapter that produces the identical envelope
-(``marker + fenced canonical json + end marker + display summary``) and whose parser
-:func:`extract_envelope` is the strict inverse used for dedup.  When U04 merges, the
-adapter is *not* dead code for parsing (the writer keeps using :func:`extract_envelope`
-so the dedup rule does not change underneath it), but rendering switches to taskgen's
-stricter implementation automatically.
+Taskgen (the renderer and parser are not reimplemented here)
+------------------------------------------------------------
+``docs/architecture.md`` §``taskgen.py`` owns ``render_issue_body``, ``parse_issue_body``
+and the derived display links.  U04 is merged, so this module imports those
+functions directly and only adds the write-side policy around them: there is no
+second renderer and no second parser.  Dedup calls ``taskgen.parse_issue_body`` for
+every candidate body; the only local body logic is :func:`_envelope_region`, which
+locates the marker-delimited region so that, for a *malformed* envelope, the
+requested task id can still be searched inside the envelope (and only there).
 
 Everything is injectable
 ------------------------
@@ -108,40 +129,27 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .config import Config
-from .contracts import (
-    MAX_ISSUE_BODY_BYTES,
-    dumps_canonical,
-    loads_strict,
-    validate,
-    verify_task_identity,
-)
+from .contracts import dumps_canonical, loads_strict, split_event_id, validate, verify_task_identity
 from .errors import ConfigError, ContractError, NetworkError, PolicyError
 from .github.api import MAX_ISSUE_TITLE, GitHubClient, RepoInfo, assert_safe_target
 from .ledger.base import CreatedIssue, IssueSnapshot, PlannedEvent
 from .ledger.records import BlockedError, digest_text, utc_now, validate_event_id
-
-try:  # U04 (taskgen) lands on a parallel branch; see "The taskgen dependency" above.
-    from .taskgen import parse_issue_body as _taskgen_parse_issue_body
-    from .taskgen import render_issue_body as _taskgen_render_issue_body
-except ImportError:  # pragma: no cover - the U06 base commit has no taskgen module
-    _taskgen_parse_issue_body = None
-    _taskgen_render_issue_body = None
-
+from .taskgen import (
+    ENVELOPE_END_MARKER,
+    ENVELOPE_MARKER,
+    event_url,
+    parse_issue_body,
+    render_issue_body,
+)
 
 # --------------------------------------------------------------------------
 # frozen contract values and module limits
 # --------------------------------------------------------------------------
-#: The one envelope marker pair (``PROTOCOL.md`` §信封与身份).
-ENVELOPE_MARKER = "<!-- issue-task:v1 -->"
-ENVELOPE_END_MARKER = "<!-- /issue-task -->"
-FENCE_OPEN = "```json"
-FENCE_CLOSE = "```"
-
 SOURCE_UPSTREAM = "upstream-sync"
 SOURCE_MAINTAINER = "maintainer"
 
@@ -166,64 +174,11 @@ LABELS_BY_TYPE: Mapping[str, str] = {
 DEFAULT_SEARCH_ATTEMPTS = 3
 #: Delay between those searches, in seconds (tests pass ``0.0``).
 DEFAULT_RETRY_DELAY = 0.5
-#: A task payload never nests deeper than this; a deeper JSON block is hostile.
-MAX_JSON_NESTING = 64
-
-#: Canonical top-level and ``upstream`` key order; a fixed order is what makes the
-#: envelope bytes deterministic for identical payload content.
-_TASK_KEYS = (
-    "schema_version",
-    "task_id",
-    "source",
-    "type",
-    "repository",
-    "priority_hint",
-    "title",
-    "requirements",
-    "acceptance",
-    "upstream",
-)
-_UPSTREAM_KEYS = (
-    "repository",
-    "ref",
-    "from_sha",
-    "to_sha",
-    "event_id",
-    "commits",
-    "compare_url",
-)
 
 _TASK_ID_RE = re.compile(r"^task-[0-9a-f]{64}$")
-#: An exact task-id token in prose: not a prefix/suffix of a longer identifier.
+#: An exact task-id token in text: not a prefix/suffix of a longer identifier.
 _TASK_ID_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z_-])task-[0-9a-f]{64}(?![0-9A-Za-z_-])")
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-#: The only content allowed between the markers: whitespace, one fenced ``json``
-#: block, whitespace (mirrors ``taskgen._ENVELOPE_BODY_RE`` exactly).
-_ENVELOPE_BODY_RE = re.compile(
-    r"\A\s*" + re.escape(FENCE_OPEN) + r"[ \t]*\n(?P<json>.*?)\n" + re.escape(FENCE_CLOSE) + r"\s*\Z",
-    re.DOTALL,
-)
-#: Control characters that may never appear in display text (``\n``/``\t`` included:
-#: a task field is a single display line, never a second envelope).
-_CONTROL_CHARACTERS = frozenset(chr(code) for code in range(0x20)) | {"\x7f"}
-
-#: Credential shapes that must never reach a public issue body.  The patterns are
-#: described, not echoed, by the tests and by error text: logs are a leak surface.
-_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("GitHub token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
-    ("GitHub fine-grained token", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
-    ("PEM private-key header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
-    ("Slack token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("URL userinfo", re.compile(r"://[^/\s:@]+:[^/\s@]+@")),
-    (
-        "assigned secret",
-        re.compile(
-            r"(?i)(?:token|secret|passw(?:or)?d|api[_-]?key|authorization)"
-            r"\s*[:=]\s*[A-Za-z0-9_\-+/=]{16,}"
-        ),
-    ),
-)
 
 
 # --------------------------------------------------------------------------
@@ -307,11 +262,12 @@ class WriteRecord:
 
 @dataclass(frozen=True, slots=True)
 class _Prepared:
-    """Everything a write needs, after target/payload/visibility validation."""
+    """Everything a write needs, after target/payload/allowlist/visibility validation."""
 
     payload: dict[str, Any]
     target: str
     task_id: str
+    event_id: str
     title: str
     body: str
     labels: tuple[str, ...]
@@ -322,223 +278,14 @@ class _Prepared:
 
 
 # --------------------------------------------------------------------------
-# envelope rendering (taskgen adapter) and parsing (strict inverse)
-# --------------------------------------------------------------------------
-def render_issue_body(task: Mapping[str, Any], *, maintainer_key: str | None = None) -> str:
-    """Render the issue envelope plus a display-only human summary.
-
-    Delegates to :func:`upstream_sync.taskgen.render_issue_body` when U04 is present
-    (the architecture assigns the renderer to ``taskgen``) and otherwise uses
-    :func:`_render_body_fallback`, which produces the same bytes for the same
-    payload.  Either way the result contains exactly one ``<!-- issue-task:v1 -->``
-    envelope whose JSON is the validated task, followed by inert display text.
-    """
-    if _taskgen_render_issue_body is not None:
-        return _taskgen_render_issue_body(task, maintainer_key=maintainer_key)
-    return _render_body_fallback(task, maintainer_key=maintainer_key)
-
-
-def parse_issue_body(
-    text: str | bytes | bytearray,
-    *,
-    expected_repository: str | None = None,
-    maintainer_key: str | None = None,
-    expected_task_id: str | None = None,
-) -> dict[str, Any]:
-    """Parse one issue body and return the validated task, or raise.
-
-    The body is untrusted data.  Only a single fenced ``json`` block inside a single
-    envelope is read; everything else is inert.  When U04 is present this is
-    ``taskgen.parse_issue_body`` (the authoritative strict parser); otherwise it is a
-    thin fallback with the same envelope rules, schema and identity checks.
-    """
-    if _taskgen_parse_issue_body is not None:
-        return _taskgen_parse_issue_body(
-            text,
-            expected_repository=expected_repository,
-            maintainer_key=maintainer_key,
-            expected_task_id=expected_task_id,
-        )
-    payload = extract_envelope(text)
-    validate(payload, "task")
-    if expected_task_id is not None and payload.get("task_id") != expected_task_id:
-        raise ContractError(
-            "task_id does not match the expected value",
-            detail=f"expected {expected_task_id}, found {payload.get('task_id')}",
-        )
-    if payload.get("source") == SOURCE_MAINTAINER:
-        if expected_task_id is None:
-            verify_task_identity(payload, maintainer_key=maintainer_key)
-    else:
-        verify_task_identity(payload)
-    if expected_repository is not None and payload.get("repository") != expected_repository:
-        raise ContractError(
-            "the task targets a different repository",
-            detail=f"expected {expected_repository!r}, found {payload.get('repository')!r}",
-        )
-    return payload
-
-
-def extract_envelope(text: str | bytes | bytearray) -> dict[str, Any]:
-    """Return the JSON object carried by the single issue-task envelope.
-
-    Raises :class:`~upstream_sync.errors.ContractError` for an absent/duplicated
-    marker, anything other than one fenced ``json`` block between the markers,
-    oversized bodies, invalid UTF-8, duplicate JSON keys, NaN/Infinity, over-deep
-    nesting and non-object payloads.  Nothing outside the envelope is read.
-    """
-    raw = _body_bytes(text)
-    if len(raw) > MAX_ISSUE_BODY_BYTES:
-        raise ContractError(
-            "issue body exceeds the 64 KiB parser limit",
-            detail=f"{len(raw)} bytes > {MAX_ISSUE_BODY_BYTES} bytes",
-        )
-    try:
-        body = raw.decode("utf-8").replace("\r\n", "\n")
-    except UnicodeDecodeError as exc:
-        raise ContractError("issue body is not valid UTF-8", detail=str(exc)) from exc
-
-    starts = body.count(ENVELOPE_MARKER)
-    ends = body.count(ENVELOPE_END_MARKER)
-    if starts != 1 or ends != 1:
-        raise ContractError(
-            "issue body must contain exactly one issue-task envelope",
-            detail=f"found {starts} start marker(s) and {ends} end marker(s)",
-        )
-    start = body.index(ENVELOPE_MARKER) + len(ENVELOPE_MARKER)
-    end = body.index(ENVELOPE_END_MARKER)
-    if end < start:
-        raise ContractError("issue-task envelope end marker precedes its start marker")
-    match = _ENVELOPE_BODY_RE.match(body[start:end])
-    if match is None:
-        raise ContractError(
-            "malformed issue-task envelope",
-            detail="expected exactly one fenced json block between the markers",
-        )
-    json_text = match.group("json")
-    if not json_text.strip():
-        raise ContractError("issue-task envelope carries an empty JSON block")
-    _check_json_nesting(json_text)
-    try:
-        payload = loads_strict(json_text, max_bytes=MAX_ISSUE_BODY_BYTES)
-    except (RecursionError, MemoryError) as exc:  # pragma: no cover - depth scan guard
-        raise ContractError(
-            "issue-task envelope JSON could not be decoded safely",
-            detail=f"the JSON decoder raised {type(exc).__name__}",
-        ) from exc
-    if not isinstance(payload, dict):
-        raise ContractError("issue-task envelope must contain a JSON object")
-    return payload
-
-
-def _render_body_fallback(task: Mapping[str, Any], *, maintainer_key: str | None = None) -> str:
-    """Render the envelope without ``taskgen`` (identical bytes for identical tasks).
-
-    This is the adapter used until U04 merges.  It is deliberately small: it
-    re-validates the payload through the contract authority, refuses content that
-    would corrupt the envelope or publish a credential, writes the canonical JSON in
-    a fixed key order, appends a display-only summary and proves the result parses
-    back to the same payload before returning it.
-    """
-    payload = dict(task)
-    validate(payload, "task")
-    verify_task_identity(payload, maintainer_key=maintainer_key)
-    _check_payload_text(payload)
-    ordered = _ordered_payload(payload)
-    canonical = dumps_canonical(ordered)
-    if "\n" in canonical or "\r" in canonical:  # pragma: no cover - ensure_ascii escapes them
-        raise ContractError(
-            "canonical task JSON must stay on one line",
-            detail="a task field contained a raw line break",
-        )
-    body = (
-        f"{ENVELOPE_MARKER}\n{FENCE_OPEN}\n{canonical}\n{FENCE_CLOSE}\n"
-        f"{ENVELOPE_END_MARKER}\n\n{_render_summary(ordered)}"
-    )
-    try:
-        size = len(body.encode("utf-8"))
-    except UnicodeEncodeError as exc:
-        raise ContractError(
-            "rendered issue body cannot be encoded as UTF-8",
-            detail="a task field contains an unpaired surrogate code point",
-        ) from exc
-    if size > MAX_ISSUE_BODY_BYTES:
-        raise ContractError(
-            "rendered issue body exceeds the 64 KiB parser limit",
-            detail=f"{size} bytes, over the {MAX_ISSUE_BODY_BYTES}-byte limit",
-        )
-    return body
-
-
-def _ordered_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Rebuild a validated payload in the canonical key order (stable bytes)."""
-    ordered: dict[str, Any] = {key: payload[key] for key in _TASK_KEYS if key in payload}
-    upstream = payload.get("upstream")
-    if isinstance(upstream, Mapping):
-        ordered["upstream"] = {key: upstream[key] for key in _UPSTREAM_KEYS if key in upstream}
-    return ordered
-
-
-def _render_summary(payload: Mapping[str, Any]) -> str:
-    """The display-only, redacted human summary (never machine input)."""
-    lines = [
-        "## Summary (display only)",
-        "",
-        f"- **Task ID**: `{payload['task_id']}`",
-        f"- **Title**: {payload['title']}",
-        f"- **Source**: {payload['source']}",
-        f"- **Type**: {payload['type']}",
-        f"- **Priority hint**: {payload['priority_hint']}",
-        f"- **Target repository**: {payload['repository']}",
-    ]
-    upstream = payload.get("upstream")
-    if isinstance(upstream, Mapping):
-        lines += [
-            f"- **Upstream repository**: {upstream['repository']}",
-            f"- **Ref**: {upstream['ref']}",
-            f"- **Event**: `{upstream['event_id']}`",
-        ]
-        if upstream["commits"]:
-            lines += [
-                f"- **Range**: {_render_range(upstream)}",
-                f"- **Commits in range**: {len(upstream['commits'])}",
-            ]
-        else:
-            lines.append(
-                f"- **Identity anchor**: `{upstream['to_sha']}` (derived from the event id; not a commit)"
-            )
-        lines.append(f"- **Event link**: {upstream['compare_url']} (display only)")
-    lines += ["", "### Requirements", ""]
-    requirements = [f"{index}. {text}" for index, text in enumerate(payload["requirements"], start=1)]
-    lines += requirements or ["- (none)"]
-    lines += ["", "### Acceptance", ""]
-    acceptance = [f"{index}. {text}" for index, text in enumerate(payload["acceptance"], start=1)]
-    lines += acceptance or ["- (none)"]
-    lines += [
-        "",
-        "This summary is display only. The fenced JSON envelope above is the only machine-readable",
-        "content; nothing here grants authorization, selects a target, names a secret, or accepts a",
-        "merge.",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def _render_range(upstream: Mapping[str, Any]) -> str:
-    from_sha = upstream.get("from_sha")
-    to_sha = str(upstream["to_sha"])
-    if isinstance(from_sha, str) and from_sha:
-        return f"{from_sha[:12]}..{to_sha[:12]}"
-    return to_sha[:12]
-
-
-# --------------------------------------------------------------------------
 # the writer
 # --------------------------------------------------------------------------
 class IssueWriter:
     """The only code path allowed to create issues.
 
-    ``config`` supplies the single allowed write target (``config.repository``); the
-    client supplies GitHub access.  The class also implements the three-method
+    ``config`` supplies the single allowed write target (``config.repository``) and
+    the upstream allowlist (``config.upstreams``); the client supplies GitHub access.
+    The class also implements the three-method
     :class:`~upstream_sync.ledger.base.ScanBackend` protocol so
     :class:`~upstream_sync.ledger.base.ScanDriver` can drive
     ``intent -> create -> verify -> commit_cursor -> record`` against it.
@@ -610,13 +357,13 @@ class IssueWriter:
         ``target`` is required and must equal ``config.repository``; see the module
         docstring for the full pipeline.  Returns the verifiable
         :class:`WriteRecord`.  Raises :class:`~upstream_sync.errors.PolicyError` for a
-        target/visibility refusal, ``ContractError`` for a payload violation,
+        target/allowlist/visibility refusal, ``ContractError`` for a payload violation,
         ``BlockedError`` when the remote state is ambiguous, and the client's
         ``NetworkError``/``AuthError`` when the create call itself fails (the ledger
         is not touched by this module, so a failure cannot advance a cursor).
         """
         prepared = self._prepare(task, target=target, maintainer_key=maintainer_key)
-        resolved_event_id = validate_event_id(event_id) if event_id else _derived_event_id(prepared.payload)
+        resolved_event_id = validate_event_id(event_id) if event_id else prepared.event_id
         resolved_sha = _derived_sha(prepared.payload)
         if upstream_sha is not None:
             resolved_sha = _require_sha_or_empty(upstream_sha)
@@ -633,7 +380,10 @@ class IssueWriter:
 
         ``None`` means the search positively concluded "absent" after the bounded
         re-reads; a conflict or an ambiguous duplicate raises
-        :class:`~upstream_sync.ledger.records.BlockedError` instead of guessing.
+        :class:`~upstream_sync.ledger.records.BlockedError` instead of guessing.  A
+        maintainer body needs its trusted ``maintainer_key`` to be parsed at all, so
+        the scan interface (which only handles upstream events) finds no maintainer
+        marker and fails closed rather than duplicating one.
         """
         task_id = _validate_task_id(task_id)
         found = self._find_marker(task_id)
@@ -642,10 +392,11 @@ class IssueWriter:
     def create_task_issue(self, event: PlannedEvent) -> CreatedIssue:
         """Create the issue for one planned event (the only side effect in a scan).
 
-        The create path re-runs the entire pipeline (target, contract, visibility,
-        dedup, labels) rather than trusting that the driver validated anything.  The
-        returned ``body`` is the body that was submitted (or the adopted issue's
-        body), so the driver can cross-check the exact task id immediately.
+        The create path re-runs the entire pipeline (target, contract, allowlist,
+        identity hygiene, visibility, dedup, labels) rather than trusting that the
+        driver validated anything.  The returned ``body`` is the body that was
+        submitted (or the adopted issue's body), so the driver can cross-check the
+        exact task id immediately.
         """
         if not isinstance(event, PlannedEvent):  # pragma: no cover - defensive typing
             raise ContractError("create_task_issue expects a PlannedEvent", detail=type(event).__name__)
@@ -699,8 +450,8 @@ class IssueWriter:
         """Create the labels implied by ``task.type`` in ``target`` (idempotent).
 
         Label creation is itself a write, so it goes through the same target,
-        payload and visibility preflight as an issue write.  Returns the labels that
-        were created; reusing an existing label is not a change.
+        payload, allowlist and visibility preflight as an issue write.  Returns the
+        labels that were created; reusing an existing label is not a change.
         """
         prepared = self._prepare(task, target=target, maintainer_key=maintainer_key)
         return self._client.ensure_labels(prepared.target, prepared.labels)
@@ -723,7 +474,7 @@ class IssueWriter:
         target: str | None,
         maintainer_key: str | None = None,
     ) -> _Prepared:
-        """Run the read-only preflight: target, payload, labels, visibility."""
+        """Run the read-only preflight: target, payload, allowlist, labels, visibility."""
         target = self._require_target(target)
         payload = _validated_payload(task, maintainer_key=maintainer_key)
         if payload["repository"] != target:
@@ -734,12 +485,21 @@ class IssueWriter:
                     "the payload and the write target must agree"
                 ),
             )
+        _check_payload_display_text(payload)
         title = _require_title(payload["title"])
         labels = _labels_for(payload)
-        body = render_issue_body(payload, maintainer_key=maintainer_key)
-        _assert_single_envelope(body, payload)
-        _assert_publishable(body)
         upstream_repo = _upstream_repository(payload, fallback=target)
+        event_id = ""
+        if payload.get("source") == SOURCE_UPSTREAM:
+            # Everything below is pure policy: no client call happens before the
+            # allowlist and the display link have been verified.
+            self._require_allowlisted_upstream(upstream_repo)
+            _require_derived_compare_url(payload)
+            upstream = payload.get("upstream")
+            assert isinstance(upstream, Mapping)  # schema guarantees it
+            event_id = validate_event_id(upstream["event_id"])
+        body = render_issue_body(payload, maintainer_key=maintainer_key)
+        _assert_single_envelope(body, payload, maintainer_key=maintainer_key)
         upstream_info = self._client.get_repo(upstream_repo)
         target_info = self._client.get_repo(target)
         _require_canonical(upstream_info, upstream_repo, role="upstream")
@@ -749,6 +509,7 @@ class IssueWriter:
             payload=payload,
             target=target,
             task_id=str(payload["task_id"]),
+            event_id=event_id,
             title=title,
             body=body,
             labels=labels,
@@ -780,6 +541,24 @@ class IssueWriter:
             )
         return target
 
+    def _require_allowlisted_upstream(self, upstream_repo: str) -> None:
+        """Refuse an upstream that is not in ``config.upstreams`` (before any call).
+
+        The comparison is case-insensitive because GitHub repository names are, but the
+        payload itself must still use the API's canonical ``full_name`` (checked later
+        by :func:`_require_canonical`).  The message lists the allowlist; it does not
+        repeat the untrusted request value.
+        """
+        configured = tuple(upstream.repository for upstream in self._config.upstreams)
+        if upstream_repo.casefold() not in {name.casefold() for name in configured}:
+            raise PolicyError(
+                "refusing to write about an upstream repository outside the configured allowlist",
+                detail=(
+                    "the payload names a repository that configuration does not monitor; "
+                    f"configured upstreams: {', '.join(sorted(configured))}"
+                ),
+            )
+
     def _write(
         self,
         prepared: _Prepared,
@@ -793,7 +572,7 @@ class IssueWriter:
         # the payload is a private deep copy, so a failure here can only mean a bug -
         # which is exactly why it must stop the write instead of trusting the caller.
         _assert_ready_to_write(prepared)
-        found = self._find_marker(prepared.task_id)
+        found = self._find_marker(prepared.task_id, maintainer_key=prepared.maintainer_key)
         if found is not None:
             snapshot, payload = found
             if payload != prepared.payload:
@@ -876,17 +655,27 @@ class IssueWriter:
         )
 
     # -- dedup -----------------------------------------------------------
-    def _find_marker(self, task_id: str) -> tuple[IssueSnapshot, dict[str, Any]] | None:
+    def _find_marker(
+        self,
+        task_id: str,
+        *,
+        maintainer_key: str | None = None,
+    ) -> tuple[IssueSnapshot, dict[str, Any]] | None:
         """Search for the exact task id, with bounded eventual-consistency re-reads."""
         for attempt in range(1, self._search_attempts + 1):
-            found = self._scan_issues(task_id)
+            found = self._scan_issues(task_id, maintainer_key=maintainer_key)
             if found is not None:
                 return found
             if attempt < self._search_attempts:
                 self._sleep(self._retry_delay)
         return None
 
-    def _scan_issues(self, task_id: str) -> tuple[IssueSnapshot, dict[str, Any]] | None:
+    def _scan_issues(
+        self,
+        task_id: str,
+        *,
+        maintainer_key: str | None = None,
+    ) -> tuple[IssueSnapshot, dict[str, Any]] | None:
         """One fully paginated pass over every issue state; conflicts fail closed."""
         found: tuple[IssueSnapshot, dict[str, Any]] | None = None
         for issue in self._client.iter_issues(self.target, state="all"):
@@ -894,15 +683,20 @@ class IssueWriter:
                 # The REST issues list includes pull requests; a PR is never the
                 # tracker issue for a task and must never be adopted as one.
                 continue
-            verdict, payload = _classify_body(issue.body or "", task_id=task_id, target=self.target)
+            verdict, payload = _classify_body(
+                issue.body or "",
+                task_id=task_id,
+                target=self.target,
+                maintainer_key=maintainer_key,
+            )
             if verdict == "conflict":
                 raise BlockedError(
-                    "an issue body claims this task id but cannot be the task; refusing to guess",
+                    "an issue claims this task id but its envelope cannot be the task; refusing to guess",
                     task_id=task_id,
                     reason=f"ambiguous marker in {self.target}#{issue.number}",
                     detail=(
-                        f"{self.target}#{issue.number} mentions {task_id} without a valid, "
-                        "matching issue-task envelope; a duplicate must not be created"
+                        f"{self.target}#{issue.number}: the issue-task envelope claims {task_id} "
+                        "but is malformed or belongs to another target; a duplicate must not be created"
                     ),
                 )
             if verdict == "match":
@@ -942,7 +736,7 @@ def _validated_payload(task: Mapping[str, Any], *, maintainer_key: str | None) -
     if not isinstance(task, Mapping):
         raise ContractError("task payload must be a JSON object", detail=type(task).__name__)
     try:
-        payload = loads_strict(dumps_canonical(dict(task)), max_bytes=MAX_ISSUE_BODY_BYTES)
+        payload = loads_strict(dumps_canonical(dict(task)))
     except ContractError:
         raise
     except (TypeError, ValueError) as exc:
@@ -958,13 +752,13 @@ def _validated_payload(task: Mapping[str, Any], *, maintainer_key: str | None) -
 
 
 def _require_title(title: Any) -> str:
+    """Check what GitHub itself requires; taskgen owns the content policy."""
     if not isinstance(title, str) or not title.strip():
         raise ContractError("task title must be a non-empty string")
     if len(title) > MAX_ISSUE_TITLE:
         raise ContractError(
             f"task title is {len(title)} characters; GitHub allows at most {MAX_ISSUE_TITLE}",
         )
-    _check_display_text(title, "title")
     return title
 
 
@@ -999,6 +793,70 @@ def _upstream_repository(payload: Mapping[str, Any], *, fallback: str) -> str:
     return fallback
 
 
+def _require_derived_compare_url(payload: Mapping[str, Any]) -> None:
+    """Refuse a caller-supplied display link; the link is derived from the payload.
+
+    ``taskgen.event_url`` is the single authority for the fixed-host display link.  If
+    the payload's ``compare_url`` differs in any byte - host, owner, repository, path
+    or the SHA pair - the payload is refused before anything is fetched or rendered,
+    so a private repository path can never ride along in a public issue body.
+    """
+    upstream = payload.get("upstream")
+    if not isinstance(upstream, Mapping):  # pragma: no cover - schema guarantees it
+        raise ContractError("upstream-sync task has no upstream block")
+    kind, key = split_event_id(str(upstream["event_id"]))
+    expected = event_url(
+        str(upstream["repository"]),
+        event_kind=kind,
+        event_key=key,
+        from_sha=upstream.get("from_sha"),
+        to_sha=str(upstream["to_sha"]),
+    )
+    if upstream.get("compare_url") != expected:
+        raise ContractError(
+            "upstream.compare_url must be the derived GitHub link for the configured upstream",
+            detail="the display link is derived from the allowlisted repository and the SHAs, never supplied",
+        )
+
+
+def _check_payload_display_text(payload: Mapping[str, Any]) -> None:
+    """Refuse payload display text that embeds a task id token.
+
+    The renderer copies display fields verbatim into the body outside the machine
+    envelope.  A token there would be a prose citation, which dedup ignores - but it
+    would still be a footgun (and older readers might treat it as identity), so the
+    writer refuses to mint such a body at all.  The payload's own ``task_id`` is the
+    identity inside the envelope and is exempt; everything else must reference issues
+    by URL.
+    """
+    for path, text in _iter_payload_strings(payload):
+        if path == "task_id":
+            continue
+        if _TASK_ID_TOKEN_RE.search(text):
+            raise ContractError(
+                "task display text must not embed a task id token",
+                detail=(
+                    f"{path}: cross-reference the other issue by URL; a raw task id in "
+                    "display text would poison that task's dedup"
+                ),
+            )
+
+
+def _iter_payload_strings(value: Any, *, path: str = "") -> Iterator[tuple[str, str]]:
+    """Yield every string value of a validated payload with a dotted path."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            child = f"{path}.{key}" if path else str(key)
+            yield from _iter_payload_strings(item, path=child)
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            yield from _iter_payload_strings(item, path=f"{path}[{index}]")
+        return
+    if isinstance(value, str):
+        yield path, value
+
+
 def _require_canonical(info: RepoInfo, requested: str, *, role: str) -> None:
     if info.full_name != requested:
         raise PolicyError(
@@ -1008,15 +866,6 @@ def _require_canonical(info: RepoInfo, requested: str, *, role: str) -> None:
                 "fix the configuration to the canonical spelling"
             ),
         )
-
-
-def _derived_event_id(payload: Mapping[str, Any]) -> str:
-    upstream = payload.get("upstream")
-    if isinstance(upstream, Mapping):
-        event_id = upstream.get("event_id")
-        if isinstance(event_id, str) and event_id:
-            return event_id
-    return ""
 
 
 def _derived_sha(payload: Mapping[str, Any]) -> str:
@@ -1048,116 +897,67 @@ def _validate_task_id(task_id: str) -> str:
     return task_id
 
 
-def _body_bytes(text: str | bytes | bytearray) -> bytes:
-    if isinstance(text, str):
-        try:
-            return text.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise ContractError("issue body is not encodable as UTF-8", detail=str(exc)) from exc
-    if isinstance(text, (bytes, bytearray)):
-        return bytes(text)
-    raise ContractError("issue body must be text or bytes", detail=type(text).__name__)
+def _envelope_region(body: str) -> str | None:
+    """The text between the envelope markers, or ``None`` when the shape is unusable.
 
-
-def _check_json_nesting(text: str) -> None:
-    """Reject JSON nested deeper than a task payload can ever be.
-
-    A tiny scanner rather than a second parser: it only tracks brackets outside
-    strings, keeping hostile deep nesting inside the ``ContractError`` taxonomy
-    instead of letting the decoder raise ``RecursionError``.
+    Used only when a body failed strict parsing: if the requested task id appears in
+    this region, the envelope *claims* the id but cannot be validated, which is
+    ambiguous and must block.  Tokens outside the region (the display summary) are
+    inert prose and are deliberately not consulted.
     """
-    depth = 0
-    in_string = False
-    escaped = False
-    for character in text:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                in_string = False
-            continue
-        if character == '"':
-            in_string = True
-        elif character in "{[":
-            depth += 1
-            if depth > MAX_JSON_NESTING:
-                raise ContractError(
-                    "issue-task JSON block nests too deeply",
-                    detail=f"more than {MAX_JSON_NESTING} levels is not a task payload",
-                )
-        elif character in "}]":
-            depth -= 1
+    if not isinstance(body, str):
+        return None
+    text = body.replace("\r\n", "\n")
+    if text.count(ENVELOPE_MARKER) != 1 or text.count(ENVELOPE_END_MARKER) != 1:
+        return None
+    start = text.index(ENVELOPE_MARKER) + len(ENVELOPE_MARKER)
+    end = text.index(ENVELOPE_END_MARKER)
+    return text[start:end] if end >= start else None
 
 
-def _check_payload_text(payload: Mapping[str, Any]) -> None:
-    """Refuse payload text that would corrupt the envelope or publish a credential."""
-    _walk_payload_text(payload, path="task")
+def _classify_body(
+    body: str,
+    *,
+    task_id: str,
+    target: str,
+    maintainer_key: str | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Classify one issue body against ``task_id``: none / match / conflict.
+
+    Identity comes **only** from the machine envelope and is read by the authoritative
+    parser (``taskgen.parse_issue_body``).  A body whose envelope declares a different
+    task is simply not a match, no matter what its prose says; a prose citation of
+    ``task_id`` outside the envelope can never block a stream.  ``BLOCKED`` is reserved
+    for an envelope that claims this id but is inconsistent (another target), and for
+    a malformed envelope whose marker-delimited region contains this id.
+    """
+    try:
+        payload = parse_issue_body(body, maintainer_key=maintainer_key)
+    except ContractError:
+        region = _envelope_region(body)
+        if region is not None and task_id in set(_TASK_ID_TOKEN_RE.findall(region)):
+            return "conflict", None
+        return "none", None
+    if payload.get("task_id") != task_id:
+        return "none", None
+    if payload.get("repository") != target:
+        return "conflict", None
+    return "match", payload
 
 
-def _walk_payload_text(value: Any, *, path: str) -> None:
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if isinstance(key, str):
-                _check_display_text(key, f"{path} key")
-            _walk_payload_text(item, path=f"{path}.{key}")
-        return
-    if isinstance(value, (list, tuple)):
-        for index, item in enumerate(value):
-            _walk_payload_text(item, path=f"{path}[{index}]")
-        return
-    if isinstance(value, str):
-        _check_display_text(value, path)
-
-
-def _check_display_text(text: str, field: str) -> None:
-    if any(character in _CONTROL_CHARACTERS for character in text):
-        raise ContractError(
-            "task text must be a single display line without control characters",
-            detail=field,
-        )
-    if (
-        ENVELOPE_MARKER in text
-        or ENVELOPE_END_MARKER in text
-        or FENCE_OPEN in text
-        or FENCE_CLOSE in text
-        or "<!--" in text
-    ):
-        raise ContractError(
-            "task text would corrupt the issue-task envelope",
-            detail=f"{field}: markup markers and code fences are not allowed in display text",
-        )
-    for label, pattern in _CREDENTIAL_PATTERNS:
-        if pattern.search(text):
-            # Never echo the offending value: the error text is a leak surface too.
-            raise PolicyError(
-                "refusing to publish a credential-shaped string in an issue",
-                detail=f"{field}: matches the {label} shape; the scan pipeline must be fixed, "
-                "not the payload sanitised",
-            )
-
-
-def _assert_publishable(body: str) -> None:
-    """Defence in depth: a rendered body may never carry a credential shape."""
-    for label, pattern in _CREDENTIAL_PATTERNS:
-        if pattern.search(body):
-            raise PolicyError(
-                "refusing to publish an issue body that contains a credential-shaped string",
-                detail=f"rendered body matches the {label} shape; nothing was written",
-            )
-
-
-def _assert_single_envelope(body: str, payload: Mapping[str, Any]) -> None:
-    """Prove the rendered body carries exactly one envelope with this payload."""
-    starts = body.count(ENVELOPE_MARKER)
-    ends = body.count(ENVELOPE_END_MARKER)
-    if starts != 1 or ends != 1:
-        raise ContractError(
-            "a rendered issue body must contain exactly one issue-task envelope",
-            detail=f"found {starts} start marker(s) and {ends} end marker(s)",
-        )
-    parsed = extract_envelope(body)
+def _assert_single_envelope(
+    body: str,
+    payload: Mapping[str, Any],
+    *,
+    maintainer_key: str | None = None,
+) -> None:
+    """Prove the rendered body parses back to exactly this payload (taskgen's parser)."""
+    parsed = parse_issue_body(
+        body,
+        expected_repository=str(payload["repository"]),
+        expected_task_id=str(payload["task_id"]),
+        maintainer_key=maintainer_key,
+    )
     if parsed != dict(payload):
         raise ContractError(
             "the rendered issue body does not round-trip to the task payload",
@@ -1166,7 +966,7 @@ def _assert_single_envelope(body: str, payload: Mapping[str, Any]) -> None:
 
 
 def _assert_ready_to_write(prepared: _Prepared) -> None:
-    """Re-prove contract, identity and envelope immediately before any write."""
+    """Re-prove contract, identity, event id and envelope immediately before a write."""
     validate(prepared.payload, "task")
     verify_task_identity(prepared.payload, maintainer_key=prepared.maintainer_key)
     if prepared.payload.get("task_id") != prepared.task_id:
@@ -1174,39 +974,9 @@ def _assert_ready_to_write(prepared: _Prepared) -> None:
             "the prepared task id changed after validation",
             detail="the task payload and the prepared identity must agree",
         )
-    _assert_single_envelope(prepared.body, prepared.payload)
-
-
-def _classify_body(body: str, *, task_id: str, target: str) -> tuple[str, dict[str, Any] | None]:
-    """Classify one issue body against ``task_id``: none / match / conflict.
-
-    Identity comes from the machine envelope, never from a substring.  A prose
-    citation of the task id (no envelope markers) is not an identity and is ignored;
-    a body that *has* an envelope but does not carry the exact requested id, the
-    target repository and a valid task payload is ambiguous and must block.
-    """
-    if task_id not in set(_TASK_ID_TOKEN_RE.findall(body)):
-        return "none", None
-    if ENVELOPE_MARKER not in body and ENVELOPE_END_MARKER not in body:
-        return "none", None
-    try:
-        payload = extract_envelope(body)
-    except ContractError:
-        return "conflict", None
-    if payload.get("task_id") != task_id:
-        return "conflict", None
-    if payload.get("repository") != target:
-        return "conflict", None
-    try:
-        validate(payload, "task")
-        if payload.get("source") == SOURCE_UPSTREAM:
-            # An upstream-sync identity is recomputable from the payload alone.  A
-            # maintainer identity is not (see contracts.verify_task_identity), so the
-            # exact id match plus schema validation is the dedup key there.
-            verify_task_identity(payload)
-    except ContractError:
-        return "conflict", None
-    return "match", payload
+    if prepared.event_id:
+        validate_event_id(prepared.event_id)
+    _assert_single_envelope(prepared.body, prepared.payload, maintainer_key=prepared.maintainer_key)
 
 
 __all__ = [
@@ -1214,13 +984,9 @@ __all__ = [
     "DEFAULT_SEARCH_ATTEMPTS",
     "ENVELOPE_END_MARKER",
     "ENVELOPE_MARKER",
-    "FENCE_CLOSE",
-    "FENCE_OPEN",
     "LABELS_BY_TYPE",
-    "MAX_JSON_NESTING",
+    "SOURCE_MAINTAINER",
+    "SOURCE_UPSTREAM",
     "IssueWriter",
     "WriteRecord",
-    "extract_envelope",
-    "parse_issue_body",
-    "render_issue_body",
 ]
