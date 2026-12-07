@@ -155,6 +155,67 @@ def test_unknown_schema_kind_is_rejected() -> None:
         contracts.validate({}, "nonsense")
 
 
+# --------------------------------------------------------------------------
+# maintainer identity (U04 review finding F2/F7)
+# --------------------------------------------------------------------------
+def test_maintainer_task_id_is_deterministic_and_domain_separated() -> None:
+    first = contracts.compute_maintainer_task_id(target_repo="Example/Camera", maintainer_key="issue-42")
+    second = contracts.compute_maintainer_task_id(target_repo="Example/Camera", maintainer_key="issue-42")
+    assert first == second
+    assert first.startswith("task-") and len(first) == 69
+
+    other_repo = contracts.compute_maintainer_task_id(target_repo="Example/Other", maintainer_key="issue-42")
+    other_key = contracts.compute_maintainer_task_id(target_repo="Example/Camera", maintainer_key="issue-43")
+    assert len({first, other_repo, other_key}) == 3
+
+    fixture_id = json.loads((CONTRACT / "fixtures" / "task.valid.json").read_text(encoding="utf-8"))[
+        "task_id"
+    ]
+    assert first != fixture_id
+
+
+def test_maintainer_task_id_requires_a_key() -> None:
+    with pytest.raises(ContractError, match="non-empty"):
+        contracts.compute_maintainer_task_id(target_repo="Example/Camera", maintainer_key="")
+
+
+def _maintainer_payload(task_id: str) -> dict:
+    return {
+        "schema_version": "1.0.0",
+        "task_id": task_id,
+        "source": "maintainer",
+        "type": "feature",
+        "repository": "Example/Camera",
+        "priority_hint": "P3",
+        "title": "Manual request",
+        "requirements": ["Do the thing"],
+        "acceptance": ["It is done"],
+    }
+
+
+def test_maintainer_identity_needs_a_trusted_key() -> None:
+    """A body cannot prove its own maintainer id: verification must be pinned externally."""
+    task_id = contracts.compute_maintainer_task_id(target_repo="Example/Camera", maintainer_key="issue-42")
+    payload = _maintainer_payload(task_id)
+
+    with pytest.raises(ContractError, match="cannot be verified from the payload alone"):
+        contracts.verify_task_identity(payload)
+
+    contracts.verify_task_identity(payload, maintainer_key="issue-42")
+    with pytest.raises(ContractError, match="does not match its maintainer identity"):
+        contracts.verify_task_identity(payload, maintainer_key="issue-43")
+
+
+def test_upstream_id_cannot_be_laundered_as_a_maintainer_task() -> None:
+    """Claiming an existing upstream id under source=maintainer must not verify."""
+    fixture = json.loads((CONTRACT / "fixtures" / "task.valid.json").read_text(encoding="utf-8"))
+    payload = _maintainer_payload(fixture["task_id"])
+    with pytest.raises(ContractError, match="cannot be verified from the payload alone"):
+        contracts.verify_task_identity(payload)
+    with pytest.raises(ContractError, match="does not match its maintainer identity"):
+        contracts.verify_task_identity(payload, maintainer_key="issue-42")
+
+
 def test_vendored_verifier_passes_independently() -> None:
     """The contract ships its own verifier; run it as a second, independent opinion."""
     script = CONTRACT / "verify_contract.py"

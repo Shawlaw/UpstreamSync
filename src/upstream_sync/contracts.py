@@ -365,8 +365,42 @@ def compute_task_id(
     return "task-" + hashlib.sha256(dumps_canonical(payload).encode("ascii")).hexdigest()
 
 
-def verify_task_identity(payload: Mapping[str, Any], *, root: str | os.PathLike[str] | None = None) -> None:
-    """Recompute the id of a task payload and reject any mismatch."""
+#: Domain separator for manually filed ("maintainer") tasks.
+MAINTAINER_DOMAIN = "maintainer"
+
+
+def compute_maintainer_task_id(*, target_repo: str, maintainer_key: str) -> str:
+    """``task-`` + sha256 of ``["maintainer", target_repo, "maintainer", key]``.
+
+    PROTOCOL.md §幂等键 requires maintainer tasks to use "an independent UUID or a
+    stable hash of the issue number" that "must not override an existing task
+    id".  This is the single implementation of that scheme, kept here — next to
+    :func:`compute_task_id` — so the whole product has exactly one identity
+    authority and no module rolls its own hash.
+    """
+    if not maintainer_key:
+        raise ContractError("maintainer_key must be a non-empty string")
+    payload = ["maintainer", target_repo, MAINTAINER_DOMAIN, maintainer_key]
+    return "task-" + hashlib.sha256(dumps_canonical(payload).encode("ascii")).hexdigest()
+
+
+def verify_task_identity(
+    payload: Mapping[str, Any],
+    *,
+    root: str | os.PathLike[str] | None = None,
+    maintainer_key: str | None = None,
+) -> None:
+    """Recompute the id of a task payload and reject any mismatch.
+
+    ``upstream-sync`` tasks carry everything needed for verification inside the
+    payload, so the id is always recomputed.  ``maintainer`` tasks are the
+    exception: PROTOCOL.md only requires "a stable hash of an independent UUID or
+    of the issue number", and the task schema has no field that could carry that
+    input (``additionalProperties: false``).  Their identity therefore can only
+    be pinned against a *trusted* value supplied by the caller — for example the
+    id stored in the ledger for that issue.  Without such a value this function
+    refuses rather than pretending the id was verified.
+    """
     validate(payload, "task", root=root)
     if payload["source"] == "upstream-sync":
         upstream = payload.get("upstream")
@@ -388,3 +422,20 @@ def verify_task_identity(payload: Mapping[str, Any], *, root: str | os.PathLike[
                 "task_id does not match its content",
                 detail=f"claimed {payload['task_id']}, computed {expected}",
             )
+        return
+
+    if maintainer_key is None:
+        raise ContractError(
+            "maintainer task identity cannot be verified from the payload alone",
+            detail="the contract carries no maintainer key; supply the trusted id from the "
+            "ledger or issue record via maintainer_key",
+        )
+    expected = compute_maintainer_task_id(
+        target_repo=payload["repository"],
+        maintainer_key=maintainer_key,
+    )
+    if expected != payload["task_id"]:
+        raise ContractError(
+            "task_id does not match its maintainer identity",
+            detail=f"claimed {payload['task_id']}, computed {expected}",
+        )
