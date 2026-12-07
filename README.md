@@ -10,8 +10,10 @@ output.
 
 ```console
 $ upstream-sync contract verify
-contract OK  version=1.0.0  files=12
+contract OK  version=1.0.0  files=13
 ```
+
+(`13` = the 12 hash-pinned contract files plus `SHA256SUMS` itself.)
 
 ## Why
 

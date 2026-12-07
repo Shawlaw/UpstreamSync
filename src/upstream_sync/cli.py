@@ -15,11 +15,12 @@ Command surface (see ``docs/architecture.md`` for the module contract):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from . import CONTRACT_VERSION, __version__, contracts
 from .errors import EXIT_INTERNAL, EXIT_OK, UpstreamSyncError
@@ -40,6 +41,32 @@ class _ArgumentParser(argparse.ArgumentParser):
 def _print_json(payload: object) -> None:
     json.dump(payload, sys.stdout, indent=2, sort_keys=True, ensure_ascii=False)
     sys.stdout.write("\n")
+
+
+def _configure_output_streams() -> None:
+    """Force UTF-8 on stdout/stderr before anything is written.
+
+    Windows consoles, redirected pipes and CI runners may announce a legacy
+    code page (``gbk``, ``cp1252``, ...). Writing a non-ASCII path, task title or
+    error message then raises ``UnicodeEncodeError`` — which would turn a
+    contract failure into an internal error and break the exit-code contract.
+    Reconfiguring the streams keeps the emitted bytes valid UTF-8 regardless of
+    what the console claims.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:  # pragma: no cover - exotic stream replacement
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="strict")
+        except (ValueError, OSError):  # pragma: no cover - closed/odd stream
+            continue
+
+
+def _emit(render: Callable[[], None]) -> None:
+    """Run an output routine without letting an I/O failure change the exit code."""
+    with contextlib.suppress(UnicodeEncodeError, OSError, ValueError):
+        render()
 
 
 # --------------------------------------------------------------------------
@@ -117,26 +144,37 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_output_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     debug = bool(getattr(args, "debug", False)) or bool(os.environ.get("UPSTREAM_SYNC_DEBUG"))
     try:
         return int(args.func(args))
     except UpstreamSyncError as exc:
-        if getattr(args, "json", False):
-            _print_json({"ok": False, **exc.to_dict()})
-        else:
-            print(f"{PROG}: {exc.kind}: {exc.message}", file=sys.stderr)
-            if exc.detail:
-                print(f"  detail: {exc.detail}", file=sys.stderr)
-        return exc.exit_code
+        error = exc
+
+        def report_error() -> None:
+            if getattr(args, "json", False):
+                _print_json({"ok": False, **error.to_dict()})
+            else:
+                print(f"{PROG}: {error.kind}: {error.message}", file=sys.stderr)
+                if error.detail:
+                    print(f"  detail: {error.detail}", file=sys.stderr)
+
+        _emit(report_error)
+        return error.exit_code
     except KeyboardInterrupt:  # pragma: no cover - interactive only
-        print(f"{PROG}: interrupted", file=sys.stderr)
+        _emit(lambda: print(f"{PROG}: interrupted", file=sys.stderr))
         return 130
     except Exception as exc:  # noqa: BLE001 - last resort guard
-        print(f"{PROG}: internal error: {exc}", file=sys.stderr)
-        if debug:
-            traceback.print_exc()
+        failure = exc
+
+        def report_internal() -> None:
+            print(f"{PROG}: internal error: {failure}", file=sys.stderr)
+            if debug:
+                traceback.print_exc()
+
+        _emit(report_internal)
         return EXIT_INTERNAL
 
 
