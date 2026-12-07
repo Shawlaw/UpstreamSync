@@ -79,19 +79,40 @@ baseline   = "explicit"               # explicit | head
 ## `history.py`
 
 * `is_ancestor(...)`, `plan_fragments(...) -> list[RangeFragment]` with every fragment
-  `<= MAX_FRAGMENT` (250) commits and contiguous coverage; `detect_anomaly(...)` returning
-  `Anomaly` with kind `force-push | history-reset | tag-move | ref-deleted | none`.
-* Never advances a cursor past unverified history.
+  `<= MAX_FRAGMENT` (250) commits, contiguous coverage, oldest→newest, chained by `base_sha`.
+  When the compare API is truncated the range is rebuilt by walking parents and then proved
+  against `total_commits`; a walk bound fails closed instead of returning a short range.
+* `detect_anomaly(...)` returns `Anomaly` with kind
+  `none | first-baseline | fast-forward | force-push | history-reset | tag-move |
+  ref-deleted | ref-missing | unreachable`. Undecidable ancestry is `unreachable` (blocking),
+  never `fast-forward`; a 404 on a commit is never "end of history".
+* `plan_fragments(baseline_sha=None)` returns `[]`: a first baseline is an explicit policy,
+  never an implicit full-history scan.
+* `classify_paths(...)` is a hint only — all six categories are always present so `unknown`
+  cannot be implicit, and it returns no authorization verdict.
 
 ## `taskgen.py`
 
 * `build_task(...)` → dict validated with `contracts.validate(..., "task")` and
-  `contracts.verify_task_identity`.
-* `event_id` shapes: `commit-range:<from>..<to>`, `release:<id>`, `security:<GHSA>@<updated_at>`,
-  `history-reset:<sha>`.
-* `render_issue_body(task)` → marker + fenced `json` + marker + human summary;
+  `contracts.verify_task_identity`. The id always comes from `contracts.compute_task_id`;
+  never re-implement the hash.
+* `event_id` shapes. The **canonical** key for a commit range is `commit-range:range`: that is
+  what `contracts/issue-task/v1/fixtures/task.valid.json` pins and what PROTOCOL.md §幂等键
+  describes (`event_key` such as `range`). The range is already bound by `from_sha` and
+  `to_sha`, which are separate components of the identity hash, so putting it in the key would
+  mint a second identity for the same range. Other kinds: `release:<id>`,
+  `security:<GHSA>@<updated_at>`, `history-reset:<sha>`.
+  `history.RangeFragment.event_id` carries a *descriptive* label
+  (`commit-range:<from>..<to>`) for logs and the ledger; `taskgen.task_from_fragment`
+  normalises it to the canonical key, and `build_task` rejects the descriptive spelling loudly
+  instead of silently minting a second identity.
+* `render_issue_body(task)` → marker + fenced `json` + marker + redacted human summary;
   `parse_issue_body(text)` reverses it with the 64 KiB / single-envelope / duplicate-key
-  rules from `contracts.loads_strict`.
+  rules from `contracts.loads_strict`, and rejects a repository mismatch or unknown schema
+  version. The body is hostile input: nothing in it may select a target, a permission or a
+  command.
+* `to_jsonl` / `parse_jsonl` handle the local-agent exchange format (one canonical object
+  per line).
 
 ## `ledger/`
 
@@ -117,8 +138,15 @@ from the ledger/issue index. Read-only, no writes.
 ## Testing conventions
 
 * `tests/` mirrors module names (`test_config.py`, `test_github_api.py`, ...).
-* Network is never used in tests: `github/transport.py` fakes live in
-  `tests/support/fake_github.py` and answer from an in-memory repository model.
+* Network is never used in tests: the transport fake lives in `tests/support/fake_github.py`
+  and answers from an in-memory repository model; `tests/support/gitgraph.py` builds a
+  synthetic commit DAG on top of it.
+* Repository-wide hygiene is asserted by tests, not by convention alone:
+  `tests/test_repo_hygiene.py` (contract files must have `git check-attr text = unset`, no
+  private material tracked, `.agent-local/` ignored), `tests/test_workflows.py` (workflow YAML
+  parses, jobs declare `runs-on`/`steps`, `permissions` explicit, actions pinned to full
+  commit SHAs) and `tests/test_secrets_hygiene.py` (no credential-shaped string anywhere in
+  the Python tree).
 * Every acceptance criterion in the task list maps to at least one test whose name starts
   with `test_<taskid>_` (for example `test_u03_force_push_detected`) so evidence is greppable.
 
@@ -126,13 +154,13 @@ from the ledger/issue index. Read-only, no writes.
 
 | Task | Owned paths |
 |---|---|
-| U00 | `contracts/`, `src/upstream_sync/{__init__,errors,contracts,cli,__main__}.py`, `.github/workflows/ci.yml`, `pyproject.toml`, `LICENSE`, `README.md`, `AGENTS.md`, `docs/architecture.md` |
+| U00 | `contracts/`, `src/upstream_sync/{__init__,errors,contracts,cli,__main__}.py`, `.github/workflows/ci.yml`, `pyproject.toml`, `LICENSE`, `README.md`, `AGENTS.md`, `docs/architecture.md`, `tests/test_repo_hygiene.py`, `tests/test_workflows.py` |
 | U01 | `src/upstream_sync/config.py`, `cli.py`, `tests/test_config.py`, `tests/test_cli.py`, `examples/` |
-| U02 | `src/upstream_sync/github/`, `tests/support/fake_github.py`, `tests/test_github_*.py` |
-| U03 | `src/upstream_sync/history.py`, `tests/test_history.py` |
-| U04 | `src/upstream_sync/taskgen.py`, `tests/test_taskgen.py` |
+| U02 | `src/upstream_sync/github/`, `tests/support/fake_github.py`, `tests/test_github_*.py`, `tests/test_secrets_hygiene.py` |
+| U03 | `src/upstream_sync/history.py`, `tests/support/gitgraph.py`, `tests/test_history.py` |
+| U04 | `src/upstream_sync/taskgen.py`, `tests/test_taskgen.py`, `tests/support/taskgen_fixtures.py` |
 | U05 | `src/upstream_sync/ledger/`, `tests/test_ledger_*.py` |
 | U06 | `src/upstream_sync/issue_writer.py`, `tests/test_issue_writer.py` |
-| U07 | `.github/workflows/watch.yml`, `.github/workflows/scheduler-example.yml`, `docs/workflow.md` |
-| U08 | `src/upstream_sync/report.py`, `docs/local-consumer.md`, `examples/local-consumer/` |
-| U09 | `docs/runbook.md`, `CHANGELOG.md`, packaging metadata, `tools/` |
+| U07 | `.github/workflows/watch.yml`, `.github/workflows/scheduler-example.yml`, `docs/workflow.md`, `tests/test_workflow_contract.py` |
+| U08 | `src/upstream_sync/report.py`, `docs/local-consumer.md`, `examples/local-consumer/`, `tests/test_report.py` |
+| U09 | `docs/runbook.md`, `CHANGELOG.md`, packaging metadata, `tools/`, `examples/` (docs only) |
