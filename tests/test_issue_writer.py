@@ -1,0 +1,1098 @@
+"""Tests for the issue-writer pipeline (task U06).
+
+Every acceptance criterion of U06 maps to at least one ``test_u06_*`` here:
+
+* the happy path (one create, exact ``task_id`` envelope, labels created then applied,
+  one ledger record) and the writer's verifiable :class:`WriteRecord`;
+* duplicate prevention (second run, closed issues, paginated search, per-page scan,
+  pull requests excluded, prose citations not treated as identities);
+* explicit-target enforcement and the private→public visibility gate;
+* creation/label failure never advancing the ledger, and a retry after a fault
+  producing exactly one issue;
+* lost create responses adopted by the U05 recovery rule instead of duplicated;
+* payload tampering refused before any network write;
+* label idempotency;
+* no leakage of tokens, upstream file contents or credentials into the body;
+* no authorization side effects (no approval label, no assignment, no state change).
+
+No network is opened: every client runs on the in-memory ``FakeGitHub`` transport, and
+the ledger is the real ``LocalLedger`` so the ordered
+``intent -> create -> verify -> commit_cursor -> record`` protocol is exercised too.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+from support.fake_github import FakeGitHub, FakeTransport
+
+from upstream_sync import contracts
+from upstream_sync.config import Config, UpstreamConfig, WatchConfig
+from upstream_sync.contracts import compute_maintainer_task_id, compute_task_id, split_event_id
+from upstream_sync.errors import AuthError, ConfigError, ContractError, NetworkError, PolicyError
+from upstream_sync.github.api import GitHubClient
+from upstream_sync.issue_writer import (
+    ENVELOPE_END_MARKER,
+    ENVELOPE_MARKER,
+    LABELS_BY_TYPE,
+    IssueWriter,
+    WriteRecord,
+    extract_envelope,
+    render_issue_body,
+)
+from upstream_sync.ledger import BlockedError, EventPlan, LocalLedger, ScanDriver
+from upstream_sync.ledger.records import digest_text, validate_evidence
+
+#: Deliberately not credential-shaped: the repository secret audit greps the tree.
+TOKEN = "not-a-real-token"
+TARGET = "Example/Camera"
+UPSTREAM = "Example/Upstream"
+REF = "refs/heads/main"
+STREAM = "commits"
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+FIXTURE = (
+    Path(__file__).resolve().parents[1] / "contracts" / "issue-task" / "v1" / "fixtures" / "task.valid.json"
+)
+
+
+# --------------------------------------------------------------------------
+# fixtures and helpers
+# --------------------------------------------------------------------------
+class Clock:
+    """Deterministic epoch clock shared by the ledger and the writer."""
+
+    def __init__(self, value: float = 1_700_000_000.0) -> None:
+        self.value = value
+
+    def __call__(self) -> float:
+        return self.value
+
+
+def _config(*, repository: str = TARGET, upstream: str = UPSTREAM) -> Config:
+    return Config(
+        schema_version="1.0.0",
+        repository=repository,
+        scan_owner="local",
+        execution_owner="disabled",
+        priority="P2",
+        state_mode="local",
+        watch=WatchConfig(interval_hours=6),
+        upstreams=(
+            UpstreamConfig(
+                id="example",
+                repository=upstream,
+                ref="default",
+                track=("commits",),
+                baseline="explicit",
+            ),
+        ),
+    )
+
+
+def _task(
+    *,
+    repository: str = TARGET,
+    upstream: str = UPSTREAM,
+    event_id: str = "commit-range:range",
+    from_sha: str | None = SHA_A,
+    to_sha: str = SHA_B,
+    commits: tuple[str, ...] | None = None,
+    title: str = "Port the synthetic upstream range",
+) -> dict[str, Any]:
+    """Build a contract-valid ``upstream-sync`` task with a freshly computed id."""
+    kind, key = split_event_id(event_id)
+    if kind == "commit-range":
+        range_commits = (to_sha,) if commits is None else commits
+        if from_sha is None:
+            compare_url = f"https://github.com/{upstream}/commit/{to_sha}"
+        else:
+            compare_url = f"https://github.com/{upstream}/compare/{from_sha}...{to_sha}"
+    else:
+        range_commits = ()
+        compare_url = f"https://github.com/{upstream}/releases"
+    task_id = compute_task_id(
+        source="upstream-sync",
+        target_repo=repository,
+        upstream_repo=upstream,
+        ref=REF,
+        from_sha=from_sha,
+        to_sha=to_sha,
+        event_kind=kind,
+        event_key=key,
+    )
+    return {
+        "schema_version": "1.0.0",
+        "task_id": task_id,
+        "source": "upstream-sync",
+        "type": "upstream.port",
+        "repository": repository,
+        "priority_hint": "P2",
+        "title": title,
+        "requirements": ["Assess the range and port applicable behavior"],
+        "acceptance": ["Record the disposition and tests"],
+        "upstream": {
+            "repository": upstream,
+            "ref": REF,
+            "from_sha": from_sha,
+            "to_sha": to_sha,
+            "event_id": event_id,
+            "commits": list(range_commits),
+            "compare_url": compare_url,
+        },
+    }
+
+
+def _maintainer_task(*, key: str = "issue-1", task_type: str = "bug") -> dict[str, Any]:
+    return {
+        "schema_version": "1.0.0",
+        "task_id": compute_maintainer_task_id(target_repo=TARGET, maintainer_key=key),
+        "source": "maintainer",
+        "type": task_type,
+        "repository": TARGET,
+        "priority_hint": "P2",
+        "title": "Manual maintenance request",
+        "requirements": ["Do the requested change"],
+        "acceptance": ["The change is reviewed"],
+    }
+
+
+def _fake(
+    *,
+    page_size: int = 100,
+    target_visibility: str | None = "public",
+    upstream_visibility: str | None = "public",
+) -> FakeGitHub:
+    fake = FakeGitHub(page_size=page_size)
+    fake.add_repo(TARGET, visibility=target_visibility)
+    fake.add_repo(UPSTREAM, visibility=upstream_visibility)
+    return fake
+
+
+def _client(fake: FakeGitHub, *, token: str | None = TOKEN) -> GitHubClient:
+    return GitHubClient(
+        token,
+        transport=FakeTransport(fake),
+        sleep=lambda _delay: None,
+        rand=lambda: 1.0,
+        max_attempts=1,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+
+
+def _writer(
+    fake: FakeGitHub,
+    *,
+    config: Config | None = None,
+    search_attempts: int = 2,
+    retry_delay: float = 0.0,
+    sleep: Any = None,
+    clock: Clock | None = None,
+    token: str | None = TOKEN,
+) -> IssueWriter:
+    return IssueWriter(
+        config if config is not None else _config(),
+        _client(fake, token=token),
+        search_attempts=search_attempts,
+        retry_delay=retry_delay,
+        sleep=(lambda _delay: None) if sleep is None else sleep,
+        clock=clock or Clock(),
+    )
+
+
+def _driver(ledger: LocalLedger, writer: IssueWriter) -> ScanDriver:
+    return ScanDriver(
+        ledger,
+        writer,
+        owner="u06-writer",
+        retry_delay=0.0,
+        sleep=lambda _delay: None,
+        verify_attempts=2,
+        lookup_attempts=2,
+    )
+
+
+def _event(task: dict[str, Any], *, cursor_sha: str | None = None) -> EventPlan:
+    upstream = task["upstream"]
+    return EventPlan(
+        event_id=upstream["event_id"],
+        task_id=task["task_id"],
+        payload=task,
+        cursor_sha=upstream["to_sha"] if cursor_sha is None else cursor_sha,
+    )
+
+
+def _seed_marker(
+    fake: FakeGitHub,
+    task: dict[str, Any],
+    *,
+    state: str = "open",
+    title: str = "Existing task issue",
+) -> dict[str, Any]:
+    return fake.repo(TARGET).add_issue(
+        title=title,
+        state=state,
+        body=render_issue_body(task),
+    )
+
+
+def _issue_writes(fake: FakeGitHub) -> list[tuple[str, str]]:
+    return [(request.method, request.path) for request in fake.requests if request.method != "GET"]
+
+
+def _post_issue_count(fake: FakeGitHub) -> int:
+    path = f"/repos/{TARGET}/issues"
+    return sum(1 for request in fake.requests if request.method == "POST" and request.path == path)
+
+
+def _post_label_count(fake: FakeGitHub) -> int:
+    path = f"/repos/{TARGET}/labels"
+    return sum(1 for request in fake.requests if request.method == "POST" and request.path == path)
+
+
+def _install_issue_create(fake: FakeGitHub, handler: Any) -> None:
+    fake.route("POST", "/repos/{owner}/{repo}/issues", handler)
+
+
+def _create_like_github(fake: FakeGitHub, request: Any) -> tuple[int, dict[str, Any]]:
+    """Reproduce the fake's built-in issue creation for a custom route."""
+    data = request.json() or {}
+    issue = fake.repo(TARGET).add_issue(
+        title=data.get("title") or "issue",
+        body=data.get("body") or "",
+        labels=[str(name) for name in (data.get("labels") or [])],
+    )
+    return 201, issue
+
+
+@pytest.fixture
+def ledgers(tmp_path: Path):
+    """Factory for real ``LocalLedger`` stores, closed deterministically afterwards."""
+    created: list[LocalLedger] = []
+
+    def factory(name: str = "state.sqlite") -> LocalLedger:
+        ledger = LocalLedger(tmp_path / name, clock=Clock())
+        created.append(ledger)
+        return ledger
+
+    yield factory
+    for ledger in created:
+        ledger.close()
+
+
+# --------------------------------------------------------------------------
+# happy path
+# --------------------------------------------------------------------------
+def test_u06_happy_path_creates_one_issue_with_exact_id_labels_and_one_record(
+    ledgers: Any,
+) -> None:
+    fake = _fake()
+    ledger = ledgers()
+    task = _task()
+    clock = Clock()
+    writer = IssueWriter(
+        _config(),
+        _client(fake),
+        search_attempts=2,
+        retry_delay=0.0,
+        sleep=lambda _delay: None,
+        clock=clock,
+    )
+
+    outcome = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert outcome.created == (task["task_id"],)
+    issues = fake.repo(TARGET).issues
+    assert len(issues) == 1, "exactly one issue must be created"
+    issue = issues[0]
+    # Envelope: exactly one marker pair carrying the exact task id.
+    body = issue["body"]
+    assert body.count(ENVELOPE_MARKER) == 1
+    assert body.count(ENVELOPE_END_MARKER) == 1
+    envelope = extract_envelope(body)
+    assert envelope["task_id"] == task["task_id"]
+    assert envelope == task
+    assert "display only" in body
+    # Labels: created first, then applied to the issue.
+    writes = _issue_writes(fake)
+    assert ("POST", f"/repos/{TARGET}/labels") in writes
+    assert writes.index(("POST", f"/repos/{TARGET}/labels")) < writes.index(
+        ("POST", f"/repos/{TARGET}/issues")
+    )
+    assert _post_label_count(fake) == 1
+    assert _post_issue_count(fake) == 1
+    assert issue["labels"] == [{"name": "upstream.port"}]
+    assert [label["name"] for label in fake.repo(TARGET).labels] == ["upstream.port"]
+    # Ledger: one verified intent, one cursor advance, exactly one disposition record.
+    intent = ledger.get_intent(task["task_id"])
+    assert intent is not None and intent.state == "verified"
+    assert intent.issue_number == issue["number"]
+    cursor = ledger.get_cursor(TARGET, REF, STREAM)
+    assert cursor is not None and cursor.position == 1 and cursor.sha == SHA_B
+    records = ledger.list_records(TARGET)
+    assert len(records) == 1
+    assert records[0].task_id == task["task_id"]
+    assert records[0].disposition == "deferred"
+    assert records[0].evidence["issue_number"] == issue["number"]
+    assert records[0].evidence["issue_url"] == issue["html_url"]
+    # The writer emitted a verifiable scan record for the same write.
+    written = writer.record_for(task["task_id"])
+    assert written is not None and written.created and written.issue_number == issue["number"]
+    assert written.body_digest == digest_text(body)
+    assert written.written_at == "2023-11-14T22:13:20.000000Z"
+
+
+def test_u06_frozen_fixture_task_is_accepted() -> None:
+    """The frozen canonical fixture (not a hand-built task) must be writable."""
+    task = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    fake = _fake()
+    record = _writer(fake).write(task, target=task["repository"])
+
+    assert record.created
+    assert record.task_id == task["task_id"]
+    assert extract_envelope(fake.repo(task["repository"]).issues[0]["body"]) == task
+
+
+# --------------------------------------------------------------------------
+# duplicate prevention
+# --------------------------------------------------------------------------
+def test_u06_second_write_adopts_and_never_duplicates() -> None:
+    fake = _fake()
+    writer = _writer(fake)
+    task = _task()
+
+    first = writer.write(task, target=TARGET)
+    second = writer.write(task, target=TARGET)
+
+    assert first.created and first.issue_number == 1
+    assert second.adopted and second.issue_number == first.issue_number
+    assert second.body_digest == first.body_digest
+    assert len(fake.repo(TARGET).issues) == 1
+    assert _post_issue_count(fake) == 1
+    assert _post_label_count(fake) == 1, "an adopted issue must not re-create labels"
+
+
+def test_u06_closed_issue_counts_as_existing(ledgers: Any) -> None:
+    fake = _fake()
+    task = _task()
+    existing = _seed_marker(fake, task, state="closed")
+    ledger = ledgers()
+
+    outcome = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert outcome.created == ()
+    assert outcome.adopted == (task["task_id"],)
+    assert _post_issue_count(fake) == 0, "a closed issue must never be duplicated"
+    intent = ledger.get_intent(task["task_id"])
+    assert intent is not None and intent.issue_number == existing["number"]
+    assert ledger.get_cursor(TARGET, REF, STREAM).position == 1
+    assert ledger.list_records(TARGET)[0].evidence["issue_number"] == existing["number"]
+
+
+def test_u06_marker_on_the_last_page_of_a_paginated_search() -> None:
+    fake = _fake(page_size=2)
+    repo = fake.repo(TARGET)
+    for index in range(5):
+        repo.add_issue(title=f"noise {index}", body="unrelated", state="closed" if index % 2 else "open")
+    repo.add_issue(title="a pull request", body="unrelated", pull_request=True)
+    task = _task()
+    existing = _seed_marker(fake, task)
+
+    record = _writer(fake, search_attempts=1).write(task, target=TARGET)
+
+    assert record.adopted and record.issue_number == existing["number"]
+    assert _post_issue_count(fake) == 0
+    issue_pages = [
+        request
+        for request in fake.requests
+        if request.method == "GET" and request.path == f"/repos/{TARGET}/issues"
+    ]
+    assert len(issue_pages) >= 3, "the whole paginated list must be searched"
+    assert [request.param("state") for request in issue_pages] == ["all"] * len(issue_pages)
+
+
+def test_u06_search_believes_absence_only_after_bounded_re_reads() -> None:
+    fake = _fake()
+    task = _task()
+    seeded: dict[str, Any] = {}
+    sleeps: list[float] = []
+
+    def sleep(_delay: float) -> None:
+        sleeps.append(_delay)
+        if not seeded:
+            seeded["issue"] = _seed_marker(fake, task)
+
+    writer = _writer(fake, search_attempts=3, retry_delay=0.0, sleep=sleep)
+    record = writer.write(task, target=TARGET)
+
+    assert record.adopted, "a marker that appears after one re-read must be adopted"
+    assert record.issue_number == seeded["issue"]["number"]
+    assert len(sleeps) == 1
+    assert _post_issue_count(fake) == 0
+
+
+def test_u06_search_retries_are_bounded_before_creating() -> None:
+    fake = _fake()
+    sleeps: list[float] = []
+    writer = _writer(fake, search_attempts=3, sleep=lambda delay: sleeps.append(delay))
+
+    record = writer.write(_task(), target=TARGET)
+
+    assert record.created
+    assert len(sleeps) == 2, "search_attempts - 1 re-reads, never an unbounded loop"
+
+
+def test_u06_pull_requests_are_never_adopted_as_the_task_issue() -> None:
+    fake = _fake()
+    task = _task()
+    pr = fake.repo(TARGET).add_issue(
+        title="PR carrying the same envelope",
+        body=render_issue_body(task),
+        pull_request=True,
+    )
+    writer = _writer(fake)
+
+    record = writer.write(task, target=TARGET)
+
+    assert record.created, "a pull request is never the tracker issue"
+    assert record.issue_number != pr["number"]
+    assert len(fake.repo(TARGET).issues) == 2
+    again = writer.write(task, target=TARGET)
+    assert again.adopted and again.issue_number == record.issue_number
+
+
+def test_u06_two_matching_issues_block_instead_of_guessing() -> None:
+    fake = _fake()
+    task = _task()
+    _seed_marker(fake, task, title="first")
+    _seed_marker(fake, task, title="second")
+
+    with pytest.raises(BlockedError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert caught.value.task_id == task["task_id"]
+    assert _post_issue_count(fake) == 0
+
+
+def test_u06_broken_envelope_with_the_exact_id_blocks_instead_of_duplicating() -> None:
+    fake = _fake()
+    task = _task()
+    broken = f'{ENVELOPE_MARKER}\n```json\n{{"task_id": "{task["task_id"]}"}}\n```\n{ENVELOPE_END_MARKER}\n'
+    fake.repo(TARGET).add_issue(title="broken task body", body=broken)
+
+    with pytest.raises(BlockedError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert caught.value.task_id == task["task_id"]
+    assert "without a valid" in str(caught.value)
+    assert _post_issue_count(fake) == 0
+
+
+def test_u06_prose_citation_of_the_task_id_is_not_an_identity() -> None:
+    fake = _fake()
+    task = _task()
+    fake.repo(TARGET).add_issue(title="discussion", body=f"see {task['task_id']} for context")
+
+    record = _writer(fake).write(task, target=TARGET)
+
+    assert record.created, "only the machine envelope carries identity, not prose"
+
+
+# --------------------------------------------------------------------------
+# explicit target
+# --------------------------------------------------------------------------
+def test_u06_write_requires_an_explicit_matching_target() -> None:
+    fake = _fake()
+    writer = _writer(fake)
+    task = _task()
+
+    with pytest.raises(TypeError):
+        writer.write(task)
+    with pytest.raises(ConfigError):
+        writer.write(task, target=None)
+    with pytest.raises(ConfigError):
+        writer.write(task, target="")
+    with pytest.raises(PolicyError):
+        writer.write(task, target="Example/Other")
+
+    # A payload whose own repository differs from the explicit target is refused too.
+    other = _task(repository="Example/Other")
+    with pytest.raises(PolicyError):
+        writer.write(other, target=TARGET)
+
+    # Even a well-formed task for another repository is refused: the configured target
+    # is the allowlist, not the payload.
+    fake.add_repo("Example/Other")
+    with pytest.raises(PolicyError):
+        writer.write(other, target="Example/Other")
+    assert fake.repo("Example/Other").issues == []
+    assert fake.repo("Example/Other").labels == []
+
+    assert fake.requests == [], "a refused target must not reach the network"
+    assert fake.repo(TARGET).issues == []
+
+
+def test_u06_create_task_issue_refuses_a_foreign_planned_target(ledgers: Any) -> None:
+    """The backend path is not exempt from the explicit-target rule."""
+    fake = _fake()
+    task = _task()
+    writer = _writer(fake)
+    driver = _driver(ledgers(), writer)
+    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    foreign = dataclasses.replace(planned, repo="Example/Other")
+
+    with pytest.raises(PolicyError):
+        writer.create_task_issue(foreign)
+    assert _post_issue_count(fake) == 0, "a foreign target must be refused before creating"
+
+    created = writer.create_task_issue(planned)
+    assert created.number == 1
+    assert len(fake.repo(TARGET).issues) == 1
+
+
+def test_u06_create_task_issue_rejects_an_event_task_id_mismatch(ledgers: Any) -> None:
+    """The driver's task id and the payload's task id must be the same identity."""
+    fake = _fake()
+    task = _task()
+    writer = _writer(fake)
+    driver = _driver(ledgers(), writer)
+    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    other = dataclasses.replace(planned, task_id="task-" + "0" * 64)
+
+    with pytest.raises(ContractError) as caught:
+        writer.create_task_issue(other)
+    assert "does not match its payload" in str(caught.value)
+    assert _post_issue_count(fake) == 0
+
+
+# --------------------------------------------------------------------------
+# visibility gate
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("upstream_visibility", ["private", "internal"])
+def test_u06_private_upstream_never_writes_a_public_issue(upstream_visibility: str) -> None:
+    fake = _fake(target_visibility="public", upstream_visibility=upstream_visibility)
+    writer = _writer(fake)
+
+    with pytest.raises(PolicyError) as caught:
+        writer.write(_task(), target=TARGET)
+
+    assert "private upstream" in str(caught.value)
+    assert fake.repo(TARGET).issues == []
+    assert _issue_writes(fake) == [], "the gate runs before any write"
+    # The visibility decision really did resolve both repositories first.
+    get_paths = {(request.method, request.path) for request in fake.requests}
+    assert ("GET", f"/repos/{UPSTREAM}") in get_paths
+    assert ("GET", f"/repos/{TARGET}") in get_paths
+
+
+@pytest.mark.parametrize(
+    "target_visibility,upstream_visibility",
+    [(None, "public"), ("public", None), (None, None)],
+)
+def test_u06_unknown_visibility_fails_closed(
+    target_visibility: str | None, upstream_visibility: str | None
+) -> None:
+    fake = _fake(target_visibility=target_visibility, upstream_visibility=upstream_visibility)
+
+    with pytest.raises(PolicyError) as caught:
+        _writer(fake).write(_task(), target=TARGET)
+
+    assert "visibility" in str(caught.value)
+    assert fake.repo(TARGET).issues == []
+    assert _issue_writes(fake) == []
+
+
+def test_u06_private_to_private_is_allowed() -> None:
+    fake = _fake(target_visibility="private", upstream_visibility="private")
+
+    record = _writer(fake).write(_task(), target=TARGET)
+
+    assert record.created
+    assert record.upstream_visibility == "private"
+    assert record.target_visibility == "private"
+    assert len(fake.repo(TARGET).issues) == 1
+
+
+# --------------------------------------------------------------------------
+# creation failure does not advance
+# --------------------------------------------------------------------------
+def _fail_create(fake: FakeGitHub, response: tuple[int, dict[str, Any]]) -> None:
+    def handler(_request: Any) -> tuple[int, dict[str, Any]]:
+        return response
+
+    _install_issue_create(fake, handler)
+
+
+@pytest.mark.parametrize(
+    "fault,response",
+    [
+        ("network-5xx", (500, {"message": "Server Error"})),
+        ("auth-401", (401, {"message": "Bad credentials"})),
+    ],
+)
+def test_u06_create_failure_does_not_advance_the_ledger(
+    ledgers: Any, fault: str, response: tuple[int, dict[str, Any]]
+) -> None:
+    fake = _fake()
+    _fail_create(fake, response)
+    ledger = ledgers()
+    writer = _writer(fake)
+    task = _task()
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert caught.value.task_id == task["task_id"]
+    # The cursor never moved; the intent is durable and discoverable for a human.
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    intent = ledger.get_intent(task["task_id"])
+    assert intent is not None and intent.state == "abandoned"
+    assert "create call raised" in (intent.reason or "")
+    assert [item.task_id for item in ledger.blocked_intents(TARGET)] == [task["task_id"]]
+    assert ledger.list_records(TARGET) == []
+    assert fake.repo(TARGET).issues == []
+    assert _post_issue_count(fake) == 1, "a failed create is attempted exactly once"
+    assert writer.record_for(task["task_id"]) is None
+
+    # An automatic retry must refuse rather than re-send: no duplicate, no cursor move.
+    with pytest.raises(BlockedError):
+        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    assert _post_issue_count(fake) == 1
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+
+
+def test_u06_contract_violation_is_refused_before_the_create_call(ledgers: Any) -> None:
+    fake = _fake()
+    ledger = ledgers()
+    task = _task()
+    tampered = dict(task)
+    tampered["upstream"] = dict(task["upstream"], to_sha="c" * 40)
+
+    with pytest.raises(BlockedError):
+        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(tampered)])
+
+    assert _post_issue_count(fake) == 0, "a contract violation must never reach the API"
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_intent(tampered["task_id"]).state == "abandoned"
+    assert fake.repo(TARGET).issues == []
+
+
+@pytest.mark.parametrize(
+    "fault,response,error",
+    [
+        ("network-5xx", (500, {"message": "Server Error"}), NetworkError),
+        ("auth-401", (401, {"message": "Bad credentials"}), AuthError),
+    ],
+)
+def test_u06_retry_after_create_fault_creates_exactly_one_issue(
+    ledgers: Any,
+    fault: str,
+    response: tuple[int, dict[str, Any]],
+    error: type[Exception],
+) -> None:
+    """A failed create never leaves a partial issue; the next attempt is safe.
+
+    U05 resolves an *ambiguous* create (the request may have landed) with a bounded
+    marker search and a durable ``BLOCKED`` - never a silent resend.  These two faults
+    are provably not ambiguous: the server rejected the call, the repository holds no
+    issue, and the writer-level retry therefore creates exactly one issue.  A later
+    driver run adopts that issue instead of duplicating it.
+    """
+    fake = _fake()
+    failures = {"remaining": 1}
+
+    def handler(request: Any) -> tuple[int, dict[str, Any]]:
+        if failures["remaining"]:
+            failures["remaining"] -= 1
+            return response
+        return _create_like_github(fake, request)
+
+    _install_issue_create(fake, handler)
+    writer = _writer(fake)
+    task = _task()
+
+    with pytest.raises(error):
+        writer.write(task, target=TARGET)
+    assert fake.repo(TARGET).issues == [], "the failed attempt created nothing"
+    assert writer.record_for(task["task_id"]) is None
+
+    record = writer.write(task, target=TARGET)
+    assert record.created
+    assert len(fake.repo(TARGET).issues) == 1
+
+    # Retrying again adopts, and a driver run over a fresh ledger adopts too.
+    assert writer.write(task, target=TARGET).adopted
+    ledger = ledgers("retry.sqlite")
+    outcome = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    assert outcome.adopted == (task["task_id"],)
+    assert outcome.created == ()
+    assert len(fake.repo(TARGET).issues) == 1
+
+
+def test_u06_lost_create_response_is_adopted_not_duplicated(ledgers: Any) -> None:
+    fake = _fake()
+
+    def handler(request: Any) -> tuple[int, dict[str, Any]]:
+        _create_like_github(fake, request)
+        raise NetworkError("connection reset after the issue was created")
+
+    _install_issue_create(fake, handler)
+    ledger = ledgers()
+    writer = _writer(fake)
+    task = _task()
+
+    outcome = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert outcome.created == (task["task_id"],)
+    assert _post_issue_count(fake) == 1, "a lost response must never trigger a second create"
+    assert len(fake.repo(TARGET).issues) == 1
+    intent = ledger.get_intent(task["task_id"])
+    assert intent is not None and intent.state == "verified"
+    assert ledger.get_cursor(TARGET, REF, STREAM).position == 1
+    assert len(ledger.list_records(TARGET)) == 1
+    # The next scan is a no-op over the same marker.
+    again = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    assert again.skipped == (task["task_id"],)
+    assert _post_issue_count(fake) == 1
+
+
+def test_u06_create_path_adopts_a_marker_its_first_lookup_could_not_see(ledgers: Any) -> None:
+    """Eventual consistency: a lagging list must not turn a late marker into a duplicate."""
+    fake = _fake()
+    task = _task()
+    existing = _seed_marker(fake, task)
+    repo = fake.repo(TARGET)
+    calls = {"count": 0}
+
+    def handler(_request: Any) -> tuple[int, list[dict[str, Any]]]:
+        calls["count"] += 1
+        return (200, [] if calls["count"] == 1 else list(repo.issues))
+
+    fake.route("GET", "/repos/{owner}/{repo}/issues", handler)
+
+    outcome = _driver(ledgers(), _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert outcome.adopted == (task["task_id"],)
+    assert outcome.created == ()
+    assert _post_issue_count(fake) == 0, "the writer's own dedup must catch the late marker"
+    assert len(repo.issues) == 1
+    assert existing["number"] == repo.issues[0]["number"]
+
+
+@pytest.mark.parametrize(
+    "response,error",
+    [
+        ((500, {"message": "Server Error"}), NetworkError),
+        ((401, {"message": "Bad credentials"}), AuthError),
+    ],
+)
+def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
+    ledgers: Any, response: tuple[int, dict[str, Any]], error: type[Exception]
+) -> None:
+    """A repaired fault plus an explicit state reset creates one issue - never two.
+
+    U05 forbids an automatic resend after a create that raised (the intent becomes a
+    durable BLOCKED, asserted below).  The operator's documented recovery is: resolve
+    the blocked intent, repair the fault, rerun.  This test proves that rerun is safe:
+    the marker search - not the ledger cache - is the authority on what exists.
+    """
+    fake = _fake()
+    failures = {"remaining": 1}
+
+    def handler(request: Any) -> tuple[int, dict[str, Any]]:
+        if failures["remaining"]:
+            failures["remaining"] -= 1
+            return response
+        return _create_like_github(fake, request)
+
+    _install_issue_create(fake, handler)
+    task = _task()
+    first_ledger = ledgers("first.sqlite")
+
+    with pytest.raises(BlockedError):
+        _driver(first_ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    assert first_ledger.get_intent(task["task_id"]).state == "abandoned"
+    assert first_ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert fake.repo(TARGET).issues == []
+
+    fresh_ledger = ledgers("fresh.sqlite")
+    outcome = _driver(fresh_ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert outcome.created == (task["task_id"],)
+    assert len(fake.repo(TARGET).issues) == 1
+    assert _post_issue_count(fake) == 2, "one rejected call, then exactly one successful create"
+    assert fresh_ledger.get_cursor(TARGET, REF, STREAM).position == 1
+    assert len(fresh_ledger.list_records(TARGET)) == 1
+    again = _driver(fresh_ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    assert again.skipped == (task["task_id"],)
+    assert len(fake.repo(TARGET).issues) == 1
+
+
+# --------------------------------------------------------------------------
+# payload re-validation
+# --------------------------------------------------------------------------
+def test_u06_payload_tampering_is_refused_before_any_write() -> None:
+    fake = _fake()
+    writer = _writer(fake)
+    task = _task()
+    tampered = dict(task)
+    # Change an identity component (the range head) without recomputing the id.
+    tampered["upstream"] = dict(task["upstream"], to_sha="c" * 40)
+
+    with pytest.raises(ContractError) as caught:
+        writer.write(tampered, target=TARGET)
+
+    assert "task_id does not match" in str(caught.value)
+    assert fake.requests == [], "the contract check precedes every network call"
+    assert fake.repo(TARGET).issues == []
+
+
+def test_u06_payload_must_target_the_explicit_target() -> None:
+    fake = _fake()
+    other = _task(repository="Example/Other")
+
+    with pytest.raises(PolicyError):
+        _writer(fake).write(other, target=TARGET)
+
+    assert fake.requests == []
+
+
+def test_u06_maintainer_task_needs_the_trusted_key_and_gets_its_label() -> None:
+    fake = _fake()
+    writer = _writer(fake)
+    task = _maintainer_task(key="issue-1", task_type="bug")
+
+    with pytest.raises(ContractError) as caught:
+        writer.write(task, target=TARGET)
+    assert "maintainer" in str(caught.value)
+    assert fake.repo(TARGET).issues == []
+
+    with pytest.raises(ContractError):
+        writer.write(task, target=TARGET, maintainer_key="a-different-key")
+
+    record = writer.write(task, target=TARGET, maintainer_key="issue-1")
+    assert record.created
+    assert fake.repo(TARGET).issues[0]["labels"] == [{"name": "bug"}]
+
+
+# --------------------------------------------------------------------------
+# labels
+# --------------------------------------------------------------------------
+def test_u06_label_mapping_matches_the_contract_type_enum() -> None:
+    schema = contracts.schema(None, "task")
+    assert set(LABELS_BY_TYPE) == set(schema["properties"]["type"]["enum"])
+
+
+def test_u06_label_creation_is_idempotent() -> None:
+    fake = _fake()
+    fake.repo(TARGET).add_label("upstream.port")
+    writer = _writer(fake)
+    task = _task()
+
+    assert writer.ensure_labels(task, target=TARGET) == ()
+    assert writer.ensure_labels(task, target=TARGET) == ()
+    assert [label["name"] for label in fake.repo(TARGET).labels] == ["upstream.port"]
+    assert _post_label_count(fake) == 0
+
+    writer.write(task, target=TARGET)
+    assert [label["name"] for label in fake.repo(TARGET).labels] == ["upstream.port"]
+    assert _post_issue_count(fake) == 1
+
+
+def test_u06_concurrent_label_already_exists_is_not_a_failure() -> None:
+    """A label created between the list and the POST is a reuse, never a failed write."""
+    fake = _fake()
+    fake.route("GET", "/repos/{owner}/{repo}/labels", lambda _request: (200, []))
+    fake.route(
+        "POST",
+        "/repos/{owner}/{repo}/labels",
+        lambda _request: (
+            422,
+            {
+                "message": "Validation Failed",
+                "errors": [{"resource": "Label", "code": "already_exists", "field": "name"}],
+            },
+        ),
+    )
+
+    record = _writer(fake).write(_task(), target=TARGET)
+
+    assert record.created
+    assert fake.repo(TARGET).issues[0]["labels"] == [{"name": "upstream.port"}]
+
+
+def test_u06_label_failure_never_creates_an_issue_or_advances_the_cursor(ledgers: Any) -> None:
+    fake = _fake()
+    fake.route("POST", "/repos/{owner}/{repo}/labels", lambda _request: (500, {"message": "boom"}))
+    ledger = ledgers()
+    writer = _writer(fake)
+    task = _task()
+
+    with pytest.raises(BlockedError):
+        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert fake.repo(TARGET).issues == []
+    assert _post_issue_count(fake) == 0, "labels must succeed before the issue is created"
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_intent(task["task_id"]).state == "abandoned"
+
+
+# --------------------------------------------------------------------------
+# no leakage
+# --------------------------------------------------------------------------
+def test_u06_created_body_never_leaks_the_token_or_upstream_content() -> None:
+    fake = _fake()
+    fake.repo(UPSTREAM).add_file("src/internal_module.py", "INTERNAL-UPSTREAM-CONTENT")
+    writer = _writer(fake)
+    task = _task()
+
+    record = writer.write(task, target=TARGET)
+    body = fake.repo(TARGET).issues[0]["body"]
+
+    assert TOKEN not in body
+    assert TOKEN not in json.dumps(record.to_dict())
+    assert "INTERNAL-UPSTREAM-CONTENT" not in body, "the writer never copies file contents"
+    assert "Authorization" not in body
+    urls = re.findall(r"https?://[^\s)\"']+", body)
+    assert urls, "the display summary carries the derived event link"
+    assert all(url.startswith("https://github.com/") for url in urls)
+    assert all(UPSTREAM in url or TARGET in url for url in urls)
+
+
+def test_u06_credential_shaped_payload_is_refused_before_any_write() -> None:
+    fake = _fake()
+    task = _task()
+    secret_like = "gh" + "p_" + "A" * 24
+    task["title"] = f"leaked value {secret_like}"
+
+    with pytest.raises(PolicyError) as caught:
+        _writer(fake).write(task, target=TARGET)
+
+    assert secret_like not in str(caught.value), "error text must not echo the credential"
+    assert fake.requests == []
+    assert fake.repo(TARGET).issues == []
+
+
+def test_u06_private_upstream_url_never_reaches_a_body() -> None:
+    fake = _fake(target_visibility="public", upstream_visibility="private")
+
+    with pytest.raises(PolicyError):
+        _writer(fake).write(_task(), target=TARGET)
+
+    assert fake.repo(TARGET).issues == [], "a private upstream url must never be rendered"
+
+
+# --------------------------------------------------------------------------
+# no authorization side effects
+# --------------------------------------------------------------------------
+def test_u06_creation_does_not_authorize_execution() -> None:
+    fake = _fake()
+    record = _writer(fake).write(_task(), target=TARGET)
+    issue = fake.repo(TARGET).issues[0]
+
+    assert record.created
+    assert issue["state"] == "open"
+    assert issue.get("closed_at") is None
+    labels = [label["name"] for label in issue["labels"]]
+    assert labels == ["upstream.port"]
+    for forbidden in ("approved", "ready", "ready-to-execute", "claimed", "in-progress", "merge"):
+        assert forbidden not in labels
+    assert "assignees" not in issue
+    assert "assignee" not in issue
+    # Only label creation and issue creation were written: nothing was closed,
+    # assigned, commented on or labelled as approved.
+    assert _issue_writes(fake) == [
+        ("POST", f"/repos/{TARGET}/labels"),
+        ("POST", f"/repos/{TARGET}/issues"),
+    ]
+    body = issue["body"]
+    assert "display only" in body
+    assert "approved" not in body.lower()
+    assert "ready-to-execute" not in body
+
+
+# --------------------------------------------------------------------------
+# the scan record
+# --------------------------------------------------------------------------
+def test_u06_write_record_is_verifiable_and_ledger_compatible(ledgers: Any) -> None:
+    fake = _fake()
+    clock = Clock()
+    writer = _writer(fake, clock=clock)
+    task = _task()
+
+    record = writer.write(
+        task,
+        target=TARGET,
+        event_id="commit-range:range",
+        upstream_sha=SHA_B,
+    )
+
+    issue = fake.repo(TARGET).issues[0]
+    assert isinstance(record, WriteRecord)
+    assert record.task_id == task["task_id"]
+    assert record.event_id == "commit-range:range"
+    assert record.target_repo == TARGET
+    assert record.upstream_repo == UPSTREAM
+    assert record.upstream_sha == SHA_B
+    assert record.issue_number == issue["number"]
+    assert record.issue_url == issue["html_url"]
+    assert record.body_digest == digest_text(issue["body"])
+    assert record.created is True and record.adopted is False
+    assert record.labels == ("upstream.port",)
+    assert record.written_at == "2023-11-14T22:13:20.000000Z"
+    assert record.upstream_visibility == "public" and record.target_visibility == "public"
+    assert TOKEN not in json.dumps(record.to_dict())
+    assert "body" not in record.to_dict()
+
+    evidence = record.evidence()
+    validate_evidence(evidence)  # only the ledger's closed vocabulary may appear
+    assert evidence["event_id"] == "commit-range:range"
+    assert evidence["issue_number"] == issue["number"]
+    assert evidence["issue_url"] == issue["html_url"]
+    assert evidence["commit_sha"] == SHA_B
+    assert record.body_digest in evidence["summary"]
+    assert evidence["verified_at"] == record.written_at
+
+    # A driver run writes exactly one disposition carrying that evidence.
+    ledger = ledgers()
+    driver = _driver(ledger, writer)
+    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    driver.intent(planned)
+    snapshot = writer.find_task_issue(task["task_id"])
+    assert snapshot is not None
+    driver.verify(planned, snapshot)
+    driver.commit_cursor(planned)
+    driver.record(planned, evidence=record.evidence())
+    stored = ledger.find_task(task["task_id"])
+    assert stored is not None
+    assert ledger.list_records(TARGET) == [stored]
+    assert stored.evidence["summary"].startswith(f"issue #{issue['number']} created")
+    assert stored.evidence["commit_sha"] == SHA_B
+    assert stored.evidence["verified_at"] == record.written_at
+
+
+# --------------------------------------------------------------------------
+# read_issue (ScanBackend)
+# --------------------------------------------------------------------------
+def test_u06_read_issue_returns_the_snapshot_and_skips_pull_requests() -> None:
+    fake = _fake()
+    writer = _writer(fake)
+    task = _task()
+    issue = fake.repo(TARGET).add_issue(title=task["title"], body=render_issue_body(task))
+    pr = fake.repo(TARGET).add_issue(title="a PR", body="", pull_request=True)
+
+    snapshot = writer.read_issue(issue["number"])
+    assert snapshot is not None
+    assert snapshot.number == issue["number"]
+    assert snapshot.state == "open"
+    assert snapshot.url == issue["html_url"]
+    assert writer.read_issue(9999) is None
+    assert writer.read_issue(pr["number"]) is None, "a PR is not an issue snapshot"
+    with pytest.raises(ContractError):
+        writer.read_issue(0)
