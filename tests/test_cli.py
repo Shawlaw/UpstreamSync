@@ -1,4 +1,4 @@
-"""CLI surface tests for the scaffold command set."""
+"""CLI surface tests for the scaffold command set and U01 configuration commands."""
 
 from __future__ import annotations
 
@@ -129,3 +129,421 @@ def test_contract_verify_human_output_pins_the_file_count() -> None:
     first_line = result.stdout.decode("utf-8").splitlines()[0]
     assert first_line == "contract OK  version=1.0.0  files=13"
     assert "files=13" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+
+# U01: configuration commands, exit codes and side effects
+# --------------------------------------------------------------------------
+_U01_CONFIG = """\
+schema_version = "1.0.0"
+repository = "Example/Consumer"
+scan_owner = "local"
+execution_owner = "disabled"
+priority = "P2"
+state_mode = "local"
+
+[watch]
+interval_hours = 6
+
+[[upstream]]
+id = "example"
+repository = "Example/Upstream"
+ref = "default"
+track = ["commits", "releases", "security"]
+baseline = "explicit"
+"""
+
+
+def _write_config(tmp_path: Path, text: str = _U01_CONFIG) -> Path:
+    path = tmp_path / "upstream-sync.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _snapshot(root: Path) -> list[str]:
+    """Every path under ``root`` (files and directories), for before/after comparison."""
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+
+def test_u01_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    for command in ("contract", "init", "validate", "scan", "status", "export", "reconcile"):
+        assert command in out, f"{command!r} missing from top-level --help"
+
+
+@pytest.mark.parametrize("command", ["init", "validate", "scan", "status", "export", "reconcile", "contract"])
+def test_u01_every_subcommand_has_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main([command, "--help"])
+    assert excinfo.value.code == 0
+    assert command in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["validate", "status", "export", "reconcile"])
+def test_u01_config_commands_require_config_flag(command: str) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main([command])
+    assert excinfo.value.code == 2
+
+
+def test_u01_validate_prints_effective_summary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path)
+    assert main(["validate", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "config OK" in out
+    assert "Example/Consumer" in out
+    assert "scan_owner" in out
+    assert "execution_owner" in out
+    assert "upstreams             1" in out
+    assert "ref=default (default branch resolved at scan)" in out
+
+
+def test_u01_validate_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path)
+    assert main(["validate", "--config", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["command"] == "validate"
+    assert payload["repository"] == "Example/Consumer"
+    assert payload["scan_owner"] == "local"
+    assert payload["execution_owner"] == "disabled"
+    assert payload["upstream_count"] == 1
+    assert payload["upstreams"][0]["id"] == "example"
+    assert payload["upstreams"][0]["ref_kind"] == "default"
+    assert payload["config_path"] == str(path)
+
+
+def test_u01_validate_unknown_field_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    text = _U01_CONFIG.replace('schema_version = "1.0.0"', 'schema_version = "1.0.0"\nunexpected_key = true')
+    path = _write_config(tmp_path, text)
+    assert main(["validate", "--config", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "unexpected_key: unknown key" in err
+    assert str(path) in err
+
+
+def test_u01_validate_bad_target_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path, _U01_CONFIG.replace("Example/Consumer", "not-a-repository"))
+    assert main(["validate", "--config", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "repository: malformed repository" in err
+    assert str(path) in err
+
+
+def test_u01_validate_json_error_emits_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path, 'schema_version = "9.9.9"\n')
+    assert main(["validate", "--config", str(path), "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "config"
+    assert payload["exit_code"] == "2"
+
+
+def test_u01_validate_missing_config_file_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    missing = tmp_path / "missing.toml"
+    assert main(["validate", "--config", str(missing)]) == 2
+    assert "configuration file not found" in capsys.readouterr().err
+
+
+def test_u01_init_writes_config_that_validates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = tmp_path / "upstream-sync.toml"
+    assert main(["init", "--repo", "Example/Consumer", "--path", str(destination)]) == 0
+    assert destination.is_file()
+    assert "wrote example configuration" in capsys.readouterr().out
+    assert main(["validate", "--config", str(destination)]) == 0
+    capsys.readouterr()
+
+
+def test_u01_init_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = tmp_path / "upstream-sync.toml"
+    assert main(["init", "--repo", "Example/Consumer", "--path", str(destination), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["path"] == str(destination)
+    assert payload["repository"] == "Example/Consumer"
+
+
+def test_u01_init_refuses_to_overwrite_existing_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    destination = tmp_path / "upstream-sync.toml"
+    destination.write_text("sentinel = true\n", encoding="utf-8")
+    assert main(["init", "--repo", "Example/Consumer", "--path", str(destination)]) == 2
+    assert "refusing to overwrite" in capsys.readouterr().err
+    assert destination.read_text(encoding="utf-8") == "sentinel = true\n"
+
+
+def test_u01_init_rejects_bad_repository(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    destination = tmp_path / "upstream-sync.toml"
+    assert main(["init", "--repo", "not-a-repository", "--path", str(destination)]) == 2
+    assert "malformed repository" in capsys.readouterr().err
+    assert not destination.exists()
+
+
+def test_u01_scan_dry_run_creates_no_files(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    before = _snapshot(tmp_path)
+    assert main(["scan", "--config", str(path), "--dry-run"]) == 0
+    after = _snapshot(tmp_path)
+    assert after == before
+    out = capsys.readouterr().out
+    assert "scan preflight (dry-run)" in out
+    assert "nothing recorded" in out
+
+
+def test_u01_scan_dry_run_json_creates_no_files(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    before = _snapshot(tmp_path)
+    assert main(["scan", "--config", str(path), "--dry-run", "--json"]) == 0
+    assert _snapshot(tmp_path) == before
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["mode"] == "dry-run"
+    assert payload["preflight_only"] is True
+    assert payload["recorded"] == 0
+    # No hardcoded "no network/no writes" counters: those claims are verified by
+    # the socket guard and the directory snapshots, not asserted by the payload.
+    assert "network_calls" not in payload
+    assert "files_written" not in payload
+
+
+def test_u01_scan_apply_exits_7_with_explicit_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_config(tmp_path)
+    assert main(["scan", "--config", str(path), "--apply"]) == 7
+    err = capsys.readouterr().err
+    assert "not available in this milestone" in err
+    assert "write path" in err
+
+
+def test_u01_scan_apply_validates_config_first(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A broken config is exit 2 even with --apply: config errors are not masked."""
+    path = _write_config(tmp_path, _U01_CONFIG.replace('priority = "P2"', 'priority = "P9"'))
+    assert main(["scan", "--config", str(path), "--apply"]) == 2
+    err = capsys.readouterr().err
+    assert "config:" in err
+    assert "priority" in err
+    assert "policy" not in err
+
+
+def test_u01_scan_apply_json_exits_7(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path)
+    assert main(["scan", "--config", str(path), "--apply", "--json"]) == 7
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "policy"
+    assert payload["exit_code"] == "7"
+    assert "not available in this milestone" in payload["message"]
+
+
+def test_u01_scan_requires_exactly_one_mode(tmp_path: Path) -> None:
+    path = _write_config(tmp_path)
+    for argv in (
+        ["scan", "--config", str(path)],
+        ["scan", "--config", str(path), "--dry-run", "--apply"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            main(argv)
+        assert excinfo.value.code == 2
+
+
+def test_u01_scan_help_documents_apply_is_unavailable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["scan", "--help"])
+    assert excinfo.value.code == 0
+    # argparse wraps help text, so compare on normalised whitespace.
+    assert "not yet available in this milestone" in " ".join(capsys.readouterr().out.split())
+
+
+def test_u01_scan_dry_run_makes_no_network_calls(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verified by blocking the socket entry points, not by trusting a payload field."""
+    import socket
+
+    def _blocked(*args: object, **kwargs: object) -> None:
+        raise AssertionError("scan --dry-run attempted network access")
+
+    monkeypatch.setattr(socket, "socket", _blocked)
+    monkeypatch.setattr(socket, "create_connection", _blocked)
+    monkeypatch.chdir(tmp_path)
+    path = _write_config(tmp_path)
+    before = _snapshot(tmp_path)
+    assert main(["scan", "--config", str(path), "--dry-run", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["preflight_only"] is True
+    assert _snapshot(tmp_path) == before
+
+
+def test_u01_scan_invalid_config_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path, _U01_CONFIG.replace('priority = "P2"', 'priority = "P9"'))
+    assert main(["scan", "--config", str(path), "--dry-run"]) == 2
+    assert "priority" in capsys.readouterr().err
+
+
+def test_u01_status_reports_empty_ledger_honestly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path)
+    assert main(["status", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "nothing recorded" in out
+    assert "not implemented in this milestone" in out
+
+
+def test_u01_status_json_reports_empty_ledger(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path)
+    assert main(["status", "--config", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["task_count"] == 0
+    assert payload["tasks"] == []
+    assert payload["ledger"]["available"] is False
+
+
+def test_u01_status_invalid_config_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path, _U01_CONFIG.replace('state_mode = "local"', 'state_mode = "db"'))
+    assert main(["status", "--config", str(path)]) == 2
+    assert "state_mode" in capsys.readouterr().err
+
+
+def test_u01_export_jsonl_emits_no_fabricated_records(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_config(tmp_path)
+    assert main(["export", "--config", str(path), "--format", "jsonl"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""  # an empty ledger is an empty stream, never invented records
+    assert "nothing recorded" in captured.err
+
+
+def test_u01_export_json_format_reports_empty_task_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_config(tmp_path)
+    assert main(["export", "--config", str(path), "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["task_count"] == 0
+    assert payload["tasks"] == []
+
+
+def test_u01_export_json_flag_reports_empty_task_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_config(tmp_path)
+    assert main(["export", "--config", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["tasks"] == []
+
+
+def test_u01_export_rejects_unknown_format(tmp_path: Path) -> None:
+    path = _write_config(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        main(["export", "--config", str(path), "--format", "csv"])
+    assert excinfo.value.code == 2
+
+
+def test_u01_reconcile_reports_nothing_to_reconcile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_config(tmp_path)
+    assert main(["reconcile", "--config", str(path)]) == 0
+    assert "nothing to reconcile" in capsys.readouterr().out
+
+
+def test_u01_reconcile_json_reports_no_changes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_config(tmp_path)
+    assert main(["reconcile", "--config", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["ledger_available"] is False
+    assert payload["changes"] == []
+
+
+# --------------------------------------------------------------------------
+# U01 output encoding regressions on legacy-encoded consoles (review U01-F1)
+#
+# U00 fixed the stream handling in main(); these tests pin the U01 commands,
+# whose output always contains the user-supplied (and possibly non-ASCII) config
+# path.  They run the real CLI as a subprocess because PYTHONIOENCODING only
+# affects a process at startup.
+# --------------------------------------------------------------------------
+_U01_LEGACY_ENCODINGS = ["gbk", "cp1252"]
+_U01_NON_ASCII_DIR = "u01-🚀-测试"
+
+
+def _u01_unicode_config(tmp_path: Path) -> Path:
+    config_path = tmp_path / _U01_NON_ASCII_DIR / "upstream-sync.toml"
+    config_path.parent.mkdir()
+    config_path.write_text(_U01_CONFIG, encoding="utf-8")
+    return config_path
+
+
+@pytest.mark.parametrize("legacy_encoding", _U01_LEGACY_ENCODINGS)
+def test_u01_commands_survive_legacy_stdout_with_non_ascii_path(tmp_path: Path, legacy_encoding: str) -> None:
+    config_path = _u01_unicode_config(tmp_path)
+    env = {"PYTHONIOENCODING": legacy_encoding}
+    commands = [
+        ["validate", "--config", str(config_path)],
+        ["validate", "--config", str(config_path), "--json"],
+        ["status", "--config", str(config_path), "--json"],
+        ["scan", "--config", str(config_path), "--dry-run", "--json"],
+        ["export", "--config", str(config_path), "--json"],
+        ["reconcile", "--config", str(config_path), "--json"],
+    ]
+    for argv in commands:
+        result = _run_cli(argv, env_overrides=env)
+        assert result.returncode == 0, (argv, result.stderr.decode("utf-8", "replace"))
+        out = result.stdout.decode("utf-8")
+        if "--json" in argv:
+            payload = json.loads(out)
+            assert payload["ok"] is True
+        else:
+            assert "config OK" in out
+            assert _U01_NON_ASCII_DIR in out
+
+
+@pytest.mark.parametrize("legacy_encoding", _U01_LEGACY_ENCODINGS)
+def test_u01_validate_error_keeps_exit_code_with_legacy_stdout(tmp_path: Path, legacy_encoding: str) -> None:
+    missing = tmp_path / _U01_NON_ASCII_DIR / "missing.toml"
+    env = {"PYTHONIOENCODING": legacy_encoding}
+    for extra in ((), ("--json",)):
+        result = _run_cli(["validate", "--config", str(missing), *extra], env_overrides=env)
+        assert result.returncode == 2, result.stderr.decode("utf-8", "replace")
+        assert b"Traceback" not in result.stderr
+        if extra:
+            payload = json.loads(result.stdout.decode("utf-8"))
+            assert payload["ok"] is False
+            assert payload["kind"] == "config"
+            assert payload["exit_code"] == "2"
+        else:
+            assert str(missing) in result.stderr.decode("utf-8")
+
+
+@pytest.mark.parametrize("legacy_encoding", _U01_LEGACY_ENCODINGS)
+def test_u01_init_non_ascii_path_survives_legacy_stdout(tmp_path: Path, legacy_encoding: str) -> None:
+    destination = tmp_path / _U01_NON_ASCII_DIR / "generated.toml"
+    env = {"PYTHONIOENCODING": legacy_encoding}
+    result = _run_cli(["init", "--repo", "Owner/Name", "--path", str(destination)], env_overrides=env)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert destination.is_file()
+    assert "wrote example configuration" in result.stdout.decode("utf-8")
+    validate = _run_cli(["validate", "--config", str(destination), "--json"], env_overrides=env)
+    assert validate.returncode == 0, validate.stderr.decode("utf-8", "replace")
+    assert json.loads(validate.stdout.decode("utf-8"))["repository"] == "Owner/Name"
