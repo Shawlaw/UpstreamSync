@@ -27,10 +27,12 @@ The pipeline (``write`` and its driver-facing twin ``create_task_issue``)
    via :func:`upstream_sync.taskgen.event_url` and any mismatch is refused, so a
    private repository path can never be smuggled into a public issue body.
 5. **Identity hygiene.**  ``upstream.event_id`` must be a ledger-valid event id (it
-   is published in the scan record, and the ledger refuses whitespace), and payload
-   display text must not embed a ``task-<64 hex>`` token: a body that names another
-   task's id in prose would poison that task's dedup.  Cross-references belong in
-   issue links, not raw ids (``PROTOCOL.md`` §幂等键).
+   is published in the scan record, and the ledger refuses whitespace).  The
+   payload's own task id is exempt everywhere; a *foreign* ``task-<64 hex>`` token in
+   the free-form display text (title/requirements/acceptance) is neutralised before
+   rendering so it cannot parse as an identity, rather than being refused (a refusal
+   would permanently block the immutable event).  Cross-references by issue URL are
+   unaffected.
 6. **Visibility gate.**  The upstream and target repositories are resolved with the
    GitHub API and handed to :func:`upstream_sync.github.api.assert_safe_target`, so a
    private/internal upstream can never be published into a public issue.  Unknown
@@ -67,21 +69,25 @@ Dedup/adopt algorithm (the part that must never duplicate an issue)
                   repository ................................ adopt
             body does not parse (missing marker / malformed JSON / schema or
             identity violation):
-                our exact task-id token appears INSIDE the envelope
-                  region (between the markers) ............... BLOCKED (ambiguous envelope)
+                our exact task-id token appears in the candidate envelope
+                  region (first opening marker .. last closing marker,
+                  or the whole body when a marker half is missing or the
+                  order is inverted) ....................... BLOCKED (ambiguous envelope)
                 otherwise .................................... ignore (prose only, no identity)
         if found: adopt it
         sleep(retry_delay)
     conclude "absent" and (only from a create path) create
 
-Identity comes **only from the machine envelope**.  A prose citation of a task id -
-outside the markers, which is where the renderer puts the display summary - is not an
-identity and can never block a stream: cross-referencing issues is an intended
+Identity comes **only from the machine envelope**.  A prose citation of a task id
+outside every marker - which is where the renderer puts the display summary - is not
+an identity and can never block a stream: cross-referencing issues is an intended
 workflow (``TASKS.json`` U10).  ``BLOCKED`` is reserved for "same id, different
-content" inside a valid envelope (``PROTOCOL.md`` §幂等键) and for an envelope region
-that claims the id but cannot be parsed.  A body that carries the exact id in a valid
-envelope but different display content is compared with the payload we are about to
-write and also becomes a durable ``BLOCKED``.
+content" inside a valid envelope (``PROTOCOL.md`` §幂等键) and for a body whose
+envelope region claims the id but cannot be parsed - including duplicated or
+half-truncated marker pairs, which must never be mistaken for "absent" (U06R2-F1).  A
+body that carries the exact id in a valid envelope but different display content is
+compared with the payload we are about to write and also becomes a durable
+``BLOCKED``.
 
 Failure and eventual-consistency behaviour
 ------------------------------------------
@@ -116,8 +122,10 @@ and the derived display links.  U04 is merged, so this module imports those
 functions directly and only adds the write-side policy around them: there is no
 second renderer and no second parser.  Dedup calls ``taskgen.parse_issue_body`` for
 every candidate body; the only local body logic is :func:`_envelope_region`, which
-locates the marker-delimited region so that, for a *malformed* envelope, the
-requested task id can still be searched inside the envelope (and only there).
+locates the candidate region (first opening marker to last closing marker, or the
+whole body when the marker pair is incomplete/inverted) so that, for a *malformed*
+envelope, the requested task id is still found and blocked instead of being read as
+absent.
 
 Everything is injectable
 ------------------------
@@ -129,7 +137,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -485,7 +493,7 @@ class IssueWriter:
                     "the payload and the write target must agree"
                 ),
             )
-        _check_payload_display_text(payload)
+        payload = _neutralise_display_tokens(payload)
         title = _require_title(payload["title"])
         labels = _labels_for(payload)
         upstream_repo = _upstream_repository(payload, fallback=target)
@@ -819,42 +827,48 @@ def _require_derived_compare_url(payload: Mapping[str, Any]) -> None:
         )
 
 
-def _check_payload_display_text(payload: Mapping[str, Any]) -> None:
-    """Refuse payload display text that embeds a task id token.
+def _neutralise_display_tokens(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Neutralise *foreign* task-id tokens in the free-form display text.
 
-    The renderer copies display fields verbatim into the body outside the machine
-    envelope.  A token there would be a prose citation, which dedup ignores - but it
-    would still be a footgun (and older readers might treat it as identity), so the
-    writer refuses to mint such a body at all.  The payload's own ``task_id`` is the
-    identity inside the envelope and is exempt; everything else must reference issues
-    by URL.
+    The renderer copies ``title``/``requirements``/``acceptance`` verbatim into the
+    body outside the machine envelope.  The payload's **own** id is its identity and is
+    exempt everywhere (repeating it in a title is legitimate).  A token belonging to
+    another task is neutralised - a space is inserted after the ``task-`` prefix, so it
+    can never parse as an identity again - instead of being refused: the payload is
+    immutable, so a refusal would turn untrusted upstream text into a permanent
+    ``create-failed`` BLOCK that re-blocks forever.  Neutralising keeps the stream
+    moving while the text stays readable; cross-referencing issues by URL is unaffected.
     """
-    for path, text in _iter_payload_strings(payload):
-        if path == "task_id":
-            continue
-        if _TASK_ID_TOKEN_RE.search(text):
-            raise ContractError(
-                "task display text must not embed a task id token",
-                detail=(
-                    f"{path}: cross-reference the other issue by URL; a raw task id in "
-                    "display text would poison that task's dedup"
-                ),
-            )
+    own = payload.get("task_id")
+    colours = dict(payload)
+    title = colours.get("title")
+    if isinstance(title, str):
+        colours["title"] = _neutralise_tokens(title, own)
+    for key in ("requirements", "acceptance"):
+        values = colours.get(key)
+        if isinstance(values, list):
+            colours[key] = [
+                _neutralise_tokens(item, own) if isinstance(item, str) else item for item in values
+            ]
+    return colours
 
 
-def _iter_payload_strings(value: Any, *, path: str = "") -> Iterator[tuple[str, str]]:
-    """Yield every string value of a validated payload with a dotted path."""
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            child = f"{path}.{key}" if path else str(key)
-            yield from _iter_payload_strings(item, path=child)
-        return
-    if isinstance(value, (list, tuple)):
-        for index, item in enumerate(value):
-            yield from _iter_payload_strings(item, path=f"{path}[{index}]")
-        return
-    if isinstance(value, str):
-        yield path, value
+def _neutralise_tokens(text: str, own_task_id: Any) -> str:
+    """Break foreign ``task-<64hex>`` tokens in one display string (own id untouched).
+
+    The replacement keeps the string length identical (the last hex character is
+    dropped and a space added after the ``task-`` prefix), so neutralising can never
+    push a title/item over the contract's length limit.
+    """
+    own = own_task_id if isinstance(own_task_id, str) else ""
+
+    def replacement(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token == own:
+            return token
+        return "task- " + token[len("task-") : -1]
+
+    return _TASK_ID_TOKEN_RE.sub(replacement, text)
 
 
 def _require_canonical(info: RepoInfo, requested: str, *, role: str) -> None:
@@ -898,21 +912,31 @@ def _validate_task_id(task_id: str) -> str:
 
 
 def _envelope_region(body: str) -> str | None:
-    """The text between the envelope markers, or ``None`` when the shape is unusable.
+    """The text that may declare an identity, or ``None`` when no envelope is attempted.
 
-    Used only when a body failed strict parsing: if the requested task id appears in
-    this region, the envelope *claims* the id but cannot be validated, which is
-    ambiguous and must block.  Tokens outside the region (the display summary) are
-    inert prose and are deliberately not consulted.
+    Used only when a body failed strict parsing.  A body without any marker carries no
+    identity at all (prose is inert).  As soon as one marker appears the body *attempts*
+    an envelope, so the region spans the **first opening marker to the last closing
+    marker**; a missing half or an inverted order cannot be trusted and makes the whole
+    body the region.  A duplicated/malformed envelope that names the requested task id
+    anywhere in that region is therefore ambiguous (``conflict``), never "absent":
+    returning ``None`` for marker-count mismatches would silently create a second issue
+    (U06R2-F1).
     """
     if not isinstance(body, str):
         return None
     text = body.replace("\r\n", "\n")
-    if text.count(ENVELOPE_MARKER) != 1 or text.count(ENVELOPE_END_MARKER) != 1:
-        return None
-    start = text.index(ENVELOPE_MARKER) + len(ENVELOPE_MARKER)
-    end = text.index(ENVELOPE_END_MARKER)
-    return text[start:end] if end >= start else None
+    starts = [match.start() for match in re.finditer(re.escape(ENVELOPE_MARKER), text)]
+    ends = [match.start() for match in re.finditer(re.escape(ENVELOPE_END_MARKER), text)]
+    if not starts and not ends:
+        return None  # no envelope attempted: prose cannot be an identity
+    if not starts or not ends:
+        return text  # half an envelope: the whole body is ambiguous
+    start = starts[0] + len(ENVELOPE_MARKER)
+    end = ends[-1]
+    if end < start:
+        return text  # inverted markers: the whole body is ambiguous
+    return text[start:end]
 
 
 def _classify_body(

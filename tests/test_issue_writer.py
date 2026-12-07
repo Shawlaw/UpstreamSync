@@ -68,6 +68,9 @@ REF = "refs/heads/main"
 STREAM = "commits"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+#: Exact identity-token shape, mirrored locally so a broken implementation cannot make
+#: the assertions vacuous by moving the goalposts.
+TASK_ID_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z_-])task-[0-9a-f]{64}(?![0-9A-Za-z_-])")
 FIXTURE = (
     Path(__file__).resolve().parents[1] / "contracts" / "issue-task" / "v1" / "fixtures" / "task.valid.json"
 )
@@ -827,11 +830,11 @@ def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
 
     U05 forbids an automatic resend after a create that raised: the intent becomes a
     durable BLOCKED with the machine reason ``create-failed`` (the human sentence is
-    local-only ``reason_detail``).  The operator's documented recovery is
-    ``Ledger.resolve_block(operator=..., note=...)`` once the fault is repaired; the
-    intent returns to ``pending`` and the next scan searches the marker before creating.
-    This test proves the rerun is safe: the marker search - not the ledger cache - is the
-    authority on what exists, so the repaired attempt creates exactly once.
+    local-only ``reason_detail``).  U05R2-F1 made the restored state match what is
+    known: with no issue number a plain resolve restores ``creating`` (bounded search,
+    then BLOCK - it never creates), while the operator's explicit "I checked, no issue
+    exists, try once more" decision is ``allow_retry=True``, which restores ``pending``.
+    This test uses that explicit retry path and proves it creates exactly once.
     """
     fake = _fake()
     failures = {"remaining": 1}
@@ -858,7 +861,8 @@ def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
     resolved = ledger.resolve_block(
         task["task_id"],
         operator="u06-operator",
-        note="transient GitHub fault repaired",
+        note="transient GitHub fault repaired; no issue exists",
+        allow_retry=True,
     )
     assert resolved.state == "pending"
     assert resolved.reason is None and resolved.reason_detail is None
@@ -866,6 +870,7 @@ def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
     assert len(audit) == 1
     assert audit[0]["operator"] == "u06-operator"
     assert audit[0]["reason"] == "create-failed"
+    assert audit[0]["restored_state"] == "pending"
 
     outcome = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
 
@@ -1246,22 +1251,141 @@ def test_u06_prose_citation_of_another_task_id_never_blocks(ledgers: Any) -> Non
     assert ledger.blocked_intents(TARGET) == []
 
 
-def test_u06_display_text_that_embeds_a_task_id_is_refused() -> None:
-    """The writer must not mint the body that poisons another task's dedup."""
+def test_u06_plain_resolve_restores_creating_and_never_creates(ledgers: Any) -> None:
+    """U05R2-F1: a default resolve must not turn "attempted" into "create again"."""
     fake = _fake()
-    other = _task(event_id="release:3", to_sha=None)
-    task = _task(
-        event_id="release:4",
-        to_sha=None,
-        title=f"Follow-up for {other['task_id']}",
+    failures = {"remaining": 1}
+    response = (500, {"message": "Server Error"})
+
+    def handler(request: Any) -> tuple[int, dict[str, Any]]:
+        if failures["remaining"]:
+            failures["remaining"] -= 1
+            return response
+        return _create_like_github(fake, request)
+
+    _install_issue_create(fake, handler)
+    task = _task()
+    ledger = ledgers()
+    with pytest.raises(BlockedError):
+        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+
+    resolved = ledger.resolve_block(
+        task["task_id"],
+        operator="u06-operator",
+        note="repaired the transient fault; re-read the remote state",
     )
+    assert resolved.state == "creating", "no issue number is known, so creating is the honest state"
 
-    with pytest.raises(ContractError) as caught:
-        _writer(fake).write(task, target=TARGET)
-
-    assert "must not embed a task id" in str(caught.value)
-    assert fake.requests == [], "the policy check runs before any client call"
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    assert caught.value.reason == "create-outcome-unknown"
+    assert _post_issue_count(fake) == 1, "the default resolve path never re-POSTs"
     assert fake.repo(TARGET).issues == []
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+
+
+# --------------------------------------------------------------------------
+# U06R2-F1: malformed / duplicated envelopes are ambiguous, never "absent"
+# --------------------------------------------------------------------------
+def _broken_envelope_body(task: dict[str, Any]) -> str:
+    return f'{ENVELOPE_MARKER}\n```json\n{{"task_id": "{task["task_id"]}"}}\n```\n{ENVELOPE_END_MARKER}\n'
+
+
+def _damaged_envelopes(task: dict[str, Any]) -> dict[str, str]:
+    """The duplicate-prone shapes: multi-marker edits plus truncated marker pairs."""
+    valid = render_issue_body(task)
+    return {
+        "two-valid-envelopes": f"{valid}\n\n{valid}",
+        "broken-plus-valid": f"{_broken_envelope_body(task)}\n\n{valid}",
+        "valid-plus-trailing-start": f"{valid}\n\n{ENVELOPE_MARKER}\n",
+        "end-before-start-around-id": (
+            f"{ENVELOPE_END_MARKER}\n\nstray reference to {task['task_id']}\n\n{ENVELOPE_MARKER}\n"
+        ),
+        "two-starts-one-end": f"{ENVELOPE_MARKER}\n{_broken_envelope_body(task)}",
+        "start-marker-only": f"{ENVELOPE_MARKER}\n\nreference to {task['task_id']}\n",
+        "end-marker-only": f"{task['task_id']}\n\n{ENVELOPE_END_MARKER}\n",
+    }
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "two-valid-envelopes",
+        "broken-plus-valid",
+        "valid-plus-trailing-start",
+        "end-before-start-around-id",
+        "two-starts-one-end",
+        "start-marker-only",
+        "end-marker-only",
+    ],
+)
+def test_u06_damaged_envelopes_block_instead_of_creating_a_duplicate(ledgers: Any, shape: str) -> None:
+    """Every multi-marker shape that carries the id must block, not be read as absent."""
+    fake = _fake()
+    task = _task(event_id="release:31", to_sha=None)
+    fake.repo(TARGET).add_issue(title="damaged body", body=_damaged_envelopes(task)[shape])
+    ledger = ledgers()
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+
+    assert caught.value.task_id == task["task_id"]
+    assert _post_issue_count(fake) == 0, "a damaged envelope must never become a second issue"
+    assert len(fake.repo(TARGET).issues) == 1
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+
+
+# --------------------------------------------------------------------------
+# U06R2-F2: own ids are legitimate display text; foreign ids are neutralised
+# --------------------------------------------------------------------------
+def test_u06_own_task_id_in_display_text_is_accepted() -> None:
+    """A task repeating its own id in a title/requirements is normal, not a violation."""
+    fake = _fake()
+    writer = _writer(fake)
+    task = _task(event_id="release:20", to_sha=None)
+    own = task["task_id"]
+    task["title"] = f"Follow-up on {own}"
+    task["requirements"] = [f"Keep {own} consistent with the tracker"]
+    task["acceptance"] = [f"Confirm {own} is done"]
+
+    record = writer.write(task, target=TARGET)
+
+    assert record.created
+    body = fake.repo(TARGET).issues[0]["body"]
+    assert f"Follow-up on {own}" in body, "the title keeps the own id verbatim"
+    assert f"Keep {own} consistent with the tracker" in body, "requirements keep it verbatim"
+    assert f"Confirm {own} is done" in body, "acceptance keeps it verbatim"
+    assert f"task- {own[len('task-') : -1]}" not in body, "the own id is never neutralised"
+    assert writer.write(task, target=TARGET).adopted, "the payload still round-trips for dedup"
+
+
+def test_u06_foreign_task_id_in_display_text_is_neutralised_and_creates(ledgers: Any) -> None:
+    """Untrusted display text must not refuse the event, nor poison the other task."""
+    fake = _fake()
+    other = _task(event_id="release:21", to_sha=None)
+    task = _task(
+        event_id="release:22",
+        to_sha=None,
+        title=f"See {other['task_id']} for context",
+    )
+    ledger = ledgers()
+    writer = _writer(fake)
+
+    outcome = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
+
+    assert outcome.created == (task["task_id"],), "the stream must proceed"
+    assert _post_issue_count(fake) == 1
+    body = fake.repo(TARGET).issues[0]["body"]
+    assert other["task_id"] not in body, "a foreign id must not survive verbatim"
+    neutralised = "task- " + other["task_id"][len("task-") : -1]
+    assert neutralised in body, "it is neutralised, not dropped"
+    assert len(neutralised) == len(other["task_id"]), "the replacement keeps the length stable"
+    assert set(TASK_ID_TOKEN_RE.findall(body)) == {task["task_id"]}
+    cursor = ledger.get_cursor(TARGET, REF, "releases")
+    assert cursor is not None and cursor.position == 1
+    assert ledger.blocked_intents(TARGET) == []
+    again = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
+    assert again.skipped == (task["task_id"],), "and there is no permanent block"
 
 
 # --------------------------------------------------------------------------
