@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import subprocess
 import time
+import traceback
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from upstream_sync.errors import (
     UpstreamSyncError,
 )
 from upstream_sync.github.api import (
+    MAX_PAGINATION_PAGES,
     STATE_LEDGER_PATH,
     AdvisoryAccessError,
     GitHubClient,
@@ -948,3 +950,95 @@ def test_u02_get_repo_success_path_does_not_sleep() -> None:
     assert info.full_name == "Octo/Example"
     assert sleeps == []
     assert time.monotonic() - started < 5.0
+
+
+# --------------------------------------------------------------------------
+# hardening pinned by review: token scrubbing and the pagination page cap
+# --------------------------------------------------------------------------
+def _assert_token_absent_from_every_channel(exc: UpstreamSyncError) -> None:
+    """The token must not appear in any rendered form of the error, including its traceback."""
+    channels = {
+        "message": exc.message,
+        "detail": exc.detail or "",
+        "str": str(exc),
+        "repr": repr(exc),
+        "to_dict": " ".join(str(value) for value in exc.to_dict().values()),
+        "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+    }
+    for channel, text in channels.items():
+        assert TOKEN not in text, f"token leaked in {channel}: {text!r}"
+    # The placeholder proves scrubbing actually happened rather than the text
+    # merely never containing the token by accident.
+    assert "***" in (exc.detail or ""), f"scrubbed placeholder missing: {exc.detail!r}"
+
+
+def test_u02_token_is_scrubbed_from_every_error_channel() -> None:
+    # (a) A transport that echoes the Authorization header value and a URL query.
+    class EchoingTransport:
+        def request(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> Response:
+            authorization = headers.get("Authorization", "")
+            raise NetworkError(f"transport failed sending {authorization} to {url}?access_token={TOKEN}")
+
+    client = GitHubClient(
+        TOKEN,
+        transport=EchoingTransport(),
+        max_attempts=2,
+        sleep=lambda _delay: None,
+        rand=lambda: 1.0,
+    )
+    with pytest.raises(NetworkError) as excinfo:
+        client.get_repo("Octo/Example")
+    _assert_token_absent_from_every_channel(excinfo.value)
+
+    # (b) A server that echoes the Authorization header in a 429 body.
+    fake = FakeGitHub()
+
+    def rate_limit_echo(request: Any) -> tuple[int, Any]:
+        return (429, {"message": f"bad credentials: {request.header('Authorization')}"})
+
+    fake.route("GET", "/repos/Octo/Example", rate_limit_echo)
+    client = _client(fake, max_attempts=3)
+    with pytest.raises(NetworkError) as excinfo:
+        client.get_repo("Octo/Example")
+    _assert_token_absent_from_every_channel(excinfo.value)
+
+    # (c) A server that echoes it in a body the client cannot parse as an object.
+    fake = FakeGitHub()
+
+    def body_echo(request: Any) -> Response:
+        return Response(
+            status=200,
+            headers={},
+            payload=None,
+            text=f"this is not JSON; observed header {request.header('Authorization')}",
+        )
+
+    fake.route("GET", "/repos/Octo/Example", body_echo)
+    client = _client(fake)
+    with pytest.raises(NetworkError) as excinfo:
+        client.get_repo("Octo/Example")
+    _assert_token_absent_from_every_channel(excinfo.value)
+
+
+def test_u02_pagination_stops_at_page_cap() -> None:
+    # Every page advertises a brand-new next URL, so loop detection can never
+    # fire; only the hard page cap prevents an unbounded walk.
+    fake = FakeGitHub()
+
+    def endless_pages(request: Any) -> Response:
+        page = int(request.param("page") or "1")
+        next_url = f"{fake.base_url}/repos/Octo/Example/releases?page={page + 1}"
+        return Response(
+            status=200,
+            headers={"Link": f'<{next_url}>; rel="next"'},
+            payload=[],
+        )
+
+    fake.route("GET", "/repos/Octo/Example/releases", endless_pages)
+    client = _client(fake)
+
+    with pytest.raises(NetworkError, match="did not terminate") as excinfo:
+        list(client.iter_releases("Octo/Example"))
+
+    assert len(fake.requests) == MAX_PAGINATION_PAGES
+    assert excinfo.value.message.endswith("pagination did not terminate")

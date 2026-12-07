@@ -640,11 +640,31 @@ class GitHubClient:
 
     # -- request plumbing -------------------------------------------------
     def _scrub(self, text: str) -> str:
-        """Defence in depth: no error string may ever contain the token."""
+        """Defence in depth: no error string may ever contain the token.
+
+        Applied to messages, details and chained causes, so even a transport that
+        echoes request headers or a URL back in an exception cannot leak the
+        token through ``str(exc)`` or a formatted traceback.
+        """
         token = self._token
         if token and token in text:
             return text.replace(token, "***")
         return text
+
+    def _sanitised_cause(self, exc: BaseException) -> BaseException:
+        """Return a scrubbed stand-in for ``exc`` to use as an exception cause.
+
+        The original exception object is still the implicit ``__context__``, but
+        ``raise ... from sanitised`` suppresses it in formatted tracebacks, so a
+        credential echo in the transport layer never reaches a log.
+        """
+        if isinstance(exc, NetworkError):
+            detail = exc.detail
+            return NetworkError(
+                self._scrub(exc.message),
+                detail=None if detail is None else self._scrub(detail),
+            )
+        return type(exc)(self._scrub(str(exc)))
 
     def _require_token(self, action: str) -> None:
         if self._token is None:
@@ -712,7 +732,7 @@ class GitHubClient:
                 response = self._transport.request(method, url, request_headers, body)
             except NetworkError as exc:
                 if attempt >= attempts:
-                    raise self._exhausted(method, url, attempt, cause=exc) from exc
+                    raise self._exhausted(method, url, attempt, cause=exc) from self._sanitised_cause(exc)
                 self._sleep(self._backoff_delay(attempt))
                 continue
             except (TimeoutError, OSError) as exc:
@@ -722,7 +742,7 @@ class GitHubClient:
                             f"GitHub request failed after {attempt} attempt(s): {method} {self._path_of(url)}"
                         ),
                         detail=self._scrub(f"{type(exc).__name__}: {exc}"),
-                    ) from exc
+                    ) from self._sanitised_cause(exc)
                 self._sleep(self._backoff_delay(attempt))
                 continue
             if is_retryable_response(response):
