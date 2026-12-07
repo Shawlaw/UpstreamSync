@@ -37,27 +37,34 @@ Point events have a derived identity anchor
     ``task_id`` every time the ref moved, and repeated scans would duplicate
     issues (U04 review F1).  taskgen therefore derives a synthetic 40-hex anchor
     from the canonical event id (``point_event_anchor``) and uses it as
-    ``to_sha``: the identity becomes a pure function of the event payload.  The
-    anchor is *not* a commit and must never be resolved or fetched; the
-    human-readable display link points at the release list, the advisory page or
-    the reset commit instead.  A caller-supplied anchor is rejected by
-    :func:`build_task` so two identities for one event are impossible.
+    ``to_sha``: the identity becomes a pure function of the event payload.  This
+    is an implementation detail, not a contract change: the schema only requires
+    a 40-hex ``to_sha`` and a point event has no commit range.  The anchor is
+    *not* a commit and must never be resolved or fetched; the human-readable
+    display link points at the release list, the advisory page or the reset
+    commit instead.  A caller-supplied anchor is rejected by :func:`build_task`
+    so two identities for one event are impossible.
 
-Release event keys carry their immutability discriminator
-    ``release:<id>@<immutable instant>`` mirrors the security convention
-    ``security:<GHSA>@<updated_at>``: an edited release is a new event, an
-    unchanged release keeps one identity.  ``history.plan_events`` records only
-    the raw release id, so :func:`task_from_fragment` requires the timestamp as
-    its ``event_discriminator`` argument.
+Release event keys stay the frozen ``release:<id>``
+    PROTOCOL.md v1 §幂等键 defines the release event key as the *release ID*, and
+    the contract is shared with other consumers, so taskgen does not append a
+    timestamp: ``release:<id>`` is canonical again (U04 review round 2 ruling)
+    and an ``@<instant>`` suffix is rejected, exactly like the raw form emitted
+    by ``history.plan_events``.  Re-observing an *edited* release therefore keeps
+    the same ``task_id``; the ledger then sees "same id, different payload
+    digest" and must BLOCK per PROTOCOL §幂等键 ("相同 ID 内容不一致则
+    BLOCKED").  That is the sanctioned behaviour — no second identity is
+    invented for the edit.
 
 Display links are derived, never supplied
     The only URLs this module emits are built on the fixed
-    ``https://github.com`` host from validated fields: a compare link for a
-    commit range, ``/releases`` for a release, the advisory page for a GHSA and
-    ``/commit/<sha>`` for a history reset.  A caller may pass ``compare_url`` in
-    an ``upstream`` mapping, but only when it is byte-identical to the derived
-    value: the field is display-only, never a fetch target (PROTOCOL.md:
-    比较链接仅展示).
+    ``https://github.com`` host from validated fields.  The schema field is
+    named ``compare_url``, but for a point event there is nothing to compare: it
+    holds a display link to the release list, the advisory page or the reset
+    commit, and only a commit range gets an actual compare URL.  A caller may
+    pass ``compare_url`` in an ``upstream`` mapping, but only when it is
+    byte-identical to the derived value: the field is display-only, never a
+    fetch target (PROTOCOL.md: 比较链接仅展示).
 
 The parser is a strict, total inverse of the renderer
     ``parse_issue_body`` enforces the 64 KiB limit, exactly one envelope, a
@@ -71,11 +78,13 @@ The parser is a strict, total inverse of the renderer
 Maintainer identity cannot be verified from the payload
     The contract schema has no field for the maintainer key, so a body can never
     prove its own maintainer ``task_id``.  ``parse_issue_body`` therefore
-    requires a trusted ``maintainer_key`` for maintainer payloads (or a trusted
-    ``expected_task_id`` from the ledger/issue record) and fails closed
-    otherwise; ``contracts.verify_task_identity`` refuses unverifiable
-    maintainer ids too (U04 review F2).  ``render_issue_body`` and the JSONL
-    helpers take the same trusted inputs.
+    requires a trusted ``maintainer_key`` for maintainer payloads and fails
+    closed otherwise; ``contracts.verify_task_identity`` refuses unverifiable
+    maintainer ids too (U04 review F2).  ``expected_task_id`` is only an
+    *additional* pin for the id, never a substitute for the key: an id equality
+    does not bind source or type, so accepting it alone would let a maintainer
+    envelope claim an upstream id (review round 2, R2-F2).  ``render_issue_body``
+    and the JSONL helpers take the same trusted key.
 
 ``expected_repository`` mismatch is a :class:`~upstream_sync.errors.ContractError`
     The body parsed fine but describes a different target, so it is not the
@@ -214,9 +223,8 @@ _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _TASK_ID_RE = re.compile(r"task-[0-9a-f]{64}")
 _INSTANT_TEXT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
-_INSTANT_RE = re.compile(_INSTANT_TEXT)
-#: ``<release id>@<immutable instant>`` (U04 review F1).
-_RELEASE_KEY_RE = re.compile(r"[0-9]+@" + _INSTANT_TEXT)
+#: ``<release id>`` (PROTOCOL.md §幂等键: the event key is the release ID).
+_RELEASE_ID_RE = re.compile(r"[0-9]+")
 #: ``<GHSA>-xxxx-xxxx-xxxx@<ISO-8601 UTC instant>`` (PROTOCOL.md §幂等键).
 _SECURITY_KEY_RE = re.compile(r"GHSA-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4}@" + _INSTANT_TEXT)
 _REF_PREFIXES = ("refs/heads/", "refs/tags/")
@@ -362,16 +370,6 @@ def _check_sha_optional(value: object, field: str) -> str | None:
     if value is None:
         return None
     return _check_sha(value, field)
-
-
-def _check_instant(value: object, field: str) -> str:
-    """Require the one ISO-8601 UTC shape GitHub emits for timestamps."""
-    if not isinstance(value, str) or _INSTANT_RE.fullmatch(value) is None:
-        raise ContractError(
-            f"{field} must be a canonical ISO-8601 UTC instant",
-            detail=f"got {_describe(value)}; expected YYYY-MM-DDTHH:MM:SSZ",
-        )
-    return value
 
 
 def _check_ref(value: object, field: str) -> str:
@@ -526,13 +524,13 @@ def _check_event_id(value: object, field: str = "upstream.event_id") -> tuple[st
             )
         return kind, key
     if kind == RELEASE_KIND:
-        if _RELEASE_KEY_RE.fullmatch(key) is None:
+        if _RELEASE_ID_RE.fullmatch(key) is None:
             raise ContractError(
-                f"{field} must be 'release:<release id>@<immutable instant>'",
+                f"{field} must be 'release:<release id>'",
                 detail=(
-                    f"got {_describe(value)}; a release event key carries the release id and the "
-                    "timestamp that makes the event immutable "
-                    "(for example release:123@2024-01-01T00:00:00Z)"
+                    f"got {_describe(value)}; PROTOCOL.md v1 defines the release event key as the "
+                    "release ID and history.plan_events emits that raw form, so a timestamp suffix "
+                    "is not part of the frozen contract"
                 ),
             )
         return kind, key
@@ -890,27 +888,6 @@ def _check_payload_size(payload: Mapping[str, Any]) -> None:
         )
 
 
-def _pinned_maintainer_identity(
-    payload: Mapping[str, Any],
-    maintainer_key: str | None,
-    expected_task_id: str | None,
-) -> bool:
-    """Whether a maintainer id is pinned to a trusted ledger value.
-
-    A maintainer id cannot be recomputed from the payload (the schema has no
-    field for the key).  It can still be verified against a trusted value: the
-    ledger/issue record knows both the id and the key.  With ``maintainer_key``
-    the authority recomputes it; with only ``expected_task_id`` the payload id
-    must equal that pinned value and no computation is needed.
-    """
-    return (
-        maintainer_key is None
-        and expected_task_id is not None
-        and payload.get("source") == SOURCE_MAINTAINER
-        and payload.get("task_id") == expected_task_id
-    )
-
-
 def _validate_task(
     payload: object,
     *,
@@ -922,14 +899,19 @@ def _validate_task(
     """Validate shape, identity and policy; return the canonical-order payload.
 
     The order is: trusted arguments, string policy, schema version, schema,
-    identity (or a pinned ledger id), semantic coherence, display policy,
-    expected target, size.  Each failure names the offending field.
+    identity, expected-id pin, semantic coherence, display policy, expected
+    target, size.  Each failure names the offending field.
 
     ``expected_repository``, ``maintainer_key`` and ``expected_task_id`` are the
     explicit *trusted* inputs.  They are optional only because a caller that
     does not ask for that check has already made the matching trust decision
-    (for example build_task just computed the id); a maintainer payload always
-    fails closed unless one of ``maintainer_key``/``expected_task_id`` pins it.
+    (for example build_task just computed the id).
+
+    A maintainer payload is *always* verified through ``maintainer_key`` — the
+    only input the authority can recompute the id from.  ``expected_task_id`` is
+    an additional pin for the id and never a substitute: id equality alone does
+    not bind source or type, so accepting it as the only input would let a
+    maintainer envelope claim an upstream id (U04 review round 2, R2-F2).
     """
     if expected_repository is not None:
         _check_repository(expected_repository, "expected_repository")
@@ -959,11 +941,10 @@ def _validate_task(
             "task_id does not match the expected ledger id",
             detail=(f"claimed {_describe(converted['task_id'])}, expected {_describe(expected_task_id)}"),
         )
-    if not _pinned_maintainer_identity(converted, maintainer_key, expected_task_id):
-        try:
-            verify_task_identity(converted, maintainer_key=maintainer_key)
-        except ContractError as exc:
-            raise _redacted_error(exc) from exc
+    try:
+        verify_task_identity(converted, maintainer_key=maintainer_key)
+    except ContractError as exc:
+        raise _redacted_error(exc) from exc
     ordered = _ordered_task(converted)
     _check_task_semantics(ordered)
     _check_text_policy(ordered)
@@ -1180,7 +1161,6 @@ def task_from_fragment(
     priority_hint: str | None = None,
     classification: Classification | None = None,
     severity: str | None = None,
-    event_discriminator: str | None = None,
 ) -> dict[str, Any]:
     """Build a task from one ``history.RangeFragment`` (U03) event.
 
@@ -1190,12 +1170,11 @@ def task_from_fragment(
     one identity regardless of how the ref moved (U04 review F1).  Event
     fragments must not carry commits or a baseline.
 
-    ``history.plan_events`` records only the raw release id, and a release event
-    key must carry its immutability discriminator (``release:<id>@<instant>``,
-    mirroring ``security:<GHSA>@<updated_at>``).  Pass the release's immutable
-    timestamp as ``event_discriminator`` (for example ``ReleaseInfo.published_at``
-    or the API's ``updated_at``); a security fragment from U03 already embeds its
-    timestamp, and supplying the argument again is refused rather than guessed.
+    The event key is used exactly as ``history.plan_events`` records it:
+    ``release:<release id>`` and ``security:<GHSA>@<updated_at>``.  PROTOCOL.md
+    v1 defines those shapes, so no discriminator is appended or required
+    (U04 review round 2 ruling); a release fragment carrying an extra suffix is
+    rejected by the canonical event-id check.
 
     ``priority_hint`` defaults to :func:`priority_hint` for the event kind; pass
     ``classification`` (from ``history.classify_paths``) to let path hints nudge
@@ -1207,8 +1186,6 @@ def task_from_fragment(
     commits: tuple[str, ...] = ()
     to_sha: str | None = None
     if kind == COMMIT_RANGE_KIND:
-        if event_discriminator is not None:
-            raise ConfigError("event_discriminator only applies to release/security fragments")
         commits = tuple(fragment.commits)
         if not commits:
             raise ContractError(
@@ -1236,25 +1213,7 @@ def task_from_fragment(
             )
         if fragment.event_key is None:
             raise ConfigError(f"{kind} fragment has no event_key")
-        event_key = fragment.event_key
-        if "@" in event_key:
-            if event_discriminator is not None:
-                raise ConfigError(
-                    f"{kind} fragment already carries its immutable timestamp",
-                    detail="do not pass event_discriminator as well",
-                )
-        else:
-            if event_discriminator is None:
-                raise ContractError(
-                    f"{kind} event needs its immutable timestamp",
-                    detail=(
-                        "history.plan_events records only the raw id; pass event_discriminator="
-                        "the event's updated_at/published_at (canonical ISO-8601 UTC) so the "
-                        "event key is stable and cannot be confused with an edited event"
-                    ),
-                )
-            event_key = f"{event_key}@{_check_instant(event_discriminator, 'event_discriminator')}"
-        event_id = f"{kind}:{event_key}"
+        event_id = f"{kind}:{fragment.event_key}"
         from_sha = None
         task_type = EVENT_TASK_TYPE[kind]
     else:
@@ -1547,10 +1506,11 @@ def parse_issue_body(
     executed, evaluated or treated as an instruction.
 
     Trusted inputs are explicit: ``expected_repository`` enforces the target
-    allowlist, ``expected_task_id`` pins the id to the ledger/issue record, and
-    ``maintainer_key`` lets the authority verify a maintainer task.  A maintainer
-    payload without either trusted id input fails closed, because its id cannot
-    be recomputed from the body.
+    allowlist, ``expected_task_id`` is an *additional* pin to the ledger/issue
+    record, and ``maintainer_key`` is what lets the authority verify a
+    maintainer task.  A maintainer payload without ``maintainer_key`` fails
+    closed even when ``expected_task_id`` matches: id equality alone does not
+    bind source or type (U04 review round 2, R2-F2).
     """
     raw = _body_bytes(text, what="issue body")
     if len(raw) > MAX_ISSUE_BODY_BYTES:

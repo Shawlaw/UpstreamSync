@@ -14,12 +14,17 @@ Acceptance evidence from the U04 review round:
   :func:`test_u04_point_event_identity_is_stable_across_ref_moves`,
   :func:`test_u04_history_reset_identity_is_stable_across_observations`,
   :func:`test_u04_distinct_point_events_never_collide`;
-* maintainer identity needs a trusted input (F2):
+* maintainer identity needs a trusted input (F2/R2-F2):
   :func:`test_u04_parse_rejects_maintainer_identity_without_trusted_key`,
+  :func:`test_u04_parse_rejects_expected_task_id_launder_for_maintainer`,
   :func:`test_u04_parse_rejects_upstream_fixture_id_laundered_as_maintainer`;
+* the frozen release event key stays the release ID (round 2 ruling):
+  :func:`test_u04_release_event_key_is_the_frozen_release_id`,
+  :func:`test_u04_reobserved_release_keeps_one_identity`;
 * hostile decoder input stays inside the taxonomy (F3/F5):
   :func:`test_u04_parse_rejects_deeply_nested_json`,
-  :func:`test_u04_parse_rejects_a_lone_surrogate`;
+  :func:`test_u04_parse_rejects_a_lone_surrogate`,
+  :func:`test_u04_json_nesting_boundary_is_pinned`;
 * no secret is echoed by any error (F4):
   :func:`test_u04_parse_does_not_echo_credentials_from_any_field`;
 * whitespace-only JSONL is an error (F6):
@@ -56,7 +61,7 @@ TO_SHA = "b" * 40
 OTHER_SHA = "c" * 40
 RELEASE_ID = "12345"
 RELEASE_INSTANT = "2024-01-02T03:04:05Z"
-RELEASE_EVENT_ID = f"release:{RELEASE_ID}@{RELEASE_INSTANT}"
+RELEASE_EVENT_ID = f"release:{RELEASE_ID}"
 GHSA = "GHSA-aaaa-bbbb-cccc"
 SECURITY_INSTANT = "2024-01-02T03:04:05Z"
 SECURITY_EVENT_ID = f"security:{GHSA}@{SECURITY_INSTANT}"
@@ -323,7 +328,7 @@ def test_u04_task_id_is_the_contract_hash_of_the_split_event_id() -> None:
     ("event_id", "expected_kind", "expected_key"),
     [
         ("commit-range:range", "commit-range", "range"),
-        (RELEASE_EVENT_ID, "release", f"{RELEASE_ID}@{RELEASE_INSTANT}"),
+        (RELEASE_EVENT_ID, "release", RELEASE_ID),
         (SECURITY_EVENT_ID, "security", f"{GHSA}@{SECURITY_INSTANT}"),
         (f"history-reset:{TO_SHA}", "history-reset", TO_SHA),
     ],
@@ -402,22 +407,12 @@ def test_u04_point_event_identity_is_stable_across_ref_moves() -> None:
         "requirements": ["Check whether it applies"],
         "acceptance": ["Record the assessment"],
     }
-    first = taskgen.task_from_fragment(
-        _point_fragment("release", RELEASE_ID, head_sha="0" * 40),
-        event_discriminator=RELEASE_INSTANT,
-        **base,
-    )
-    second = taskgen.task_from_fragment(
-        _point_fragment("release", RELEASE_ID, head_sha=OTHER_SHA),
-        event_discriminator=RELEASE_INSTANT,
-        **base,
-    )
+    first = taskgen.task_from_fragment(_point_fragment("release", RELEASE_ID, head_sha="0" * 40), **base)
+    second = taskgen.task_from_fragment(_point_fragment("release", RELEASE_ID, head_sha=OTHER_SHA), **base)
     assert first == second
     assert first["task_id"] == second["task_id"]
     assert first["upstream"]["event_id"] == RELEASE_EVENT_ID
-    assert first["upstream"]["to_sha"] == taskgen.point_event_anchor(
-        "release", f"{RELEASE_ID}@{RELEASE_INSTANT}"
-    )
+    assert first["upstream"]["to_sha"] == taskgen.point_event_anchor("release", RELEASE_ID)
     contracts.verify_task_identity(first)
 
     advisory_first = taskgen.task_from_fragment(
@@ -463,17 +458,8 @@ def test_u04_distinct_point_events_never_collide() -> None:
         "requirements": ["Check whether it applies"],
         "acceptance": ["Record the assessment"],
     }
-    release_one = taskgen.task_from_fragment(
-        _point_fragment("release", "1"), event_discriminator=RELEASE_INSTANT, **base
-    )
-    release_two = taskgen.task_from_fragment(
-        _point_fragment("release", "2"), event_discriminator=RELEASE_INSTANT, **base
-    )
-    release_edited = taskgen.task_from_fragment(
-        _point_fragment("release", "1"),
-        event_discriminator="2024-02-02T00:00:00Z",
-        **base,
-    )
+    release_one = taskgen.task_from_fragment(_point_fragment("release", "1"), **base)
+    release_two = taskgen.task_from_fragment(_point_fragment("release", "2"), **base)
     advisory_one = taskgen.task_from_fragment(
         _point_fragment("security", f"GHSA-aaaa-bbbb-cccc@{SECURITY_INSTANT}"), **base
     )
@@ -484,20 +470,37 @@ def test_u04_distinct_point_events_never_collide() -> None:
     reset_two = taskgen.task_from_anomaly(_anomaly("force-push", current_sha=OTHER_SHA), **base)
     ids = {
         task["task_id"]
-        for task in (
-            release_one,
-            release_two,
-            release_edited,
-            advisory_one,
-            advisory_two,
-            reset_one,
-            reset_two,
-        )
+        for task in (release_one, release_two, advisory_one, advisory_two, reset_one, reset_two)
     }
-    assert len(ids) == 7
+    assert len(ids) == 6
 
 
-def test_u04_release_event_key_carries_immutability_discriminator() -> None:
+def test_u04_reobserved_release_keeps_one_identity() -> None:
+    """An edited release keeps its id; the ledger BLOCKs on the digest mismatch."""
+    base: dict[str, Any] = {
+        "target_repo": TARGET_REPO,
+        "repository": UPSTREAM_REPO,
+        "ref": REF,
+        "requirements": ["Check the changelog"],
+        "acceptance": ["Record the assessment"],
+    }
+    first = taskgen.task_from_fragment(
+        _point_fragment("release", RELEASE_ID, head_sha=FROM_SHA),
+        title="Port release 12345",
+        **base,
+    )
+    second = taskgen.task_from_fragment(
+        _point_fragment("release", RELEASE_ID, head_sha=OTHER_SHA),
+        title="Port release 12345 (notes edited)",
+        **base,
+    )
+    assert first["upstream"]["event_id"] == second["upstream"]["event_id"] == RELEASE_EVENT_ID
+    assert first["task_id"] == second["task_id"]
+    # Same identity, different bytes: PROTOCOL.md §幂等键 says the ledger BLOCKs.
+    assert contracts.dumps_canonical(first) != contracts.dumps_canonical(second)
+
+
+def test_u04_release_event_key_is_the_frozen_release_id() -> None:
     base: dict[str, Any] = {
         "target_repo": TARGET_REPO,
         "repository": UPSTREAM_REPO,
@@ -506,28 +509,20 @@ def test_u04_release_event_key_carries_immutability_discriminator() -> None:
         "requirements": ["Check the changelog"],
         "acceptance": ["Record the assessment"],
     }
-    with pytest.raises(ContractError, match="immutable timestamp"):
-        taskgen.task_from_fragment(_point_fragment("release", "12345"), **base)
-    with pytest.raises(ContractError, match="ISO-8601"):
-        taskgen.task_from_fragment(
-            _point_fragment("release", "12345"),
-            event_discriminator="yesterday",
-            **base,
+    # The raw form emitted by history.plan_events is canonical and needs nothing else.
+    bare = taskgen.task_from_fragment(_point_fragment("release", RELEASE_ID), **base)
+    assert bare["upstream"]["event_id"] == f"release:{RELEASE_ID}"
+    assert bare["upstream"]["to_sha"] == taskgen.point_event_anchor("release", RELEASE_ID)
+    assert bare["priority_hint"] == "P2"
+    contracts.verify_task_identity(bare)
+    # A timestamp suffix is not part of the frozen contract and is rejected.
+    with pytest.raises(ContractError, match="release:<release id>"):
+        taskgen.task_from_fragment(_point_fragment("release", f"{RELEASE_ID}@{RELEASE_INSTANT}"), **base)
+    with pytest.raises(ContractError, match="release:<release id>"):
+        _build(
+            type="upstream.port",
+            upstream=_event(event_id=f"release:{RELEASE_ID}@{RELEASE_INSTANT}", from_sha=None),
         )
-    # U03 already embeds the security timestamp; supplying it again is ambiguous.
-    with pytest.raises(ConfigError, match="already carries"):
-        taskgen.task_from_fragment(
-            _point_fragment("security", SECURITY_EVENT_ID),
-            event_discriminator=SECURITY_INSTANT,
-            **base,
-        )
-    enriched = taskgen.task_from_fragment(
-        _point_fragment("release", "12345"),
-        event_discriminator=RELEASE_INSTANT,
-        **base,
-    )
-    assert enriched["upstream"]["event_id"] == RELEASE_EVENT_ID
-    assert enriched["priority_hint"] == "P2"
 
 
 def test_u04_build_rejects_a_caller_supplied_point_event_anchor() -> None:
@@ -795,14 +790,39 @@ def test_u04_parse_rejects_maintainer_identity_with_wrong_key() -> None:
         taskgen.parse_issue_body(body, maintainer_key="issue:124")
 
 
-def test_u04_parse_accepts_maintainer_id_pinned_to_expected_task_id() -> None:
-    """The ledger's own id is a trusted pin when no key is available."""
+def test_u04_parse_requires_maintainer_key_even_with_expected_task_id() -> None:
+    """A matching expected id is only an extra pin, never a substitute for the key."""
     task = _build_maintainer()
     body = taskgen.render_issue_body(task, maintainer_key="issue:123")
-    parsed = taskgen.parse_issue_body(body, expected_task_id=task["task_id"])
-    assert parsed == task
+    with pytest.raises(ContractError, match="cannot be verified from the payload alone"):
+        taskgen.parse_issue_body(body, expected_task_id=task["task_id"])
+    assert (
+        taskgen.parse_issue_body(body, maintainer_key="issue:123", expected_task_id=task["task_id"]) == task
+    )
     with pytest.raises(ContractError, match="does not match the expected ledger id"):
-        taskgen.parse_issue_body(body, expected_task_id="task-" + "0" * 64)
+        taskgen.parse_issue_body(body, maintainer_key="issue:123", expected_task_id="task-" + "0" * 64)
+
+
+def test_u04_parse_rejects_expected_task_id_launder_for_maintainer() -> None:
+    """R2-F2: passing the frozen upstream id as expected_task_id must not bypass verification."""
+    fixture_id = _fixture()["task_id"]
+    payload: dict[str, Any] = {
+        "schema_version": "1.0.0",
+        "task_id": fixture_id,
+        "source": "maintainer",
+        "type": "feature",
+        "repository": TARGET_REPO,
+        "priority_hint": "P3",
+        "title": "Manual request",
+        "requirements": ["Do the thing"],
+        "acceptance": ["It is done"],
+    }
+    body = _envelope(payload)
+    with pytest.raises(ContractError, match="cannot be verified from the payload alone") as excinfo:
+        taskgen.parse_issue_body(body, expected_task_id=fixture_id)
+    assert excinfo.value.exit_code == 3
+    with pytest.raises(ContractError, match="does not match its maintainer identity"):
+        taskgen.parse_issue_body(body, maintainer_key="issue:42", expected_task_id=fixture_id)
 
 
 def test_u04_parse_rejects_upstream_fixture_id_laundered_as_maintainer() -> None:
@@ -823,6 +843,8 @@ def test_u04_parse_rejects_upstream_fixture_id_laundered_as_maintainer() -> None
         taskgen.parse_issue_body(body)
     with pytest.raises(ContractError, match="does not match its maintainer identity"):
         taskgen.parse_issue_body(body, maintainer_key="issue:42")
+    with pytest.raises(ContractError, match="cannot be verified from the payload alone"):
+        taskgen.parse_issue_body(body, expected_task_id=fixture_id)
     with pytest.raises(ContractError, match="does not match the expected ledger id"):
         taskgen.parse_issue_body(body, expected_task_id="task-" + "0" * 64)
 
@@ -1066,6 +1088,28 @@ def test_u04_json_decode_recursion_error_is_a_contract_error(monkeypatch: pytest
     with pytest.raises(ContractError, match="could not be decoded safely") as excinfo:
         taskgen.parse_issue_body(_envelope(_raw_payload()))
     assert excinfo.value.exit_code == 3
+
+
+def test_u04_json_nesting_boundary_is_pinned() -> None:
+    """Pin the numeric limit, not just the scanner: root + 63 passes, + 64 fails."""
+    assert taskgen.MAX_JSON_NESTING == 64
+    at_limit = "[" * 64 + "]" * 64  # the root opening bracket is level 1
+    one_over = "[" * 65 + "]" * 65
+    # The scanner accepts exactly the limit and refuses one level more.
+    taskgen._check_json_nesting(at_limit)
+    with pytest.raises(ContractError, match="nests too deeply"):
+        taskgen._check_json_nesting(one_over)
+    # End to end: at the limit the document reaches the decoder and the schema
+    # rejects it for its shape; one level over is refused before the decoder.
+    with pytest.raises(ContractError, match="not a JSON object"):
+        taskgen.parse_issue_body(_envelope(at_limit))
+    with pytest.raises(ContractError, match="nests too deeply"):
+        taskgen.parse_issue_body(_envelope(one_over))
+    # Same boundary for a nested object with a root object.
+    nested_object_at_limit = '{"a":' * 63 + "{}" + "}" * 63
+    taskgen._check_json_nesting(nested_object_at_limit)
+    with pytest.raises(ContractError, match="nests too deeply"):
+        taskgen._check_json_nesting('{"a":' * 64 + "{}" + "}" * 64)
 
 
 # --------------------------------------------------------------------------
@@ -1516,7 +1560,6 @@ def test_u04_task_from_fragment_security_event() -> None:
 
 
 def test_u04_task_from_fragment_rejects_event_fragments_with_commits() -> None:
-    release = _point_fragment("release", RELEASE_ID)
     release = RangeFragment(
         base_sha=None,
         head_sha=TO_SHA,
@@ -1535,7 +1578,6 @@ def test_u04_task_from_fragment_rejects_event_fragments_with_commits() -> None:
             title="Port the release",
             requirements=["Assess it"],
             acceptance=["Record it"],
-            event_discriminator=RELEASE_INSTANT,
         )
 
 
@@ -1558,7 +1600,6 @@ def test_u04_task_from_fragment_rejects_event_fragments_with_a_baseline() -> Non
             title="Port the release",
             requirements=["Assess it"],
             acceptance=["Record it"],
-            event_discriminator=RELEASE_INSTANT,
         )
 
 
@@ -1583,12 +1624,9 @@ def test_u04_task_from_fragment_release_with_overlap_relation_builds() -> None:
         title="Port the release",
         requirements=["Assess the release"],
         acceptance=["Record the disposition"],
-        event_discriminator=RELEASE_INSTANT,
     )
     assert task["upstream"]["event_id"] == RELEASE_EVENT_ID
-    assert task["upstream"]["to_sha"] == taskgen.point_event_anchor(
-        "release", f"{RELEASE_ID}@{RELEASE_INSTANT}"
-    )
+    assert task["upstream"]["to_sha"] == taskgen.point_event_anchor("release", RELEASE_ID)
     contracts.validate(task, "task")
     contracts.verify_task_identity(task)
 
