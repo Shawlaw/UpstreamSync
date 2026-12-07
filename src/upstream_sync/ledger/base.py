@@ -1,0 +1,1123 @@
+"""The storage-agnostic ``Ledger`` protocol and the ordered scan protocol driver (task U05).
+
+This module is the boundary the rest of the system talks to.  It defines
+
+* :class:`Ledger` — the protocol both backends implement (cursor get/put, intent lifecycle,
+  disposition records, writer leases, monotonic revision);
+* :class:`WriterLeaseHandle` — the eager, fail-fast single-writer lease handle;
+* :class:`ScanDriver` — the ordered state machine
+  ``begin_scan -> plan -> intent -> create -> verify -> commit_cursor -> record`` with one
+  separately callable method per durable step, so a test (or a reviewer) can kill the process
+  exactly between two steps and observe the recovery rule.
+
+Recovery table (the one thing this task exists for)
+--------------------------------------------------
+Ordering invariant from ``docs/architecture.md`` §``ledger/``::
+
+    intent(pending) -> create issue -> verify the body contains the exact task_id -> commit cursor
+
+Each row below is a kill point and the *only* legal action the next run may take.  "Marker"
+means an issue (open **or closed**) whose body contains the exact ``task_id``; the ledger is a
+cache of what we attempted, the marker search is the authority on what exists.
+
+============================  ==============================================================
+durable intent state          next-run behaviour
+============================  ==============================================================
+absent / ``pending``          no create can have come from this ledger, so search the marker
+                              once and otherwise **create**.  This is the safe resume path.
+``creating``                  a create *may* have been sent.  Search the marker with bounded
+                              eventual-consistency retries.  Found -> adopt.  Not found ->
+                              ``abandon_intent`` (durable BLOCKED) and raise
+                              :class:`BlockedError`.  Never re-create.
+``created``                   we know the issue number: read it back with bounded retries,
+                              then fall back to the marker search.  Found -> verify + commit.
+                              Not found -> BLOCKED.
+``verified``                  the body already matched: re-commit the cursor (idempotent, no
+                              revision bump when unchanged) and write the missing record.
+                              Never create, never re-verify with a different body digest.
+``abandoned``                 terminal BLOCKED: the scan refuses to touch that stream until a
+                              human resolves it.  No cursor advance, no retry loop.
+============================  ==============================================================
+
+Why ``creating`` is a separate state
+    "崩溃重跑查 existing marker，不能盲重发" and "若 create response 丢失且无法确认，BLOCKED
+    不重试到重复" (``DESIGN.md`` §状态与幂等).  A single ``pending`` state cannot distinguish
+    "died before the POST" from "died after the POST", and guessing wrong duplicates an issue.
+    Writing ``creating`` *before* the network call is what makes the two cases distinguishable,
+    at the cost of one extra durable write per event.
+
+A create failure is never retried
+    When the create callback raises, the driver performs a bounded marker search and then
+    either adopts what the remote side actually created or fails closed.  It never calls
+    ``create`` twice for the same task id, so "retry" can only ever mean "read back".
+    A failure of the *lookup* itself (network flake) propagates instead of blocking: nothing
+    was created, the intent stays ``creating``, and the next run re-enters this table.
+
+Executor mode is enforced in two places
+    The driver refuses to be constructed against a ledger configured for the other mode
+    (:class:`~upstream_sync.ledger.records.ExecutorModeError`), and each backend refuses a
+    store that was created for the other mode.  ``local`` and ``cloud`` therefore cannot
+    consume the same queue even if a caller wires them up wrongly (``DESIGN.md`` §状态与幂等:
+    local/cloud mode 二选一).
+
+Everything is injectable
+    ``clock``/``sleep`` live on the ledger (``Ledger.now``) and the driver (``sleep`` plus the
+    retry bounds), so a test can prove expiry, eventual consistency and retry bounds without
+    waiting or flaking.
+"""
+
+from __future__ import annotations
+
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from ..errors import ContractError
+from .records import (
+    DEFAULT_LEASE_SECONDS,
+    SCAN_SCOPE,
+    BlockedError,
+    Cursor,
+    ExecutorModeError,
+    Intent,
+    IntentStateError,
+    Record,
+    WriterLease,
+    digest_text,
+    payload_digest,
+    repo_scope,
+    utc_now,
+    validate_disposition,
+    validate_event_id,
+    validate_mode,
+    validate_owner,
+    validate_ref,
+    validate_repo,
+    validate_sha,
+    validate_stream,
+    validate_task_id,
+)
+
+#: Default number of read-back attempts used to ride out GitHub's eventual consistency.
+DEFAULT_VERIFY_ATTEMPTS = 4
+#: Default number of marker-search attempts after an ambiguous create.
+DEFAULT_LOOKUP_ATTEMPTS = 4
+#: Default delay between those attempts, in seconds (injectable; tests pass 0.0).
+DEFAULT_RETRY_DELAY = 0.0
+#: Default disposition for an event the scan has just opened an issue for.
+DEFAULT_DISPOSITION = "deferred"
+
+
+# --------------------------------------------------------------------------
+# lease handle
+# --------------------------------------------------------------------------
+class WriterLeaseHandle:
+    """An already-acquired writer lease (use ``with`` only to guarantee release).
+
+    Acquisition happens eagerly when the ledger's ``acquire_writer`` is called, so a second
+    writer fails fast instead of blocking.  Entering the context yields the
+    :class:`~upstream_sync.ledger.records.WriterLease` record; exiting releases it.
+    """
+
+    __slots__ = ("_ledger", "_lease", "_released")
+
+    def __init__(self, ledger: Ledger, lease: WriterLease) -> None:
+        self._ledger = ledger
+        self._lease = lease
+        self._released = False
+
+    # -- inspection -----------------------------------------------------
+    @property
+    def lease(self) -> WriterLease:
+        """The underlying lease record."""
+        return self._lease
+
+    @property
+    def scope(self) -> str:
+        return self._lease.scope
+
+    @property
+    def owner(self) -> str:
+        return self._lease.owner
+
+    @property
+    def fence(self) -> str:
+        return self._lease.fence
+
+    @property
+    def epoch(self) -> int:
+        return self._lease.epoch
+
+    @property
+    def expires_at(self) -> str:
+        return self._lease.expires_at
+
+    @property
+    def took_over(self) -> bool:
+        """Whether this acquisition reclaimed an expired lease (never invisible)."""
+        return self._lease.took_over
+
+    @property
+    def previous_owner(self) -> str | None:
+        return self._lease.previous_owner
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"WriterLeaseHandle(scope={self.scope!r}, owner={self.owner!r}, "
+            f"took_over={self.took_over}, released={self._released})"
+        )
+
+    # -- lifecycle ------------------------------------------------------
+    def release(self) -> bool:
+        """Release the lease.  Idempotent; returns whether this call released it."""
+        if self._released:
+            return False
+        released = self._ledger.release_writer(self)
+        self._released = True
+        return released
+
+    def __enter__(self) -> WriterLease:
+        return self._lease
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
+# --------------------------------------------------------------------------
+# the protocol
+# --------------------------------------------------------------------------
+class Ledger(ABC):
+    """Durable progress state: cursors, intents, dispositions and writer leases.
+
+    Implementations must make every mutating call atomic on its own (one SQLite transaction or
+    one CAS write) and must bump :attr:`revision` exactly once per accepted mutation.  An
+    idempotent replay must not bump it.  Payloads are opaque JSON objects; the ledger never
+    interprets them.
+    """
+
+    #: Short implementation name used in error messages and reports.
+    name: str = "ledger"
+
+    # -- introspection ---------------------------------------------------
+    @property
+    @abstractmethod
+    def executor_mode(self) -> str:
+        """``local`` or ``cloud``; the mode this store was created for."""
+
+    @property
+    @abstractmethod
+    def revision(self) -> int:
+        """Monotone counter of accepted durable mutations."""
+
+    @abstractmethod
+    def now(self) -> float:
+        """Current time from the ledger's injectable clock (epoch seconds)."""
+
+    # -- cursors ---------------------------------------------------------
+    @abstractmethod
+    def get_cursor(self, repo: str, ref: str, stream: str) -> Cursor | None:
+        """Current cursor for ``(repo, ref, stream)`` or ``None``."""
+
+    @abstractmethod
+    def put_cursor(
+        self,
+        repo: str,
+        ref: str,
+        stream: str,
+        cursor: Cursor,
+        *,
+        via_intent: str | None = None,
+        allow_rewind: bool = False,
+    ) -> Cursor:
+        """Advance a cursor; refuses regressions and unconfirmed events."""
+
+    # -- intents ---------------------------------------------------------
+    @abstractmethod
+    def begin_intent(
+        self,
+        task_id: str,
+        *,
+        event_id: str,
+        repo: str,
+        ref: str,
+        stream: str,
+        payload_digest: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+        expires_at: str | None = None,
+        position: int | None = None,
+    ) -> Intent:
+        """Record ``pending`` for ``task_id`` (idempotent on the task id and its digest)."""
+
+    @abstractmethod
+    def get_intent(self, task_id: str) -> Intent | None:
+        """Look up one intent."""
+
+    @abstractmethod
+    def mark_intent_creating(self, task_id: str, *, attempt: int = 1) -> Intent:
+        """Durably record that a create call is *about to* happen (before the network call)."""
+
+    @abstractmethod
+    def mark_intent_created(self, task_id: str, issue_number: int, issue_url: str | None = None) -> Intent:
+        """Record the issue the create call (or the marker search) produced."""
+
+    @abstractmethod
+    def mark_intent_verified(self, task_id: str, verified_at: str, body_digest: str) -> Intent:
+        """Record that the issue body was read back and contained the exact task id."""
+
+    @abstractmethod
+    def abandon_intent(self, task_id: str, reason: str) -> Intent:
+        """Mark the intent BLOCKED (terminal; the first reason wins)."""
+
+    @abstractmethod
+    def pending_intents(
+        self,
+        repo: str | None = None,
+        older_than: str | None = None,
+        *,
+        ref: str | None = None,
+        stream: str | None = None,
+    ) -> list[Intent]:
+        """Intents that still need work (including verified ones with no disposition yet)."""
+
+    @abstractmethod
+    def blocked_intents(
+        self,
+        repo: str | None = None,
+        *,
+        ref: str | None = None,
+        stream: str | None = None,
+    ) -> list[Intent]:
+        """Abandoned (BLOCKED) intents that a human still has to resolve."""
+
+    # -- dispositions ----------------------------------------------------
+    @abstractmethod
+    def record_disposition(
+        self,
+        task_id: str,
+        disposition: str,
+        *,
+        evidence: Mapping[str, Any] | None = None,
+        allow_override: bool = False,
+    ) -> Record:
+        """Record (or idempotently replay) the disposition of one task."""
+
+    @abstractmethod
+    def find_task(self, task_id: str) -> Record | None:
+        """The disposition record of one task, or ``None``."""
+
+    @abstractmethod
+    def list_records(
+        self,
+        repo: str | None = None,
+        *,
+        ref: str | None = None,
+        stream: str | None = None,
+        disposition: str | None = None,
+        limit: int | None = None,
+    ) -> list[Record]:
+        """Disposition records, deterministically ordered."""
+
+    # -- writer lease ----------------------------------------------------
+    @abstractmethod
+    def acquire_writer(self, scope: str, owner: str, *, lease_seconds: int | float) -> WriterLeaseHandle:
+        """Take the single-writer lease for ``scope`` or fail fast."""
+
+    @abstractmethod
+    def release_writer(self, handle: WriterLeaseHandle) -> bool:
+        """Release a lease if (and only if) this handle still owns it."""
+
+    # -- lifecycle -------------------------------------------------------
+    def close(self) -> None:
+        """Release resources.  Safe to call more than once."""
+        return None
+
+    def __enter__(self) -> Ledger:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+# --------------------------------------------------------------------------
+# scan inputs and outputs
+# --------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class EventPlan:
+    """One upstream event the caller wants the ledger to account for.
+
+    The caller owns discovery (``history.py``/``taskgen.py``); the ledger owns accounting.
+    ``cursor_sha`` is the upstream commit the cursor advances to once this event is fully
+    handled; it may be empty for event-only streams (``releases``, ``security``).
+    """
+
+    event_id: str
+    task_id: str
+    payload: Mapping[str, Any] | None = None
+    cursor_sha: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedEvent:
+    """An event that still needs work, with the ledger-assigned sequence position."""
+
+    repo: str
+    ref: str
+    stream: str
+    event_id: str
+    task_id: str
+    payload: Mapping[str, Any] | None
+    payload_digest: str
+    position: int
+    cursor_sha: str
+    target_cursor: Cursor
+
+
+@dataclass(frozen=True, slots=True)
+class ScanPlan:
+    """Result of :meth:`ScanDriver.plan`."""
+
+    repo: str
+    ref: str
+    stream: str
+    events: tuple[PlannedEvent, ...]
+    skipped: tuple[str, ...]
+    cursor: Cursor | None
+
+    @property
+    def pending_task_ids(self) -> tuple[str, ...]:
+        return tuple(event.task_id for event in self.events)
+
+
+@dataclass(frozen=True, slots=True)
+class IssueSnapshot:
+    """What the driver needs to know about an issue (state matters only for reporting)."""
+
+    number: int
+    body: str = ""
+    state: str = ""
+    url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedIssue:
+    """What the create callback reports back.
+
+    ``body`` is optional: when the caller returns the body it was submitted with, the driver
+    cross-checks it immediately instead of waiting for a read-back.  ``None`` means "not
+    returned by the API" and the driver reads the issue back instead.
+    """
+
+    number: int
+    url: str | None = None
+    body: str | None = None
+
+
+class ScanBackend(Protocol):
+    """The three remote operations the driver needs (implemented by ``issue_writer``).
+
+    ``find_task_issue`` must search **all** issue states, closed included, and must match the
+    exact task id in the body (``PROTOCOL.md`` §幂等键).  Any of these may raise; the driver
+    distinguishes "raised" (unknown outcome -> read back / BLOCKED) from "returned None"
+    (definitely absent).
+    """
+
+    def find_task_issue(self, task_id: str) -> IssueSnapshot | None:
+        """Return the issue whose body carries ``task_id``, open or closed, or ``None``."""
+
+    def create_task_issue(self, event: PlannedEvent) -> CreatedIssue:
+        """Create the issue for ``event`` (the only side effect in the whole flow)."""
+
+    def read_issue(self, number: int) -> IssueSnapshot | None:
+        """Read one issue back by number, or ``None`` when it is not visible yet."""
+
+
+@dataclass(frozen=True, slots=True)
+class ScanOutcome:
+    """What one ordered scan did."""
+
+    repo: str
+    ref: str
+    stream: str
+    created: tuple[str, ...]
+    adopted: tuple[str, ...]
+    verified: tuple[str, ...]
+    recorded: tuple[str, ...]
+    skipped: tuple[str, ...]
+    cursor: Cursor | None
+    revision: int
+    took_over: bool = False
+
+    @property
+    def handled(self) -> tuple[str, ...]:
+        """Every task id the scan accounted for."""
+        return tuple(dict.fromkeys((*self.created, *self.adopted, *self.verified)))
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready projection for reports and logs."""
+        return {
+            "repo": self.repo,
+            "ref": self.ref,
+            "stream": self.stream,
+            "created": list(self.created),
+            "adopted": list(self.adopted),
+            "verified": list(self.verified),
+            "recorded": list(self.recorded),
+            "skipped": list(self.skipped),
+            "cursor": self.cursor.to_dict() if self.cursor else None,
+            "revision": self.revision,
+            "took_over": self.took_over,
+        }
+
+
+# --------------------------------------------------------------------------
+# the driver
+# --------------------------------------------------------------------------
+class ScanDriver:
+    """The ordered, killable scan protocol.
+
+    ``run`` chains the steps; every step is also a public method so a caller (or a test) can
+    drive them one at a time and stop exactly where a crash could happen::
+
+        with driver.begin_scan(repo) as _lease:
+            plan = driver.plan(repo, ref, stream, events)
+            for event in plan.events:
+                driver.intent(event)            # durable: pending
+                issue = driver.create(event)    # durable: creating -> created (+ network)
+                driver.verify(event, issue)     # durable: verified
+                driver.commit_cursor(event)     # durable: cursor
+                driver.record(event)            # durable: disposition
+
+    The driver is single-use per process: it holds no state between steps other than the
+    injected backend, so a "crash" is simply an exception escaping one of those calls.
+    """
+
+    def __init__(
+        self,
+        ledger: Ledger,
+        backend: ScanBackend,
+        *,
+        executor_mode: str | None = None,
+        owner: str,
+        lease_seconds: int | float = DEFAULT_LEASE_SECONDS,
+        disposition: str = DEFAULT_DISPOSITION,
+        verify_attempts: int = DEFAULT_VERIFY_ATTEMPTS,
+        lookup_attempts: int = DEFAULT_LOOKUP_ATTEMPTS,
+        retry_delay: float = DEFAULT_RETRY_DELAY,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        validate_owner(owner)
+        if executor_mode is None:
+            executor_mode = ledger.executor_mode
+        self._ledger = ledger
+        self._backend = backend
+        self._executor_mode = validate_mode(executor_mode)
+        self._owner = owner
+        self._lease_seconds = _positive_seconds(lease_seconds)
+        self._disposition = validate_disposition(disposition)
+        self._verify_attempts = _positive_int(verify_attempts, "verify_attempts")
+        self._lookup_attempts = _positive_int(lookup_attempts, "lookup_attempts")
+        if isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float)) or retry_delay < 0:
+            raise ContractError("retry_delay must be a non-negative number", detail=repr(retry_delay))
+        self._retry_delay = float(retry_delay)
+        self._sleep = sleep
+
+    # -- introspection ---------------------------------------------------
+    @property
+    def ledger(self) -> Ledger:
+        return self._ledger
+
+    @property
+    def owner(self) -> str:
+        return self._owner
+
+    @property
+    def executor_mode(self) -> str:
+        return self._executor_mode
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"ScanDriver(ledger={self._ledger.name}, owner={self._owner!r}, mode={self._executor_mode})"
+
+    # -- step 0: writer lease + owner check ------------------------------
+    def begin_scan(self, repo: str, *, scan_scope: str = SCAN_SCOPE) -> ScanLease:
+        """Take the global scan lease and the per-repository lease, or fail fast.
+
+        Fails with :class:`~upstream_sync.ledger.records.ExecutorModeError` when the ledger
+        belongs to the other executor mode, and with
+        :class:`~upstream_sync.ledger.records.LeaseConflictError` when another writer holds
+        either lease (no waiting: a queueing writer would hide the misconfiguration).
+        """
+        repo = validate_repo(repo)
+        self._assert_executor_mode()
+        scan_handle = self._ledger.acquire_writer(scan_scope, self._owner, lease_seconds=self._lease_seconds)
+        try:
+            repo_handle = self._ledger.acquire_writer(
+                repo_scope(repo), self._owner, lease_seconds=self._lease_seconds
+            )
+        except BaseException:
+            scan_handle.release()
+            raise
+        return ScanLease(scan_handle, repo_handle)
+
+    def _assert_executor_mode(self) -> None:
+        configured = self._ledger.executor_mode
+        if configured != self._executor_mode:
+            raise ExecutorModeError(
+                "this ledger is owned by the other executor mode",
+                detail=(
+                    f"ledger executor_mode={configured!r} but driver executor_mode="
+                    f"{self._executor_mode!r}; local and cloud executors must never consume "
+                    "the same queue"
+                ),
+            )
+
+    # -- step 1: plan ----------------------------------------------------
+    def plan(
+        self,
+        repo: str,
+        ref: str,
+        stream: str,
+        events: Sequence[EventPlan],
+    ) -> ScanPlan:
+        """Compute the events still pending, with ledger-assigned sequence positions.
+
+        Events already accounted for are returned in ``skipped`` instead of being re-handled:
+        an event counts as accounted for when the cursor already names it with the same sha,
+        or when its intent is ``verified`` *and* its disposition is recorded.  A repeated scan
+        over unchanged upstream therefore produces an empty plan: no intent, no issue, no
+        cursor write (``DESIGN.md`` §状态与幂等: 若上游无变动不建 Issue).
+        """
+        repo = validate_repo(repo)
+        ref = validate_ref(ref)
+        stream = validate_stream(stream)
+        if isinstance(events, (str, bytes)) or not isinstance(events, Sequence):
+            raise ContractError("events must be a sequence of EventPlan")
+        cursor = self._ledger.get_cursor(repo, ref, stream)
+        position = cursor.position if cursor is not None else 0
+        planned: list[PlannedEvent] = []
+        skipped: list[str] = []
+        seen: set[str] = set()
+        for item in events:
+            if not isinstance(item, EventPlan):
+                raise ContractError("events must be a sequence of EventPlan", detail=repr(item))
+            event_id = validate_event_id(item.event_id)
+            task_id = validate_task_id(item.task_id)
+            if event_id in seen:
+                raise ContractError("duplicate event_id in one scan plan", detail=event_id)
+            seen.add(event_id)
+            validate_sha(item.cursor_sha, stream=stream)
+            if cursor is not None and cursor.event_id == event_id and cursor.sha != item.cursor_sha:
+                raise ContractError(
+                    "the cursor already names this event with a different sha",
+                    detail=f"{event_id}: committed sha {cursor.sha or '-'}, offered {item.cursor_sha or '-'}",
+                )
+            if self._is_accounted_for(task_id, cursor, event_id, item.cursor_sha):
+                skipped.append(task_id)
+                continue
+            position += 1
+            payload = dict(item.payload) if item.payload is not None else {}
+            planned.append(
+                PlannedEvent(
+                    repo=repo,
+                    ref=ref,
+                    stream=stream,
+                    event_id=event_id,
+                    task_id=task_id,
+                    payload=payload,
+                    payload_digest=payload_digest(payload),
+                    position=position,
+                    cursor_sha=item.cursor_sha,
+                    target_cursor=Cursor.design(
+                        repo,
+                        ref,
+                        stream,
+                        sha=item.cursor_sha,
+                        event_id=event_id,
+                        position=position,
+                    ),
+                )
+            )
+        return ScanPlan(
+            repo=repo,
+            ref=ref,
+            stream=stream,
+            events=tuple(planned),
+            skipped=tuple(skipped),
+            cursor=cursor,
+        )
+
+    def _is_accounted_for(self, task_id: str, cursor: Cursor | None, event_id: str, cursor_sha: str) -> bool:
+        """Whether this event needs no further work at all.
+
+        The cursor is the authority: an event is only finished when the cursor names it with
+        the same sha.  A verified intent whose cursor is still *behind* it must be planned
+        again, because the recovery run still has to commit the cursor (and may have to write
+        the missing record).  Treating "verified + recorded" as done regardless of the cursor
+        would strand the cursor one event behind forever.
+        """
+        if cursor is None:
+            return False
+        if cursor.event_id == event_id and cursor.sha == cursor_sha:
+            return True
+        intent = self._ledger.get_intent(task_id)
+        if intent is None or intent.state != "verified":
+            return False
+        if self._ledger.find_task(task_id) is None:
+            return False
+        return intent.position is not None and intent.position <= cursor.position
+
+    # -- step 2: intent --------------------------------------------------
+    def intent(self, event: PlannedEvent) -> Intent:
+        """Write the ``pending`` intent for ``event`` (idempotent)."""
+        expires_at = utc_now(lambda: self._ledger.now() + float(self._lease_seconds))
+        return self._ledger.begin_intent(
+            event.task_id,
+            event_id=event.event_id,
+            repo=event.repo,
+            ref=event.ref,
+            stream=event.stream,
+            payload_digest=event.payload_digest,
+            payload=event.payload,
+            expires_at=expires_at,
+            position=event.position,
+        )
+
+    # -- step 3: lookup --------------------------------------------------
+    def lookup(self, event: PlannedEvent, *, attempts: int = 1) -> IssueSnapshot | None:
+        """Search for an existing marker (including closed issues), with bounded retries.
+
+        A search that raises propagates: the driver must not read "the API failed" as "the
+        issue does not exist".  ``None`` means the backend positively reported absence.
+        """
+        attempts = _positive_int(attempts, "attempts")
+        for attempt in range(1, attempts + 1):
+            snapshot = self._backend.find_task_issue(event.task_id)
+            if snapshot is not None:
+                return snapshot
+            if attempt < attempts:
+                self._sleep(self._retry_delay)
+        return None
+
+    # -- step 4: create --------------------------------------------------
+    def create(self, event: PlannedEvent) -> IssueSnapshot:
+        """Create the issue for ``event`` exactly once, or adopt/block.
+
+        Writes ``creating`` before the network call, so a crash inside the call is
+        distinguishable from a crash before it.  Whatever the callback does, ``create`` is
+        never called twice for one task id: a raise triggers a bounded marker search, and a
+        missing marker is durable BLOCKED (:class:`BlockedError`).
+        """
+        intent = self._require_intent(event)
+        if intent.state in ("creating", "created", "verified"):
+            raise IntentStateError(
+                "refusing to create a second issue for the same task id",
+                detail=f"{event.task_id} is already {intent.state}",
+            )
+        if intent.state == "abandoned":
+            raise self._block(event, intent.reason or "the task is already BLOCKED")
+        self._ledger.mark_intent_creating(event.task_id)
+        try:
+            created = self._backend.create_task_issue(event)
+        except Exception as exc:  # any failure leaves the remote outcome unknown
+            snapshot = self.lookup(event, attempts=self._lookup_attempts)
+            if snapshot is not None:
+                self._ledger.mark_intent_created(event.task_id, snapshot.number, snapshot.url)
+                return snapshot
+            raise self._block(
+                event,
+                f"create call raised {type(exc).__name__} and no marker became visible",
+            ) from exc
+        if created.body is not None and event.task_id not in created.body:
+            raise self._block(
+                event,
+                "the create response body does not contain the exact task_id",
+            )
+        self._ledger.mark_intent_created(event.task_id, created.number, created.url)
+        return IssueSnapshot(
+            number=created.number,
+            body=created.body if created.body is not None else "",
+            state="open",
+            url=created.url,
+        )
+
+    # -- step 5: verify --------------------------------------------------
+    def verify(self, event: PlannedEvent, snapshot: IssueSnapshot | None = None) -> Intent:
+        """Prove the issue body carries the exact task id, with bounded read-back retries.
+
+        Eventual consistency: a freshly created issue may not be visible to a read yet, so the
+        read is retried ``verify_attempts`` times.  When it still cannot be proved, the intent
+        is abandoned (durable BLOCKED) — never re-created, never cursor-advanced.
+        """
+        intent = self._require_intent(event)
+        if intent.state == "verified":
+            # Already proven by an earlier run, and a verification never expires by itself:
+            # re-reading would only give a lagging replica a chance to raise.  A body edited
+            # after verification is a *different* concern (PROTOCOL.md §状态机: 内容编辑后撤销原批准)
+            # — the approval stage re-reads the body and compares ``body_digest`` via
+            # ``mark_intent_verified``, which refuses a changed digest.
+            return intent
+        number = intent.issue_number
+        if snapshot is not None:
+            if number is not None and snapshot.number != number:
+                raise self._block(
+                    event,
+                    f"marker search returned issue #{snapshot.number} but the intent recorded #{number}",
+                )
+            if number is None:
+                number = snapshot.number
+        if number is None:
+            raise self._block(event, "no issue number is known for a created intent")
+        seed_body = snapshot.body if snapshot is not None else ""
+        probe = IssueSnapshot(number=number, body=seed_body, state="", url=None)
+        for attempt in range(1, self._verify_attempts + 1):
+            body = probe.body
+            if not body:
+                read = self._backend.read_issue(number)
+                if read is not None:
+                    probe = read
+                    body = read.body
+            if body and event.task_id in body:
+                if intent.issue_number is None or intent.issue_url != probe.url:
+                    self._ledger.mark_intent_created(event.task_id, number, probe.url or intent.issue_url)
+                return self._ledger.mark_intent_verified(
+                    event.task_id,
+                    verified_at=utc_now(self._ledger.now),
+                    body_digest=digest_text(body),
+                )
+            if attempt < self._verify_attempts:
+                self._sleep(self._retry_delay)
+                probe = IssueSnapshot(number=number, body="", state="", url=None)
+        raise self._block(
+            event,
+            f"issue #{number} did not show the exact task_id after "
+            f"{self._verify_attempts} read-back attempts",
+        )
+
+    # -- step 6: commit the cursor ---------------------------------------
+    def commit_cursor(self, event: PlannedEvent) -> Cursor:
+        """Advance the cursor to this event, confirmed by its verified intent."""
+        return self._ledger.put_cursor(
+            event.repo,
+            event.ref,
+            event.stream,
+            event.target_cursor,
+            via_intent=event.task_id,
+        )
+
+    # -- step 7: record the disposition ----------------------------------
+    def record(
+        self,
+        event: PlannedEvent,
+        *,
+        disposition: str | None = None,
+        evidence: Mapping[str, Any] | None = None,
+        intent: Intent | None = None,
+    ) -> Record:
+        """Write the disposition record (idempotent; append-only for terminal dispositions).
+
+        ``intent`` should be the just-verified intent when the caller has it: passing it avoids
+        re-reading state that a lagging replica might not show yet, so the evidence always
+        carries the issue URL/number that was actually verified.
+        """
+        return self._ledger.record_disposition(
+            event.task_id,
+            disposition if disposition is not None else self._disposition,
+            evidence=self._evidence_for(
+                event, intent if intent is not None else self._ledger.get_intent(event.task_id), evidence
+            ),
+        )
+
+    @staticmethod
+    def _evidence_for(
+        event: PlannedEvent,
+        intent: Intent | None,
+        extra: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        evidence: dict[str, Any] = {"event_id": event.event_id}
+        if event.cursor_sha:
+            evidence["commit_sha"] = event.cursor_sha
+        if intent is not None:
+            if intent.issue_url:
+                evidence["issue_url"] = intent.issue_url
+            if intent.issue_number is not None:
+                evidence["issue_number"] = intent.issue_number
+        if extra:
+            evidence.update(extra)
+        return evidence
+
+    # -- recovery --------------------------------------------------------
+    def recover_records(
+        self,
+        repo: str,
+        *,
+        ref: str | None = None,
+        stream: str | None = None,
+    ) -> list[Record]:
+        """Finish the ``record`` step of any verified intent that lost it to a crash.
+
+        A crash between ``commit_cursor`` and ``record`` would otherwise leave a verified,
+        cursor-committed event with no disposition — invisible to the next scan because the
+        cursor already covers it.  Running this at the start of every scan makes the step
+        idempotent instead of lossy.
+
+        Only intents whose cursor has *already* advanced past them are recovered here: when the
+        cursor is still behind, the normal scan path re-plans the event and commits the cursor
+        itself (see :meth:`_is_accounted_for`).  Recovering the record early would make the
+        event look finished and strand the cursor.
+        """
+        cursors: dict[tuple[str, str], Cursor | None] = {}
+        recovered: list[Record] = []
+        for intent in self._ledger.pending_intents(repo, ref=ref, stream=stream):
+            if intent.state != "verified":
+                continue
+            if self._ledger.find_task(intent.task_id) is not None:
+                continue
+            key = (intent.ref, intent.stream)
+            if key not in cursors:
+                cursors[key] = self._ledger.get_cursor(repo, intent.ref, intent.stream)
+            cursor = cursors[key]
+            if cursor is None or intent.position is None or cursor.position < intent.position:
+                continue
+            evidence: dict[str, Any] = {
+                "event_id": intent.event_id,
+                "note": "disposition recovered after an interrupted scan",
+            }
+            if intent.issue_url:
+                evidence["issue_url"] = intent.issue_url
+            if intent.issue_number is not None:
+                evidence["issue_number"] = intent.issue_number
+            recovered.append(
+                self._ledger.record_disposition(intent.task_id, self._disposition, evidence=evidence)
+            )
+        return recovered
+
+    # -- full run --------------------------------------------------------
+    def run(
+        self,
+        repo: str,
+        ref: str,
+        stream: str,
+        events: Sequence[EventPlan],
+        *,
+        scan_scope: str = SCAN_SCOPE,
+    ) -> ScanOutcome:
+        """Drive one complete, ordered scan under the writer leases.
+
+        Raises :class:`~upstream_sync.ledger.records.BlockedError` (exit code 6) as soon as an
+        event becomes genuinely ambiguous; the durable state written before the raise is what
+        the next run acts on.  A pre-existing BLOCKED intent stops the scan before any write.
+        """
+        repo = validate_repo(repo)
+        ref = validate_ref(ref)
+        stream = validate_stream(stream)
+        with self.begin_scan(repo, scan_scope=scan_scope) as lease:
+            self._refuse_when_blocked(repo, ref, stream)
+            self.recover_records(repo, ref=ref, stream=stream)
+            plan = self.plan(repo, ref, stream, events)
+            created: list[str] = []
+            adopted: list[str] = []
+            verified: list[str] = []
+            recorded: list[str] = []
+            for event in plan.events:
+                intent = self.intent(event)
+                if intent.state == "verified":
+                    # Recovered after a crash between verify and commit_cursor: the proof is
+                    # already durable, so only the remaining steps are replayed.
+                    self.commit_cursor(event)
+                    self.record(event, intent=intent)
+                    verified.append(event.task_id)
+                    adopted.append(event.task_id)
+                    recorded.append(event.task_id)
+                    continue
+                was_new, snapshot = self._resolve(event, intent)
+                proven = self.verify(event, snapshot)
+                verified.append(event.task_id)
+                if was_new:
+                    created.append(event.task_id)
+                else:
+                    adopted.append(event.task_id)
+                self.commit_cursor(event)
+                self.record(event, intent=proven)
+                recorded.append(event.task_id)
+            cursor = self._ledger.get_cursor(repo, ref, stream)
+            return ScanOutcome(
+                repo=repo,
+                ref=ref,
+                stream=stream,
+                created=tuple(created),
+                adopted=tuple(adopted),
+                verified=tuple(verified),
+                recorded=tuple(recorded),
+                skipped=plan.skipped,
+                cursor=cursor,
+                revision=self._ledger.revision,
+                took_over=lease.took_over,
+            )
+
+    def _resolve(self, event: PlannedEvent, intent: Intent | None = None) -> tuple[bool, IssueSnapshot]:
+        """Return ``(was_created_now, snapshot)`` for one planned event, following the table.
+
+        Never calls :meth:`create` when the durable intent state says an attempt may already
+        have happened; never calls it twice.
+        """
+        if intent is None:
+            intent = self._require_intent(event)
+        if intent.state == "pending":
+            snapshot = self.lookup(event, attempts=1)
+            if snapshot is not None:
+                # An issue carrying this exact id already exists: adopt it, never duplicate it.
+                self._ledger.mark_intent_created(event.task_id, snapshot.number, snapshot.url)
+                return False, snapshot
+            return True, self.create(event)
+        if intent.state == "creating":
+            snapshot = self.lookup(event, attempts=self._lookup_attempts)
+            if snapshot is None:
+                raise self._block(
+                    event,
+                    "a create attempt was recorded but no marker is visible; refusing to re-create",
+                )
+            self._ledger.mark_intent_created(event.task_id, snapshot.number, snapshot.url)
+            return False, snapshot
+        if intent.state == "created":
+            snapshot = self._read_known_issue(event, intent)
+            if snapshot is None:
+                raise self._block(
+                    event,
+                    "the recorded issue number is not readable and no marker is visible",
+                )
+            return False, snapshot
+        if intent.state == "verified":
+            snapshot = self._read_known_issue(event, intent)
+            if snapshot is None:
+                return False, IssueSnapshot(number=intent.issue_number or 0, body="")
+            return False, snapshot
+        if intent.state == "abandoned":
+            raise BlockedError(
+                "the task is durably BLOCKED and needs an explicit human decision",
+                task_id=event.task_id,
+                reason=intent.reason,
+            )
+        raise IntentStateError("unknown intent state", detail=f"{event.task_id}: {intent.state}")
+
+    def _read_known_issue(self, event: PlannedEvent, intent: Intent) -> IssueSnapshot | None:
+        if intent.issue_number is not None:
+            for attempt in range(1, self._verify_attempts + 1):
+                snapshot = self._backend.read_issue(intent.issue_number)
+                if snapshot is not None:
+                    return snapshot
+                if attempt < self._verify_attempts:
+                    self._sleep(self._retry_delay)
+        return self.lookup(event, attempts=self._lookup_attempts)
+
+    def _refuse_when_blocked(self, repo: str, ref: str, stream: str) -> None:
+        blocked = self._ledger.blocked_intents(repo, ref=ref, stream=stream)
+        if not blocked:
+            return
+        first = blocked[0]
+        raise BlockedError(
+            "the stream is BLOCKED and will not advance until the task is resolved explicitly",
+            task_id=first.task_id,
+            reason=first.reason,
+            detail=(
+                f"{repo} {ref} {stream}: {len(blocked)} blocked task(s); first is "
+                f"{first.task_id} ({first.reason or 'no reason recorded'})"
+            ),
+        )
+
+    # -- helpers ---------------------------------------------------------
+    def _require_intent(self, event: PlannedEvent) -> Intent:
+        intent = self._ledger.get_intent(event.task_id)
+        if intent is None:
+            raise IntentStateError("no intent is recorded for this event", detail=f"{event.task_id}")
+        return intent
+
+    def _block(self, event: PlannedEvent, reason: str) -> BlockedError:
+        """Durably abandon the intent and return the error to raise."""
+        try:
+            abandoned = self._ledger.abandon_intent(event.task_id, reason)
+        except IntentStateError:
+            abandoned = self._ledger.get_intent(event.task_id)
+        recorded_reason = abandoned.reason if abandoned is not None else reason
+        return BlockedError(
+            "scan event is BLOCKED; it will not be retried automatically",
+            task_id=event.task_id,
+            reason=recorded_reason,
+            detail=f"{event.event_id}: {recorded_reason}",
+        )
+
+
+class ScanLease:
+    """The pair of writer leases held for one scan (global ``scan`` + one repository)."""
+
+    __slots__ = ("_handles", "_released")
+
+    def __init__(self, scan_handle: WriterLeaseHandle, repo_handle: WriterLeaseHandle) -> None:
+        self._handles = (scan_handle, repo_handle)
+        self._released = False
+
+    @property
+    def scan(self) -> WriterLease:
+        return self._handles[0].lease
+
+    @property
+    def repository(self) -> WriterLease:
+        return self._handles[1].lease
+
+    @property
+    def took_over(self) -> bool:
+        """Whether either lease reclaimed an expired one."""
+        return any(handle.took_over for handle in self._handles)
+
+    def release(self) -> None:
+        """Release both leases (repository first, then the global scan lease)."""
+        if self._released:
+            return
+        for handle in reversed(self._handles):
+            handle.release()
+        self._released = True
+
+    def __enter__(self) -> ScanLease:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
+# --------------------------------------------------------------------------
+# small argument helpers
+# --------------------------------------------------------------------------
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ContractError(f"{label} must be an integer >= 1", detail=repr(value))
+    return value
+
+
+def _positive_seconds(value: Any) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ContractError("lease_seconds must be a positive number", detail=repr(value))
+    return value
+
+
+__all__ = [
+    "DEFAULT_DISPOSITION",
+    "DEFAULT_LEASE_SECONDS",
+    "DEFAULT_LOOKUP_ATTEMPTS",
+    "DEFAULT_RETRY_DELAY",
+    "DEFAULT_VERIFY_ATTEMPTS",
+    "CreatedIssue",
+    "EventPlan",
+    "IssueSnapshot",
+    "Ledger",
+    "PlannedEvent",
+    "ScanBackend",
+    "ScanDriver",
+    "ScanLease",
+    "ScanOutcome",
+    "ScanPlan",
+    "WriterLeaseHandle",
+]
