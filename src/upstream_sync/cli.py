@@ -81,6 +81,8 @@ def _emit(render: Callable[[], None]) -> None:
     """Run an output routine without letting an I/O failure change the exit code."""
     with contextlib.suppress(UnicodeEncodeError, OSError, ValueError):
         render()
+
+
 def _print_config_summary(config: Config) -> None:
     print(f"config OK  {config.config_path}")
     print(f"  repository            {config.repository}")
@@ -168,6 +170,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    # Validate the configuration first: a broken configuration is a usage/config
+    # error (exit 2) and must not be masked by the "write path not built yet"
+    # refusal below.  Loading is read-only, so this is safe before the refusal.
+    config = load_config(args.config)
     if args.apply:
         raise PolicyError(
             "scan --apply is not available in this milestone",
@@ -176,7 +182,6 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 "run `scan --dry-run` for the local preflight"
             ),
         )
-    config = load_config(args.config)
     if args.json:
         _print_json(
             {
@@ -184,8 +189,6 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 "command": "scan",
                 "mode": "dry-run",
                 "preflight_only": True,
-                "network_calls": 0,
-                "files_written": [],
                 "recorded": 0,
                 "ledger": _NOT_IN_THIS_MILESTONE,
                 "config": config.as_dict(),
@@ -193,7 +196,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
             }
         )
     else:
-        print("scan preflight (dry-run): no network calls, no files written")
+        print(
+            "scan preflight (dry-run): local configuration only; "
+            "no network or write path is implemented in this milestone"
+        )
         _print_config_summary(config)
         for upstream in config.upstreams:
             print(f"  would scan {upstream.id}: {upstream.repository} at {upstream.ref}")

@@ -132,6 +132,43 @@ _REJECTION_CASES: list[tuple[str, str, str]] = [
         BASE.replace('repository = "Example/Upstream"', 'repository = "ExampleUpstream"'),
         "upstream[0].repository: malformed repository",
     ),
+    # repository path components: the contract regex accepts these, but they are
+    # not canonical Owner/Name values and must never become write targets.
+    (
+        "repository-dot-dot-owner",
+        BASE.replace('repository = "Example/Consumer"', 'repository = "../your-fork"'),
+        "repository: repository '../your-fork' contains a '.' or '..' path component",
+    ),
+    (
+        "repository-dot-dot-name",
+        BASE.replace('repository = "Example/Consumer"', 'repository = "your-org/.."'),
+        "repository: repository 'your-org/..' contains a '.' or '..' path component",
+    ),
+    (
+        "repository-dot-name",
+        BASE.replace('repository = "Example/Consumer"', 'repository = "your-org/."'),
+        "repository: repository 'your-org/.' contains a '.' or '..' path component",
+    ),
+    (
+        "repository-dot-owner",
+        BASE.replace('repository = "Example/Consumer"', 'repository = "./your-fork"'),
+        "repository: repository './your-fork' contains a '.' or '..' path component",
+    ),
+    (
+        "upstream-repository-dot-dot-owner",
+        BASE.replace('repository = "Example/Upstream"', 'repository = "../upstream-project"'),
+        "upstream[0].repository: repository '../upstream-project' contains a '.' or '..' path component",
+    ),
+    (
+        "upstream-repository-dot-dot-name",
+        BASE.replace('repository = "Example/Upstream"', 'repository = "Example/.."'),
+        "upstream[0].repository: repository 'Example/..' contains a '.' or '..' path component",
+    ),
+    (
+        "upstream-repository-dot-name",
+        BASE.replace('repository = "Example/Upstream"', 'repository = "Example/."'),
+        "upstream[0].repository: repository 'Example/.' contains a '.' or '..' path component",
+    ),
     # duplicate upstream ids
     (
         "duplicate-upstream-id",
@@ -413,6 +450,13 @@ def test_u01_state_mode_remote_and_cloud_owner_are_accepted(tmp_path: Path) -> N
     assert config.state_mode == "remote"
 
 
+def test_u01_repository_components_with_dots_are_accepted(tmp_path: Path) -> None:
+    # Only the literal components '.' and '..' are rejected; real repositories
+    # such as '.github' legitimately contain a dot in the name.
+    text = BASE.replace('repository = "Example/Consumer"', 'repository = "Example/.github"')
+    assert load_config(_write(tmp_path, text)).repository == "Example/.github"
+
+
 def test_u01_example_config_in_repository_is_valid() -> None:
     config = load_config(REPO_ROOT / "examples" / "upstream-sync.toml")
     assert config.schema_version == "1.0.0"
@@ -454,6 +498,8 @@ def test_u01_render_example_config_avoids_self_monitoring(tmp_path: Path) -> Non
 def test_u01_render_example_config_rejects_bad_input() -> None:
     with pytest.raises(ConfigError, match="malformed repository"):
         render_example_config("not-a-repository")
+    with pytest.raises(ConfigError, match="path component"):
+        render_example_config("../your-fork")
     with pytest.raises(ConfigError, match="at least one upstream"):
         render_example_config("Example/Consumer", upstreams=[])
 

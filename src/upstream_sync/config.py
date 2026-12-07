@@ -209,6 +209,17 @@ def _get_choice(
 def _validate_repository(source: Path | None, value: str, key_path: str) -> str:
     if _REPOSITORY_RE.fullmatch(value) is None:
         _error(source, key_path, f"malformed repository {value!r}; expected 'Owner/Name'")
+    # The contract regex deliberately allows ``.``/``..`` components because it
+    # only validates payload shape.  The configuration is the write-target
+    # allowlist for later milestones, so it must be stricter: GitHub can never
+    # return such a full_name, and path normalisation would make the configured
+    # target ambiguous.
+    if any(component in (".", "..") for component in value.split("/")):
+        _error(
+            source,
+            key_path,
+            f"repository {value!r} contains a '.' or '..' path component; expected 'Owner/Name'",
+        )
     return value
 
 

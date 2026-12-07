@@ -129,6 +129,8 @@ def test_contract_verify_human_output_pins_the_file_count() -> None:
     first_line = result.stdout.decode("utf-8").splitlines()[0]
     assert first_line == "contract OK  version=1.0.0  files=13"
     assert "files=13" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+
 # U01: configuration commands, exit codes and side effects
 # --------------------------------------------------------------------------
 _U01_CONFIG = """\
@@ -310,9 +312,11 @@ def test_u01_scan_dry_run_json_creates_no_files(
     assert payload["ok"] is True
     assert payload["mode"] == "dry-run"
     assert payload["preflight_only"] is True
-    assert payload["network_calls"] == 0
-    assert payload["files_written"] == []
     assert payload["recorded"] == 0
+    # No hardcoded "no network/no writes" counters: those claims are verified by
+    # the socket guard and the directory snapshots, not asserted by the payload.
+    assert "network_calls" not in payload
+    assert "files_written" not in payload
 
 
 def test_u01_scan_apply_exits_7_with_explicit_message(
@@ -323,6 +327,16 @@ def test_u01_scan_apply_exits_7_with_explicit_message(
     err = capsys.readouterr().err
     assert "not available in this milestone" in err
     assert "write path" in err
+
+
+def test_u01_scan_apply_validates_config_first(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A broken config is exit 2 even with --apply: config errors are not masked."""
+    path = _write_config(tmp_path, _U01_CONFIG.replace('priority = "P2"', 'priority = "P9"'))
+    assert main(["scan", "--config", str(path), "--apply"]) == 2
+    err = capsys.readouterr().err
+    assert "config:" in err
+    assert "priority" in err
+    assert "policy" not in err
 
 
 def test_u01_scan_apply_json_exits_7(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -361,15 +375,21 @@ def test_u01_scan_dry_run_makes_no_network_calls(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Verified by blocking the socket entry points, not by trusting a payload field."""
     import socket
 
-    def _blocked_socket(*args: object, **kwargs: object) -> None:
+    def _blocked(*args: object, **kwargs: object) -> None:
         raise AssertionError("scan --dry-run attempted network access")
 
-    monkeypatch.setattr(socket, "socket", _blocked_socket)
+    monkeypatch.setattr(socket, "socket", _blocked)
+    monkeypatch.setattr(socket, "create_connection", _blocked)
+    monkeypatch.chdir(tmp_path)
     path = _write_config(tmp_path)
-    assert main(["scan", "--config", str(path), "--dry-run"]) == 0
-    assert "nothing recorded" in capsys.readouterr().out
+    before = _snapshot(tmp_path)
+    assert main(["scan", "--config", str(path), "--dry-run", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["preflight_only"] is True
+    assert _snapshot(tmp_path) == before
 
 
 def test_u01_scan_invalid_config_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -454,3 +474,76 @@ def test_u01_reconcile_json_reports_no_changes(tmp_path: Path, capsys: pytest.Ca
     assert payload["ok"] is True
     assert payload["ledger_available"] is False
     assert payload["changes"] == []
+
+
+# --------------------------------------------------------------------------
+# U01 output encoding regressions on legacy-encoded consoles (review U01-F1)
+#
+# U00 fixed the stream handling in main(); these tests pin the U01 commands,
+# whose output always contains the user-supplied (and possibly non-ASCII) config
+# path.  They run the real CLI as a subprocess because PYTHONIOENCODING only
+# affects a process at startup.
+# --------------------------------------------------------------------------
+_U01_LEGACY_ENCODINGS = ["gbk", "cp1252"]
+_U01_NON_ASCII_DIR = "u01-🚀-测试"
+
+
+def _u01_unicode_config(tmp_path: Path) -> Path:
+    config_path = tmp_path / _U01_NON_ASCII_DIR / "upstream-sync.toml"
+    config_path.parent.mkdir()
+    config_path.write_text(_U01_CONFIG, encoding="utf-8")
+    return config_path
+
+
+@pytest.mark.parametrize("legacy_encoding", _U01_LEGACY_ENCODINGS)
+def test_u01_commands_survive_legacy_stdout_with_non_ascii_path(tmp_path: Path, legacy_encoding: str) -> None:
+    config_path = _u01_unicode_config(tmp_path)
+    env = {"PYTHONIOENCODING": legacy_encoding}
+    commands = [
+        ["validate", "--config", str(config_path)],
+        ["validate", "--config", str(config_path), "--json"],
+        ["status", "--config", str(config_path), "--json"],
+        ["scan", "--config", str(config_path), "--dry-run", "--json"],
+        ["export", "--config", str(config_path), "--json"],
+        ["reconcile", "--config", str(config_path), "--json"],
+    ]
+    for argv in commands:
+        result = _run_cli(argv, env_overrides=env)
+        assert result.returncode == 0, (argv, result.stderr.decode("utf-8", "replace"))
+        out = result.stdout.decode("utf-8")
+        if "--json" in argv:
+            payload = json.loads(out)
+            assert payload["ok"] is True
+        else:
+            assert "config OK" in out
+            assert _U01_NON_ASCII_DIR in out
+
+
+@pytest.mark.parametrize("legacy_encoding", _U01_LEGACY_ENCODINGS)
+def test_u01_validate_error_keeps_exit_code_with_legacy_stdout(tmp_path: Path, legacy_encoding: str) -> None:
+    missing = tmp_path / _U01_NON_ASCII_DIR / "missing.toml"
+    env = {"PYTHONIOENCODING": legacy_encoding}
+    for extra in ((), ("--json",)):
+        result = _run_cli(["validate", "--config", str(missing), *extra], env_overrides=env)
+        assert result.returncode == 2, result.stderr.decode("utf-8", "replace")
+        assert b"Traceback" not in result.stderr
+        if extra:
+            payload = json.loads(result.stdout.decode("utf-8"))
+            assert payload["ok"] is False
+            assert payload["kind"] == "config"
+            assert payload["exit_code"] == "2"
+        else:
+            assert str(missing) in result.stderr.decode("utf-8")
+
+
+@pytest.mark.parametrize("legacy_encoding", _U01_LEGACY_ENCODINGS)
+def test_u01_init_non_ascii_path_survives_legacy_stdout(tmp_path: Path, legacy_encoding: str) -> None:
+    destination = tmp_path / _U01_NON_ASCII_DIR / "generated.toml"
+    env = {"PYTHONIOENCODING": legacy_encoding}
+    result = _run_cli(["init", "--repo", "Owner/Name", "--path", str(destination)], env_overrides=env)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert destination.is_file()
+    assert "wrote example configuration" in result.stdout.decode("utf-8")
+    validate = _run_cli(["validate", "--config", str(destination), "--json"], env_overrides=env)
+    assert validate.returncode == 0, validate.stderr.decode("utf-8", "replace")
+    assert json.loads(validate.stdout.decode("utf-8"))["repository"] == "Owner/Name"
