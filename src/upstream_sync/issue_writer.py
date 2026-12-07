@@ -77,11 +77,14 @@ The scan record
 :class:`WriteRecord` is the verifiable evidence of one write: task id, event id,
 target and upstream repository, upstream sha, issue number/url, SHA-256 of the body,
 timestamp, labels and both visibilities.  :meth:`WriteRecord.evidence` projects it
-onto the ledger's closed evidence vocabulary
-(``ledger.records.ALLOWED_EVIDENCE_KEYS``) so the ``record`` step of
-:class:`~upstream_sync.ledger.base.ScanDriver` can persist it; the projection carries
-the body digest inside ``summary`` and the issue coordinates as their own keys.  It is
-redacted: no token, no body text, no file contents.
+onto the ledger's *shaped* evidence vocabulary
+(``ledger.records.EVIDENCE_KINDS``: sha, event id, positive integer, https URL,
+timestamp, boolean, list of https URLs) so the ``record`` step of
+:class:`~upstream_sync.ledger.base.ScanDriver` can persist it - including through the
+remote backend, whose public state document refuses free text.  There is deliberately
+no free-text key: the body digest travels on this record and durably in the intent
+(``Intent.body_digest``, written by ``mark_intent_verified``), never in the evidence.
+The projection carries no token, no body text and no file contents.
 
 The taskgen dependency
 ----------------------
@@ -232,8 +235,10 @@ class WriteRecord:
 
     Produced by :meth:`IssueWriter.write` / :meth:`IssueWriter.create_task_issue` and
     available from :meth:`IssueWriter.record_for` after a driver-driven create.  The
-    body itself is intentionally absent: the digest is the evidence, and a body may
-    contain private upstream text that must not be copied into a log or ledger.
+    body itself is intentionally absent - a body may contain private upstream text and
+    must not be copied into a log or ledger.  :attr:`body_digest` is the verifiable
+    summary of that body; it is carried here and durably on the resolved intent, never
+    in the (free-text-free) ledger evidence.
     """
 
     task_id: str
@@ -275,19 +280,19 @@ class WriteRecord:
         }
 
     def evidence(self) -> dict[str, Any]:
-        """Project the record onto the ledger's closed evidence vocabulary.
+        """Project the record onto the ledger's *shaped* evidence vocabulary.
 
-        Every key is in ``ledger.records.ALLOWED_EVIDENCE_KEYS``; the body digest is
-        carried inside ``summary`` because the vocabulary has no dedicated key, and
-        ``commit_sha`` is only emitted for a commit-range event (a point event's
-        ``to_sha`` is a synthetic identity anchor, not a commit).
+        Every key is a member of ``ledger.records.EVIDENCE_KINDS`` and every value
+        matches that key's shape: sha, event id, positive integer, https URL, timestamp,
+        boolean or list of https URLs.  U05 review F3 removed the free-text keys
+        (``note``/``summary``/``reason``) because the remote state document is public
+        metadata, so this projection carries no prose at all.  The body digest is not
+        evidence: it stays on :attr:`body_digest` and durably on the intent
+        (``Intent.body_digest``).  ``commit_sha`` is only emitted for a commit-range
+        event (a point event's ``to_sha`` is a synthetic identity anchor, not a commit).
         """
         evidence: dict[str, Any] = {
             "issue_number": self.issue_number,
-            "summary": (
-                f"issue #{self.issue_number} {'created' if self.created else 'adopted'}; "
-                f"body sha256 {self.body_digest}"
-            ),
             "verified_at": self.written_at,
         }
         if self.issue_url:

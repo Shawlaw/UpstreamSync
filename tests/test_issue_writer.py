@@ -35,7 +35,7 @@ from upstream_sync import contracts
 from upstream_sync.config import Config, UpstreamConfig, WatchConfig
 from upstream_sync.contracts import compute_maintainer_task_id, compute_task_id, split_event_id
 from upstream_sync.errors import AuthError, ConfigError, ContractError, NetworkError, PolicyError
-from upstream_sync.github.api import GitHubClient
+from upstream_sync.github.api import STATE_LEDGER_PATH, STATE_REF, GitHubClient
 from upstream_sync.issue_writer import (
     ENVELOPE_END_MARKER,
     ENVELOPE_MARKER,
@@ -45,7 +45,15 @@ from upstream_sync.issue_writer import (
     extract_envelope,
     render_issue_body,
 )
-from upstream_sync.ledger import BlockedError, EventPlan, LocalLedger, ScanDriver
+from upstream_sync.ledger import (
+    EVIDENCE_KINDS,
+    BlockedError,
+    EventPlan,
+    LocalLedger,
+    RemoteLedger,
+    ScanDriver,
+    assert_public_document,
+)
 from upstream_sync.ledger.records import digest_text, validate_evidence
 
 #: Deliberately not credential-shaped: the repository secret audit greps the tree.
@@ -649,11 +657,15 @@ def test_u06_create_failure_does_not_advance_the_ledger(
         _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
 
     assert caught.value.task_id == task["task_id"]
+    # U05 review F3: the published reason is a closed machine code, the human sentence
+    # is local-only detail (the remote document must never carry free text).
+    assert caught.value.reason == "create-failed"
     # The cursor never moved; the intent is durable and discoverable for a human.
     assert ledger.get_cursor(TARGET, REF, STREAM) is None
     intent = ledger.get_intent(task["task_id"])
     assert intent is not None and intent.state == "abandoned"
-    assert "create call raised" in (intent.reason or "")
+    assert intent.reason == "create-failed"
+    assert "create call raised" in (intent.reason_detail or "")
     assert [item.task_id for item in ledger.blocked_intents(TARGET)] == [task["task_id"]]
     assert ledger.list_records(TARGET) == []
     assert fake.repo(TARGET).issues == []
@@ -786,21 +798,24 @@ def test_u06_create_path_adopts_a_marker_its_first_lookup_could_not_see(ledgers:
 
 
 @pytest.mark.parametrize(
-    "response,error",
+    "response",
     [
-        ((500, {"message": "Server Error"}), NetworkError),
-        ((401, {"message": "Bad credentials"}), AuthError),
+        (500, {"message": "Server Error"}),
+        (401, {"message": "Bad credentials"}),
     ],
 )
 def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
-    ledgers: Any, response: tuple[int, dict[str, Any]], error: type[Exception]
+    ledgers: Any, response: tuple[int, dict[str, Any]]
 ) -> None:
-    """A repaired fault plus an explicit state reset creates one issue - never two.
+    """The audited ``resolve_block`` path turns a repaired fault into exactly one issue.
 
-    U05 forbids an automatic resend after a create that raised (the intent becomes a
-    durable BLOCKED, asserted below).  The operator's documented recovery is: resolve
-    the blocked intent, repair the fault, rerun.  This test proves that rerun is safe:
-    the marker search - not the ledger cache - is the authority on what exists.
+    U05 forbids an automatic resend after a create that raised: the intent becomes a
+    durable BLOCKED with the machine reason ``create-failed`` (the human sentence is
+    local-only ``reason_detail``).  The operator's documented recovery is
+    ``Ledger.resolve_block(operator=..., note=...)`` once the fault is repaired; the
+    intent returns to ``pending`` and the next scan searches the marker before creating.
+    This test proves the rerun is safe: the marker search - not the ledger cache - is the
+    authority on what exists, so the repaired attempt creates exactly once.
     """
     fake = _fake()
     failures = {"remaining": 1}
@@ -813,23 +828,40 @@ def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
 
     _install_issue_create(fake, handler)
     task = _task()
-    first_ledger = ledgers("first.sqlite")
+    ledger = ledgers()
 
-    with pytest.raises(BlockedError):
-        _driver(first_ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
-    assert first_ledger.get_intent(task["task_id"]).state == "abandoned"
-    assert first_ledger.get_cursor(TARGET, REF, STREAM) is None
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    assert caught.value.reason == "create-failed"
+    blocked = ledger.get_intent(task["task_id"])
+    assert blocked is not None and blocked.state == "abandoned"
+    assert blocked.reason == "create-failed"
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None
     assert fake.repo(TARGET).issues == []
 
-    fresh_ledger = ledgers("fresh.sqlite")
-    outcome = _driver(fresh_ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    resolved = ledger.resolve_block(
+        task["task_id"],
+        operator="u06-operator",
+        note="transient GitHub fault repaired",
+    )
+    assert resolved.state == "pending"
+    assert resolved.reason is None and resolved.reason_detail is None
+    audit = ledger.resolutions(task["task_id"])
+    assert len(audit) == 1
+    assert audit[0]["operator"] == "u06-operator"
+    assert audit[0]["reason"] == "create-failed"
+
+    outcome = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
 
     assert outcome.created == (task["task_id"],)
     assert len(fake.repo(TARGET).issues) == 1
     assert _post_issue_count(fake) == 2, "one rejected call, then exactly one successful create"
-    assert fresh_ledger.get_cursor(TARGET, REF, STREAM).position == 1
-    assert len(fresh_ledger.list_records(TARGET)) == 1
-    again = _driver(fresh_ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    assert ledger.get_cursor(TARGET, REF, STREAM).position == 1
+    records = ledger.list_records(TARGET)
+    assert len(records) == 1
+    assert records[0].evidence["issue_number"] == 1
+    assert set(records[0].evidence) <= set(EVIDENCE_KINDS)
+    again = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
     assert again.skipped == (task["task_id"],)
     assert len(fake.repo(TARGET).issues) == 1
 
@@ -1051,30 +1083,92 @@ def test_u06_write_record_is_verifiable_and_ledger_compatible(ledgers: Any) -> N
     assert "body" not in record.to_dict()
 
     evidence = record.evidence()
-    validate_evidence(evidence)  # only the ledger's closed vocabulary may appear
+    validate_evidence(evidence)  # only the shaped vocabulary may appear
+    assert set(evidence) <= set(EVIDENCE_KINDS)
+    assert "summary" not in evidence, "U05 review F3 removed every free-text evidence key"
     assert evidence["event_id"] == "commit-range:range"
     assert evidence["issue_number"] == issue["number"]
     assert evidence["issue_url"] == issue["html_url"]
+    assert evidence["references"] == [issue["html_url"]]
     assert evidence["commit_sha"] == SHA_B
-    assert record.body_digest in evidence["summary"]
     assert evidence["verified_at"] == record.written_at
+    assert record.body_digest not in json.dumps(evidence), "the digest is not smuggled into evidence"
 
-    # A driver run writes exactly one disposition carrying that evidence.
+    # A driver run writes exactly one disposition carrying that evidence.  The body
+    # digest is durable on the intent (the ledger's own field), not in the evidence.
     ledger = ledgers()
     driver = _driver(ledger, writer)
     planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
     driver.intent(planned)
     snapshot = writer.find_task_issue(task["task_id"])
     assert snapshot is not None
-    driver.verify(planned, snapshot)
+    proven = driver.verify(planned, snapshot)
+    assert proven.body_digest == record.body_digest == digest_text(issue["body"])
     driver.commit_cursor(planned)
     driver.record(planned, evidence=record.evidence())
     stored = ledger.find_task(task["task_id"])
     assert stored is not None
     assert ledger.list_records(TARGET) == [stored]
-    assert stored.evidence["summary"].startswith(f"issue #{issue['number']} created")
+    assert set(stored.evidence) <= set(EVIDENCE_KINDS)
+    validate_evidence(stored.evidence)
+    assert stored.evidence["issue_number"] == issue["number"]
+    assert stored.evidence["issue_url"] == issue["html_url"]
+    assert stored.evidence["references"] == [issue["html_url"]]
     assert stored.evidence["commit_sha"] == SHA_B
     assert stored.evidence["verified_at"] == record.written_at
+    assert "summary" not in stored.evidence
+
+
+def test_u06_write_record_evidence_is_accepted_by_the_remote_ledger() -> None:
+    """Integration: the shaped projection survives the remote publish policy.
+
+    The remote ledger stores one JSON document on the public ``upstream-state`` ref and
+    refuses free text (U05 review F3).  A ``WriteRecord.evidence()`` that carried prose
+    would fail at ``record_disposition`` and be a real defect in this writer; this test
+    drives the real ``RemoteLedger`` over the in-memory GitHub fake, publishes the
+    evidence, reads the document back and re-checks its policy.
+    """
+    fake = _fake()
+    client = _client(fake)
+    ledger = RemoteLedger(client, TARGET, clock=Clock(), sleep=lambda _delay: None)
+    try:
+        writer = IssueWriter(
+            _config(),
+            client,
+            search_attempts=2,
+            retry_delay=0.0,
+            sleep=lambda _delay: None,
+            clock=Clock(),
+        )
+        driver = _driver(ledger, writer)
+        task = _task()
+        planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+        driver.intent(planned)
+        snapshot = driver.create(planned)
+        proven = driver.verify(planned, snapshot)
+        driver.commit_cursor(planned)
+        written = writer.record_for(task["task_id"])
+        assert written is not None, "the create path must expose its scan record"
+        assert proven.body_digest == written.body_digest
+        evidence = written.evidence()
+        validate_evidence(evidence)
+        driver.record(planned, evidence=evidence)
+
+        stored = ledger.find_task(task["task_id"])
+        assert stored is not None
+        assert stored.evidence["issue_url"] == fake.repo(TARGET).issues[0]["html_url"]
+        assert stored.evidence["verified_at"] == written.written_at
+        assert set(stored.evidence) <= set(EVIDENCE_KINDS)
+        validate_evidence(stored.evidence)
+
+        document = json.loads(fake.repo(TARGET).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8"))
+        assert_public_document(document)
+        published = document["records"][task["task_id"]]["evidence"]
+        assert published["issue_url"] == written.issue_url
+        assert published["verified_at"] == written.written_at
+        assert "summary" not in published
+    finally:
+        ledger.close()
 
 
 # --------------------------------------------------------------------------
