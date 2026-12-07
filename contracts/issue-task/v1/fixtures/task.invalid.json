@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "task-7bff6c3e01aa1cc1bb892b6a1ef6cfd5bf76296aa684b134fc8ff69891d43f49",
+  "source": "upstream-sync",
+  "type": "upstream.port",
+  "repository": "Example/Camera",
+  "priority_hint": "P2",
+  "title": "Synthetic upstream range",
+  "requirements": [
+    "Assess both commits; port applicable behavior"
+  ],
+  "acceptance": [
+    "Record disposition and tests"
+  ],
+  "upstream": {
+    "repository": "Example/Upstream",
+    "ref": "refs/heads/main",
+    "from_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "to_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "event_id": "commit-range:range",
+    "commits": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "compare_url": "https://github.com/Example/Upstream/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "allow_merge": true
+}

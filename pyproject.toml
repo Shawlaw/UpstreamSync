@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "upstream-sync"
+version = "0.1.0"
+description = "Deterministic upstream monitoring that turns upstream commits, releases and advisories into contract-checked port tasks."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "Shawlaw" }]
+keywords = ["github", "upstream", "sync", "automation", "provenance"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+  "jsonschema>=4.22,<5",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2,<9",
+  "pytest-cov>=5,<7",
+  "ruff>=0.6,<1",
+]
+
+[project.scripts]
+upstream-sync = "upstream_sync.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Shawlaw/UpstreamSync"
+Repository = "https://github.com/Shawlaw/UpstreamSync"
+Issues = "https://github.com/Shawlaw/UpstreamSync/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/upstream_sync"]
+
+# The vendored public contract is the single source of truth in git and is
+# embedded into the wheel so `upstream-sync contract verify` works after a
+# plain `pip install`.
+[tool.hatch.build.targets.wheel.force-include]
+"contracts/issue-task/v1" = "src/upstream_sync/_contracts/issue-task/v1"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = "-ra"
+testpaths = ["tests"]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]

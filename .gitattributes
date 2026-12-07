@@ -1,0 +1,22 @@
+# Keep line endings stable across Windows and Linux checkouts.
+* text=auto eol=lf
+
+# The contract bundle is byte-pinned by SHA256SUMS: never let git rewrite a
+# single byte of it (no EOL conversion, no filters).
+contracts/issue-task/v1/** -text
+contracts/issue-task/v1/** binary
+
+*.py text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.lock text eol=lf
+*.txt text eol=lf
+*.cfg text eol=lf
+*.ini text eol=lf
+*.sh text eol=lf
+
+# Generated / vendored artifacts are not diffed.
+uv.lock linguist-generated

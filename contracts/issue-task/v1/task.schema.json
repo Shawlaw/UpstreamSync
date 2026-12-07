@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^task-[0-9a-f]{64}$"
+    },
+    "source": {
+      "enum": [
+        "upstream-sync",
+        "maintainer"
+      ]
+    },
+    "type": {
+      "enum": [
+        "upstream.port",
+        "upstream.security",
+        "upstream.history-reset",
+        "feature",
+        "bug",
+        "docs",
+        "test",
+        "dependency"
+      ]
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "priority_hint": {
+      "enum": [
+        "P0",
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "requirements": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2000
+      },
+      "uniqueItems": true
+    },
+    "acceptance": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2000
+      },
+      "uniqueItems": true
+    },
+    "upstream": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "from_sha": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to_sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "commits": {
+          "type": "array",
+          "maxItems": 250,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "uniqueItems": true
+        },
+        "compare_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      },
+      "required": [
+        "repository",
+        "ref",
+        "from_sha",
+        "to_sha",
+        "event_id",
+        "commits",
+        "compare_url"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "task_id",
+    "source",
+    "type",
+    "repository",
+    "priority_hint",
+    "title",
+    "requirements",
+    "acceptance"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "source": {
+            "const": "upstream-sync"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "upstream"
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "upstream.port",
+              "upstream.security",
+              "upstream.history-reset"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "upstream.port",
+              "upstream.security",
+              "upstream.history-reset"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "upstream"
+        ]
+      }
+    }
+  ]
+}

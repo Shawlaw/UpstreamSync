@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local runtime state (never shared)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.upstream-sync/
+out/
+
+# Local agent scratch space (internal notes, task material, evidence)
+/.agent-local/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

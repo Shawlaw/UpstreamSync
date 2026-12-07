@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "task-7bff6c3e01aa1cc1bb892b6a1ef6cfd5bf76296aa684b134fc8ff69891d43f49",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "review_id": "review-1",
+  "verdict": "PASS",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "high",
+      "path": "src/main.rs",
+      "line": 1,
+      "description": "unsafe",
+      "expected_fix": "reject"
+    }
+  ],
+  "evidence": [
+    "unit:test-1"
+  ]
+}

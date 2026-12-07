@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "task-7bff6c3e01aa1cc1bb892b6a1ef6cfd5bf76296aa684b134fc8ff69891d43f49",
+  "repository": "Example/Camera",
+  "issue_number": 1,
+  "state": "WORKING",
+  "revision": 2,
+  "executor": "cloud",
+  "lease_owner": "runner-1",
+  "lease_until": "2026-12-07T10:00:00Z",
+  "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "head_sha": null,
+  "round": 0,
+  "attempt": 1,
+  "next_eligible_at": "2026-12-07T09:00:00Z",
+  "reason": "",
+  "pr_number": null
+}

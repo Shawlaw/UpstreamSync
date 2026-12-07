@@ -1,0 +1,104 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+      - name: Install runtime dependency
+        run: python -m pip install --disable-pip-version-check "jsonschema>=4.22,<5"
+      - name: Vendored contract verifier (independent implementation)
+        run: python contracts/issue-task/v1/verify_contract.py
+      - name: CLI contract verify
+        run: |
+          python -m pip install --disable-pip-version-check -e . --no-deps
+          python -m upstream_sync contract verify
+
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+      - name: Test
+        run: python -m pytest -q
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+      - name: Ruff
+        run: |
+          python -m pip install --disable-pip-version-check "ruff>=0.6,<1"
+          python -m ruff check src tests
+          python -m ruff format --check src tests
+
+  audit:
+    name: repository audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: No private scratch material is tracked
+        run: |
+          set -eu
+          if git ls-files | grep -E '^(\.agent-local/|_scratch/|\.dsh/)' ; then
+            echo "::error::private agent material must never be committed"
+            exit 1
+          fi
+          echo "no private material tracked"
+      - name: No credential-shaped strings in the working tree
+        run: |
+          set -eu
+          # Common GitHub token shapes; fixtures must never look like a live credential.
+          if git grep -nE '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' -- . ':!*.md' ; then
+            echo "::error::credential-shaped string found"
+            exit 1
+          fi
+          echo "no credential-shaped strings"
+      - name: Contract bundle is present and unmodified
+        run: |
+          set -eu
+          test -f contracts/issue-task/v1/SHA256SUMS
+          cd contracts/issue-task/v1
+          python3 - <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path('.')
+for line in (root / 'SHA256SUMS').read_text().splitlines():
+    expected, name = line.split('  ', 1)
+    actual = hashlib.sha256((root / name).read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f'hash mismatch: {name}')
+print('contract bundle hashes match')
+PY
