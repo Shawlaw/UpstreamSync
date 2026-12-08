@@ -406,10 +406,17 @@ class IssueWriter:
         ``PlannedEvent.repo`` is the **scanned upstream** repository - the ledger keys
         cursors and intents by ``(upstream repo, ref, stream)`` and the driver is
         invoked as ``ScanDriver.run(upstream_repo, ...)`` - so it is never a write
-        destination and is deliberately not consulted here.  The write target is always
-        ``config.repository``; the payload's own ``repository`` field, which the
+        destination and is deliberately not used as one here.  The write target is
+        always ``config.repository``; the payload's own ``repository`` field, which the
         contract identity binds, must agree with it (checked by :meth:`_prepare`), so a
         real upstream scan needs no adapter.
+
+        For an ``upstream-sync`` task the ledger key and the task's upstream must also
+        name the same repository: ``event.repo`` must equal the payload's
+        ``upstream.repository`` (both the API-canonical ``full_name``), otherwise the
+        cursor would be parked under a different upstream than the task describes.  A
+        mismatch is a ``PolicyError`` before any client call.  A ``maintainer`` payload
+        has no upstream block, so the check does not apply to it.
 
         The create path re-runs the entire pipeline (target, contract, allowlist,
         identity hygiene, visibility, dedup, labels) rather than trusting that the
@@ -424,6 +431,7 @@ class IssueWriter:
                 "the planned event carries no task payload",
                 detail=f"{event.task_id}: a create needs the contract task to render",
             )
+        _require_event_repo_matches_payload_upstream(event)
         prepared = self._prepare(event.payload, target=self.target)
         if prepared.task_id != event.task_id:
             raise ContractError(
@@ -810,6 +818,37 @@ def _upstream_repository(payload: Mapping[str, Any], *, fallback: str) -> str:
             raise ContractError("upstream-sync task has no upstream.repository")
         return repository
     return fallback
+
+
+def _require_event_repo_matches_payload_upstream(event: PlannedEvent) -> None:
+    """The ledger's upstream key and the task's upstream must name one repository.
+
+    ``PlannedEvent.repo`` keys the ledger's cursors and intents, while
+    ``payload.upstream.repository`` is the contract-bound, allowlisted upstream the
+    task describes.  A caller that pairs the wrong key with the task would park
+    progress under a different upstream, so the mismatch is refused with
+    ``PolicyError`` before any client call.  The comparison is exact (both values are
+    the API-canonical ``full_name``); a casing variant is a mismatch.  A
+    ``maintainer`` payload has no upstream block and is skipped.
+    """
+    payload = event.payload
+    if not isinstance(payload, Mapping) or payload.get("source") != SOURCE_UPSTREAM:
+        return
+    upstream = payload.get("upstream")
+    if not isinstance(upstream, Mapping):
+        # Contract validation reports this precisely (before any client call too).
+        return
+    repository = upstream.get("repository")
+    if not isinstance(repository, str) or not repository:
+        return
+    if event.repo != repository:
+        raise PolicyError(
+            "refusing to write: the ledger's upstream key does not match the task's upstream",
+            detail=(
+                f"planned event repo {event.repo!r} != payload upstream.repository {repository!r}; "
+                "the cursor and the task must name the same repository"
+            ),
+        )
 
 
 def _require_derived_compare_url(payload: Mapping[str, Any]) -> None:

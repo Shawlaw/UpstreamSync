@@ -46,11 +46,14 @@ from upstream_sync.issue_writer import (
 from upstream_sync.ledger import (
     EVIDENCE_KINDS,
     BlockedError,
+    Cursor,
     EventPlan,
     LocalLedger,
+    PlannedEvent,
     RemoteLedger,
     ScanDriver,
     assert_public_document,
+    payload_digest,
 )
 from upstream_sync.ledger.records import digest_text, validate_evidence
 from upstream_sync.taskgen import (
@@ -332,7 +335,7 @@ def test_u06_happy_path_creates_one_issue_with_exact_id_labels_and_one_record(
         clock=clock,
     )
 
-    outcome = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    outcome = _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert outcome.created == (task["task_id"],)
     issues = fake.repo(TARGET).issues
@@ -360,9 +363,9 @@ def test_u06_happy_path_creates_one_issue_with_exact_id_labels_and_one_record(
     intent = ledger.get_intent(task["task_id"])
     assert intent is not None and intent.state == "verified"
     assert intent.issue_number == issue["number"]
-    cursor = ledger.get_cursor(TARGET, REF, STREAM)
+    cursor = ledger.get_cursor(UPSTREAM, REF, STREAM)
     assert cursor is not None and cursor.position == 1 and cursor.sha == SHA_B
-    records = ledger.list_records(TARGET)
+    records = ledger.list_records(UPSTREAM)
     assert len(records) == 1
     assert records[0].task_id == task["task_id"]
     assert records[0].disposition == "deferred"
@@ -411,15 +414,15 @@ def test_u06_closed_issue_counts_as_existing(ledgers: Any) -> None:
     existing = _seed_marker(fake, task, state="closed")
     ledger = ledgers()
 
-    outcome = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    outcome = _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert outcome.created == ()
     assert outcome.adopted == (task["task_id"],)
     assert _post_issue_count(fake) == 0, "a closed issue must never be duplicated"
     intent = ledger.get_intent(task["task_id"])
     assert intent is not None and intent.issue_number == existing["number"]
-    assert ledger.get_cursor(TARGET, REF, STREAM).position == 1
-    assert ledger.list_records(TARGET)[0].evidence["issue_number"] == existing["number"]
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM).position == 1
+    assert ledger.list_records(UPSTREAM)[0].evidence["issue_number"] == existing["number"]
 
 
 def test_u06_marker_on_the_last_page_of_a_paginated_search() -> None:
@@ -590,6 +593,56 @@ def test_u06_create_task_issue_writes_to_the_target_not_the_scanned_upstream(led
     assert writer.read_issue(created.number) is not None
 
 
+@pytest.mark.parametrize("event_repo", [TARGET, "Example/Other", "example/upstream"])
+def test_u06_create_task_issue_refuses_a_mismatched_upstream_key(ledgers: Any, event_repo: str) -> None:
+    """The ledger key and the task's upstream must name the same repository."""
+    fake = _fake()
+    task = _task()  # payload upstream is Example/Upstream
+    writer = _writer(fake)
+    driver = _driver(ledgers(), writer)
+    planned = driver.plan(event_repo, REF, STREAM, [_event(task)]).events[0]
+    assert planned.repo == event_repo
+
+    with pytest.raises(PolicyError) as caught:
+        writer.create_task_issue(planned)
+
+    assert "does not match the task's upstream" in str(caught.value)
+    assert "payload upstream.repository" in str(caught.value)
+    assert fake.requests == [], "the mismatch is refused before any client call"
+    assert fake.repo(TARGET).issues == []
+    assert fake.repo(UPSTREAM).issues == []
+    assert writer.record_for(task["task_id"]) is None
+
+
+def test_u06_create_task_issue_skips_the_upstream_key_check_for_maintainer() -> None:
+    """A maintainer payload has no upstream block, so the key check cannot apply."""
+    fake = _fake()
+    task = _maintainer_task()
+    writer = _writer(fake)
+    planned = PlannedEvent(
+        repo="Example/Unrelated",
+        ref=REF,
+        stream=STREAM,
+        event_id="release:99",
+        task_id=task["task_id"],
+        payload=task,
+        payload_digest=payload_digest(task),
+        position=1,
+        cursor_sha=SHA_B,
+        target_cursor=Cursor.design(
+            "Example/Unrelated", REF, STREAM, sha=SHA_B, event_id="release:99", position=1
+        ),
+    )
+
+    with pytest.raises(ContractError) as caught:
+        writer.create_task_issue(planned)
+
+    assert not isinstance(caught.value, PolicyError), "the upstream-key check must be skipped"
+    assert "maintainer" in str(caught.value), "it reaches the maintainer identity check instead"
+    assert fake.requests == []
+    assert fake.repo(TARGET).issues == []
+
+
 def test_u06_driver_run_keyed_by_upstream_writes_into_the_target(ledgers: Any) -> None:
     """End-to-end: the driver's upstream key must not leak into the write destination."""
     fake = _fake()
@@ -614,14 +667,14 @@ def test_u06_driver_run_keyed_by_upstream_writes_into_the_target(ledgers: Any) -
     assert len(fake.repo(TARGET).issues) == 1
 
 
-@pytest.mark.parametrize("event_repo", [TARGET, UPSTREAM])
-def test_u06_create_task_issue_refuses_a_payload_for_another_target(ledgers: Any, event_repo: str) -> None:
-    """The payload's repository must equal the configured target, whatever event.repo says."""
+def test_u06_create_task_issue_refuses_a_payload_for_another_target(ledgers: Any) -> None:
+    """The payload's repository must equal the configured target (the ledger key is not it)."""
     fake = _fake()
-    other = _task(repository="Example/Other")
+    other = _task(repository="Example/Other")  # upstream stays Example/Upstream
     writer = _writer(fake)
     driver = _driver(ledgers(), writer)
-    planned = driver.plan(event_repo, REF, STREAM, [_event(other)]).events[0]
+    planned = driver.plan(UPSTREAM, REF, STREAM, [_event(other)]).events[0]
+    assert planned.repo == other["upstream"]["repository"], "the ledger key matches the upstream"
 
     with pytest.raises(PolicyError) as caught:
         writer.create_task_issue(planned)
@@ -629,6 +682,7 @@ def test_u06_create_task_issue_refuses_a_payload_for_another_target(ledgers: Any
     assert "payload and the write target must agree" in str(caught.value)
     assert fake.requests == [], "the refusal happens before any client call"
     assert fake.repo(TARGET).issues == []
+    assert fake.repo(UPSTREAM).issues == []
 
 
 def test_u06_dedup_and_reads_are_scoped_to_the_target(ledgers: Any) -> None:
@@ -658,7 +712,7 @@ def test_u06_create_task_issue_rejects_an_event_task_id_mismatch(ledgers: Any) -
     task = _task()
     writer = _writer(fake)
     driver = _driver(ledgers(), writer)
-    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    planned = driver.plan(UPSTREAM, REF, STREAM, [_event(task)]).events[0]
     other = dataclasses.replace(planned, task_id="task-" + "0" * 64)
 
     with pytest.raises(ContractError) as caught:
@@ -742,29 +796,29 @@ def test_u06_create_failure_does_not_advance_the_ledger(
     task = _task()
 
     with pytest.raises(BlockedError) as caught:
-        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert caught.value.task_id == task["task_id"]
     # U05 review F3: the published reason is a closed machine code, the human sentence
     # is local-only detail (the remote document must never carry free text).
     assert caught.value.reason == "create-failed"
     # The cursor never moved; the intent is durable and discoverable for a human.
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
     intent = ledger.get_intent(task["task_id"])
     assert intent is not None and intent.state == "abandoned"
     assert intent.reason == "create-failed"
     assert "create call raised" in (intent.reason_detail or "")
-    assert [item.task_id for item in ledger.blocked_intents(TARGET)] == [task["task_id"]]
-    assert ledger.list_records(TARGET) == []
+    assert [item.task_id for item in ledger.blocked_intents(UPSTREAM)] == [task["task_id"]]
+    assert ledger.list_records(UPSTREAM) == []
     assert fake.repo(TARGET).issues == []
     assert _post_issue_count(fake) == 1, "a failed create is attempted exactly once"
     assert writer.record_for(task["task_id"]) is None
 
     # An automatic retry must refuse rather than re-send: no duplicate, no cursor move.
     with pytest.raises(BlockedError):
-        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
     assert _post_issue_count(fake) == 1
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
 
 
 def test_u06_contract_violation_is_refused_before_the_create_call(ledgers: Any) -> None:
@@ -775,10 +829,10 @@ def test_u06_contract_violation_is_refused_before_the_create_call(ledgers: Any) 
     tampered["upstream"] = dict(task["upstream"], to_sha="c" * 40)
 
     with pytest.raises(BlockedError):
-        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(tampered)])
+        _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(tampered)])
 
     assert _post_issue_count(fake) == 0, "a contract violation must never reach the API"
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
     assert ledger.get_intent(tampered["task_id"]).state == "abandoned"
     assert fake.repo(TARGET).issues == []
 
@@ -829,7 +883,7 @@ def test_u06_retry_after_create_fault_creates_exactly_one_issue(
     # Retrying again adopts, and a driver run over a fresh ledger adopts too.
     assert writer.write(task, target=TARGET).adopted
     ledger = ledgers("retry.sqlite")
-    outcome = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    outcome = _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
     assert outcome.adopted == (task["task_id"],)
     assert outcome.created == ()
     assert len(fake.repo(TARGET).issues) == 1
@@ -847,17 +901,17 @@ def test_u06_lost_create_response_is_adopted_not_duplicated(ledgers: Any) -> Non
     writer = _writer(fake)
     task = _task()
 
-    outcome = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    outcome = _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert outcome.created == (task["task_id"],)
     assert _post_issue_count(fake) == 1, "a lost response must never trigger a second create"
     assert len(fake.repo(TARGET).issues) == 1
     intent = ledger.get_intent(task["task_id"])
     assert intent is not None and intent.state == "verified"
-    assert ledger.get_cursor(TARGET, REF, STREAM).position == 1
-    assert len(ledger.list_records(TARGET)) == 1
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM).position == 1
+    assert len(ledger.list_records(UPSTREAM)) == 1
     # The next scan is a no-op over the same marker.
-    again = _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+    again = _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
     assert again.skipped == (task["task_id"],)
     assert _post_issue_count(fake) == 1
 
@@ -876,7 +930,7 @@ def test_u06_create_path_adopts_a_marker_its_first_lookup_could_not_see(ledgers:
 
     fake.route("GET", "/repos/{owner}/{repo}/issues", handler)
 
-    outcome = _driver(ledgers(), _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    outcome = _driver(ledgers(), _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert outcome.adopted == (task["task_id"],)
     assert outcome.created == ()
@@ -919,12 +973,12 @@ def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
     ledger = ledgers()
 
     with pytest.raises(BlockedError) as caught:
-        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
     assert caught.value.reason == "create-failed"
     blocked = ledger.get_intent(task["task_id"])
     assert blocked is not None and blocked.state == "abandoned"
     assert blocked.reason == "create-failed"
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
     assert fake.repo(TARGET).issues == []
 
     resolved = ledger.resolve_block(
@@ -941,17 +995,17 @@ def test_u06_rescan_after_a_definitive_create_fault_creates_exactly_one_issue(
     assert audit[0]["reason"] == "create-failed"
     assert audit[0]["restored_state"] == "pending"
 
-    outcome = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    outcome = _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert outcome.created == (task["task_id"],)
     assert len(fake.repo(TARGET).issues) == 1
     assert _post_issue_count(fake) == 2, "one rejected call, then exactly one successful create"
-    assert ledger.get_cursor(TARGET, REF, STREAM).position == 1
-    records = ledger.list_records(TARGET)
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM).position == 1
+    records = ledger.list_records(UPSTREAM)
     assert len(records) == 1
     assert records[0].evidence["issue_number"] == 1
     assert set(records[0].evidence) <= set(EVIDENCE_KINDS)
-    again = _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+    again = _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
     assert again.skipped == (task["task_id"],)
     assert len(fake.repo(TARGET).issues) == 1
 
@@ -1057,11 +1111,11 @@ def test_u06_label_failure_never_creates_an_issue_or_advances_the_cursor(ledgers
     task = _task()
 
     with pytest.raises(BlockedError):
-        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert fake.repo(TARGET).issues == []
     assert _post_issue_count(fake) == 0, "labels must succeed before the issue is created"
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
     assert ledger.get_intent(task["task_id"]).state == "abandoned"
 
 
@@ -1188,7 +1242,7 @@ def test_u06_write_record_is_verifiable_and_ledger_compatible(ledgers: Any) -> N
     # digest is durable on the intent (the ledger's own field), not in the evidence.
     ledger = ledgers()
     driver = _driver(ledger, writer)
-    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    planned = driver.plan(UPSTREAM, REF, STREAM, [_event(task)]).events[0]
     driver.intent(planned)
     snapshot = writer.find_task_issue(task["task_id"])
     assert snapshot is not None
@@ -1198,7 +1252,7 @@ def test_u06_write_record_is_verifiable_and_ledger_compatible(ledgers: Any) -> N
     driver.record(planned, evidence=record.evidence())
     stored = ledger.find_task(task["task_id"])
     assert stored is not None
-    assert ledger.list_records(TARGET) == [stored]
+    assert ledger.list_records(UPSTREAM) == [stored]
     assert set(stored.evidence) <= set(EVIDENCE_KINDS)
     validate_evidence(stored.evidence)
     assert stored.evidence["issue_number"] == issue["number"]
@@ -1232,7 +1286,7 @@ def test_u06_write_record_evidence_is_accepted_by_the_remote_ledger() -> None:
         )
         driver = _driver(ledger, writer)
         task = _task()
-        planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+        planned = driver.plan(UPSTREAM, REF, STREAM, [_event(task)]).events[0]
         driver.intent(planned)
         snapshot = driver.create(planned)
         proven = driver.verify(planned, snapshot)
@@ -1309,15 +1363,15 @@ def test_u06_prose_citation_of_another_task_id_never_blocks(ledgers: Any) -> Non
     found_a = writer.find_task_issue(task_a["task_id"])
     assert found_a is not None and found_a.number == 1, "A's own envelope still matches"
 
-    outcome = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task_b), _event(task_c)])
+    outcome = _driver(ledger, writer).run(UPSTREAM, REF, "releases", [_event(task_b), _event(task_c)])
 
     assert outcome.created == (task_b["task_id"], task_c["task_id"])
     assert len(fake.repo(TARGET).issues) == 3
-    cursor = ledger.get_cursor(TARGET, REF, "releases")
+    cursor = ledger.get_cursor(UPSTREAM, REF, "releases")
     assert cursor is not None and cursor.position == 2, "the scan kept making progress"
     assert ledger.get_intent(task_b["task_id"]).state == "verified"
     assert ledger.get_intent(task_c["task_id"]).state == "verified"
-    assert ledger.blocked_intents(TARGET) == []
+    assert ledger.blocked_intents(UPSTREAM) == []
 
 
 def test_u06_plain_resolve_restores_creating_and_never_creates(ledgers: Any) -> None:
@@ -1336,7 +1390,7 @@ def test_u06_plain_resolve_restores_creating_and_never_creates(ledgers: Any) -> 
     task = _task()
     ledger = ledgers()
     with pytest.raises(BlockedError):
-        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     resolved = ledger.resolve_block(
         task["task_id"],
@@ -1346,11 +1400,11 @@ def test_u06_plain_resolve_restores_creating_and_never_creates(ledgers: Any) -> 
     assert resolved.state == "creating", "no issue number is known, so creating is the honest state"
 
     with pytest.raises(BlockedError) as caught:
-        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
     assert caught.value.reason == "create-outcome-unknown"
     assert _post_issue_count(fake) == 1, "the default resolve path never re-POSTs"
     assert fake.repo(TARGET).issues == []
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
 
 
 # --------------------------------------------------------------------------
@@ -1396,12 +1450,12 @@ def test_u06_damaged_envelopes_block_instead_of_creating_a_duplicate(ledgers: An
     ledger = ledgers()
 
     with pytest.raises(BlockedError) as caught:
-        _driver(ledger, _writer(fake)).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, _writer(fake)).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert caught.value.task_id == task["task_id"]
     assert _post_issue_count(fake) == 0, "a damaged envelope must never become a second issue"
     assert len(fake.repo(TARGET).issues) == 1
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
 
 
 # --------------------------------------------------------------------------
@@ -1455,7 +1509,7 @@ def test_u06_foreign_task_id_in_display_text_is_neutralised_and_creates(ledgers:
     ledger = ledgers()
     writer = _writer(fake)
 
-    outcome = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
+    outcome = _driver(ledger, writer).run(UPSTREAM, REF, "releases", [_event(task)])
 
     assert outcome.created == (task["task_id"],), "the stream must proceed"
     assert _post_issue_count(fake) == 1
@@ -1473,10 +1527,10 @@ def test_u06_foreign_task_id_in_display_text_is_neutralised_and_creates(ledgers:
     else:
         assert envelope["acceptance"][0] == f"Confirm against {neutralised}"
     assert issue["title"] == expected_title, "the GitHub issue title carries the neutralised text"
-    cursor = ledger.get_cursor(TARGET, REF, "releases")
+    cursor = ledger.get_cursor(UPSTREAM, REF, "releases")
     assert cursor is not None and cursor.position == 1
-    assert ledger.blocked_intents(TARGET) == []
-    again = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
+    assert ledger.blocked_intents(UPSTREAM) == []
+    again = _driver(ledger, writer).run(UPSTREAM, REF, "releases", [_event(task)])
     assert again.skipped == (task["task_id"],), "and there is no permanent block"
 
 
@@ -1492,7 +1546,7 @@ def test_u06_two_foreign_task_ids_in_one_title_are_both_neutralised(ledgers: Any
     ledger = ledgers()
     writer = _writer(fake)
 
-    outcome = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
+    outcome = _driver(ledger, writer).run(UPSTREAM, REF, "releases", [_event(task)])
 
     assert outcome.created == (task["task_id"],)
     issue = fake.repo(TARGET).issues[0]
@@ -1503,9 +1557,9 @@ def test_u06_two_foreign_task_ids_in_one_title_are_both_neutralised(ledgers: Any
     assert set(TASK_ID_TOKEN_RE.findall(body)) == {task["task_id"]}
     assert parse_issue_body(body)["title"] == expected_title
     assert issue["title"] == expected_title
-    cursor = ledger.get_cursor(TARGET, REF, "releases")
+    cursor = ledger.get_cursor(UPSTREAM, REF, "releases")
     assert cursor is not None and cursor.position == 1
-    assert ledger.blocked_intents(TARGET) == []
+    assert ledger.blocked_intents(UPSTREAM) == []
 
 
 # --------------------------------------------------------------------------
@@ -1617,11 +1671,11 @@ def test_u06_malformed_created_issue_number_blocks(ledgers: Any) -> None:
     writer = _writer(fake)
 
     with pytest.raises(BlockedError) as caught:
-        _driver(ledger, writer).run(TARGET, REF, STREAM, [_event(task)])
+        _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
 
     assert caught.value.reason == "create-failed"
     assert _post_issue_count(fake) == 1, "a malformed 201 is never retried"
-    assert ledger.get_cursor(TARGET, REF, STREAM) is None
+    assert ledger.get_cursor(UPSTREAM, REF, STREAM) is None
     assert ledger.get_intent(task["task_id"]).state == "abandoned"
     assert fake.repo(TARGET).issues == []
     assert writer.record_for(task["task_id"]) is None
@@ -1640,7 +1694,7 @@ def test_u06_created_issue_echo_without_the_task_id_is_refused(ledgers: Any) -> 
     ledger = ledgers()
     writer = _writer(fake)
     driver = _driver(ledger, writer)
-    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
+    planned = driver.plan(UPSTREAM, REF, STREAM, [_event(task)]).events[0]
     driver.intent(planned)
 
     with pytest.raises(NetworkError) as caught:
