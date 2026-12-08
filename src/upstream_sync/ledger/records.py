@@ -864,6 +864,15 @@ def validate_lease_seconds(value: Any) -> float:
     """Validate a lease duration: a finite number of seconds in ``(0, MAX_LEASE_SECONDS]``."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ContractError("lease_seconds must be a number", detail=repr(value))
+    if isinstance(value, int):
+        # Compare the integer exactly: ``math.isfinite(10**400)`` raises OverflowError while
+        # converting to float, so an enormous int must be bounded before the float path.
+        if not 0 < value <= MAX_LEASE_SECONDS:
+            raise ContractError(
+                f"lease_seconds must be at most {MAX_LEASE_SECONDS} (one day) and positive",
+                detail=repr(value),
+            )
+        return float(value)
     if not math.isfinite(value):
         raise ContractError(
             "lease_seconds must be finite",

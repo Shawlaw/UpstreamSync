@@ -29,6 +29,18 @@ Remote ledger
     configured here: until the reusable workflow supplies one, a lease held by a
     killed runner is reclaimed only by expiry (``PROTOCOL.md`` §Claim 与证据), never by
     guessing that its owner is gone.
+
+Dedicated state token
+    The remote ledger needs ``contents: write`` for the ``upstream-state`` ref write
+    step only (``DESIGN.md`` §状态与幂等).  A GitHub Actions job cannot scope its
+    ``GITHUB_TOKEN`` permissions to one step, so the workflow may pass a dedicated
+    fine-grained PAT in ``UPSTREAM_SYNC_STATE_TOKEN``: when it is set and
+    ``state_mode = "remote"``, the :class:`~upstream_sync.ledger.RemoteLedger` is built
+    on its own :class:`~upstream_sync.github.api.GitHubClient` carrying that token,
+    while every other GitHub call (repository/visibility reads, issue writes) keeps the
+    normal client.  When it is unset, the ledger uses the normal client and a write
+    fails closed with ``AuthError`` if that token lacks ``contents: write``.  The value
+    is never logged, never placed in a URL and never echoed in a report or an exception.
 """
 
 from __future__ import annotations
@@ -45,6 +57,9 @@ from .ledger import Ledger, LocalLedger, RemoteLedger
 STATE_DIRECTORY = ".upstream-sync"
 #: File name of the local SQLite ledger inside :data:`STATE_DIRECTORY`.
 LEDGER_FILE = "ledger.sqlite"
+#: Optional fine-grained PAT with contents read/write limited to the target repository;
+#: used only for the ``upstream-state`` ledger writes (never for issue writes or reads).
+STATE_TOKEN_ENV = "UPSTREAM_SYNC_STATE_TOKEN"
 
 
 def build_client(token: str | None = None) -> GitHubClient:
@@ -68,7 +83,9 @@ def open_ledger(
     config: Config,
     state_path: str | os.PathLike[str] | None = None,
     client: GitHubClient | None = None,
-) -> Ledger:
+    *,
+    read_only: bool = False,
+) -> Ledger | None:
     """Open the durable state store selected by ``config.state_mode``.
 
     ``local`` opens (creating when absent) :class:`~upstream_sync.ledger.LocalLedger`
@@ -78,14 +95,45 @@ def open_ledger(
     ``upstream-state`` CAS document.  ``client`` is only used for the remote backend
     (it must structurally satisfy the state-store protocol); when omitted a client is
     built.
+
+    ``read_only=True`` is for a dry run: a local ledger is opened read-only
+    (``file:…?mode=ro``, no directory/file/sidecar created, no writer lock) so the
+    printed plan uses the recorded cursors, and ``None`` is returned when the file does
+    not exist ("no state yet").  A remote ledger is read through the same GET-only
+    backend either way; its document is only written by a mutating call, which never
+    happens in a read-only scan.
+
+    For ``state_mode = "remote"`` the optional :data:`STATE_TOKEN_ENV` token is used for
+    the returned ledger's client only: the remote ledger gets its own
+    :class:`~upstream_sync.github.api.GitHubClient` so the ``upstream-state`` writes are
+    the only writes carrying that dedicated token.  Everything else keeps ``client``.
+    The one exception is a read-only ``GET /repos/<target>`` that
+    :meth:`~upstream_sync.github.api.GitHubClient.read_state_ledger` issues while the
+    ledger document does not exist yet, to tell "no ledger" apart from "repository not
+    visible"; it is a read and uses the dedicated client because it is part of the
+    ledger's own read path.
     """
     if not isinstance(config, Config):
         raise ConfigError("open_ledger requires a validated Config", detail=type(config).__name__)
     if config.state_mode == "local":
         path = Path(state_path) if state_path is not None else default_local_state_path(config)
+        if read_only:
+            # "No local ledger yet" is simply no state; never create the file to read it.
+            return LocalLedger(path, read_only=True) if path.is_file() else None
         return LocalLedger(path)
-    store = client if client is not None else build_client()
+    normal_store = client if client is not None else build_client()
+    state_token = _state_token()
+    store = build_client(state_token) if state_token is not None else normal_store
     return RemoteLedger(store, config.repository)
+
+
+def _state_token() -> str | None:
+    """The optional dedicated ledger token from :data:`STATE_TOKEN_ENV`, if set."""
+    value = os.environ.get(STATE_TOKEN_ENV)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
 
 
 def in_github_actions() -> bool:
@@ -96,6 +144,7 @@ def in_github_actions() -> bool:
 __all__ = [
     "LEDGER_FILE",
     "STATE_DIRECTORY",
+    "STATE_TOKEN_ENV",
     "build_client",
     "default_local_state_path",
     "in_github_actions",

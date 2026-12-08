@@ -455,6 +455,76 @@ def test_u01_scan_dry_run_makes_no_write_calls(
     assert _snapshot(tmp_path) == before
 
 
+def test_u01_scan_dry_run_reads_the_existing_local_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCAN-R1-F2: after an --apply the dry run must print the plan --apply would execute."""
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path, _U01_CONFIG.replace('baseline = "explicit"', 'baseline = "head"'))
+    assert main(["scan", "--config", str(path), "--apply"]) == 0
+    capsys.readouterr()
+    pinned = fake.repo("Example/Upstream").head
+    fake.repo("Example/Upstream").add_chain(2)
+    before = _snapshot(tmp_path)
+
+    assert main(["scan", "--config", str(path), "--dry-run", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state_source"] == "ledger"
+    stream = payload["upstreams"][0]["streams"][0]
+    assert stream["anomaly"] == "fast-forward"
+    assert stream["planned"] == 1
+    assert stream["cursor_before"]["sha"] == pinned
+    assert fake.repo("Example/Consumer").issues == []
+    assert _snapshot(tmp_path) == before, "the read-only open must not create or touch a file"
+
+
+def test_u01_scan_dry_run_reports_a_blocked_ledger_intent(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SCAN-R1-F3: a dry run over a wedged stream must not report green."""
+    from upstream_sync.ledger import LocalLedger
+
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path, _U01_CONFIG.replace('baseline = "explicit"', 'baseline = "head"'))
+    assert main(["scan", "--config", str(path), "--apply"]) == 0
+    capsys.readouterr()
+    state_path = tmp_path / ".upstream-sync" / "ledger.sqlite"
+    task_id = "task-" + "5" * 64
+    with LocalLedger(state_path) as ledger:
+        ledger.begin_intent(
+            task_id,
+            event_id="commit-range:range",
+            repo="Example/Upstream",
+            ref="refs/heads/main",
+            stream="commits",
+            payload={"title": "synthetic blocked event"},
+        )
+        ledger.abandon_intent(task_id, "verify-failed")
+
+    assert main(["scan", "--config", str(path), "--dry-run", "--json"]) == 6
+    payload = json.loads(capsys.readouterr().out)
+    stream = payload["upstreams"][0]["streams"][0]
+    assert stream["status"] == "blocked"
+    assert stream["blocked"][0]["task_id"] == task_id
+    assert fake.repo("Example/Consumer").issues == []
+
+
+def test_u01_scan_rejects_state_with_remote_mode(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ruling (c): --state with state_mode=remote is a usage error, never silently ignored."""
+    path = _write_config(tmp_path, _U01_CONFIG.replace('state_mode = "local"', 'state_mode = "remote"'))
+    assert main(["scan", "--config", str(path), "--dry-run", "--state", str(tmp_path / "x.sqlite")]) == 2
+    assert "--state" in capsys.readouterr().err
+
+
 def test_u01_scan_invalid_config_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = _write_config(tmp_path, _U01_CONFIG.replace('priority = "P2"', 'priority = "P9"'))
     assert main(["scan", "--config", str(path), "--dry-run"]) == 2

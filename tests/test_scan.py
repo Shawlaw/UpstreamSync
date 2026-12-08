@@ -37,8 +37,9 @@ from typing import Any
 
 import pytest
 from support.fake_github import FakeGitHub, FakeRepo, FakeTransport
-from support.gitgraph import SyntheticGraph, make_client
+from support.gitgraph import FAKE_TOKEN, SyntheticGraph, make_client
 
+from upstream_sync import runtime
 from upstream_sync.config import Config, UpstreamConfig, WatchConfig
 from upstream_sync.contracts import verify_task_identity
 from upstream_sync.errors import (
@@ -55,7 +56,7 @@ from upstream_sync.github.api import (
     GitHubClient,
 )
 from upstream_sync.github.transport import NotFoundError
-from upstream_sync.ledger import LocalLedger, RemoteLedger
+from upstream_sync.ledger import LocalLedger, PlannedEvent, RemoteLedger, ScanDriver
 from upstream_sync.ledger.records import validate_owner
 from upstream_sync.scan import _default_owner, run_scan
 from upstream_sync.taskgen import parse_issue_body, point_event_anchor
@@ -112,7 +113,10 @@ class Harness:
 
     def run(self, *, apply: bool, **options: Any) -> Any:
         options.setdefault("in_actions", False)
-        options.setdefault("state_path", self.state_path)
+        if self.config.state_mode == "local":
+            options.setdefault("state_path", self.state_path)
+        elif options.get("state_path") is None:
+            options.pop("state_path", None)
         options.setdefault(
             "driver_options",
             {
@@ -157,6 +161,15 @@ def _harness(tmp_path: Path, **config_options: Any) -> Harness:
 
 def _snapshot(root: Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+
+def _file_fingerprint(root: Path) -> dict[str, tuple[int, int]]:
+    """Byte-identity proxy for every file under ``root`` (size + mtime)."""
+    return {
+        path.relative_to(root).as_posix(): (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
 
 
 def _post_issue_calls(fake: FakeGitHub) -> list[Any]:
@@ -1043,3 +1056,362 @@ def test_scan_can_use_an_injected_remote_ledger(tmp_path: Path) -> None:
     report = harness.run(apply=True, ledger=remote)
     assert report.exit_code == 0
     assert remote.get_cursor(UPSTREAM, BRANCH_REF, "commits") is not None
+
+
+# --------------------------------------------------------------------------
+# Repair round 1 (SCAN-R1 findings and lead rulings)
+# --------------------------------------------------------------------------
+def test_scan_first_baseline_with_a_divergent_baseline_is_blocked_not_success(
+    tmp_path: Path,
+) -> None:
+    """SCAN-R1-F1: a blocking first baseline must never be relabelled as success."""
+    harness = _harness(tmp_path, track=("commits",), baseline="explicit")
+    harness.upstream.add_chain(2)
+    orphan = harness.upstream.add_commit(parents=[], message="orphan", branch="other")
+
+    report = harness.run(apply=True, baselines={UPSTREAM_ID: orphan.sha})
+    assert report.exit_code == EXIT_STATE
+    payload = report.as_dict()
+    assert payload["ok"] is False
+    assert payload["upstreams"][0]["status"] == "blocked"
+    stream = payload["upstreams"][0]["streams"][0]
+    assert stream["status"] == "blocked"
+    assert stream["anomaly"] == "force-push"
+    assert stream["next_action"]
+    tasks = harness.tasks()
+    assert len(tasks) == 1
+    assert tasks[0]["type"] == "upstream.history-reset"
+    cursor = harness.cursor("commits")
+    assert cursor is not None and cursor.sha == orphan.sha
+
+
+def test_scan_dry_run_with_a_divergent_baseline_plans_the_reset_without_writing(
+    tmp_path: Path,
+) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="explicit")
+    harness.upstream.add_chain(2)
+    orphan = harness.upstream.add_commit(parents=[], message="orphan", branch="other")
+    before = _snapshot(tmp_path)
+    report = harness.run(apply=False, baselines={UPSTREAM_ID: orphan.sha})
+    assert report.exit_code == 0
+    stream = report.as_dict()["upstreams"][0]["streams"][0]
+    assert stream["anomaly"] == "force-push"
+    assert stream["planned"] == 1
+    assert harness.issues() == []
+    assert _snapshot(tmp_path) == before
+
+
+def test_scan_first_baseline_with_an_unreachable_history_is_blocked(tmp_path: Path) -> None:
+    """SCAN-R1-F1: an undecidable ancestry is a BLOCK, not a successful first baseline."""
+    harness = _harness(tmp_path, track=("commits",), baseline="explicit")
+    harness.upstream.add_chain(3)
+    chain = _linear_range(harness.upstream, next(iter(harness.upstream.commits)), harness.upstream.head)
+    baseline = chain[0]
+    del harness.upstream.commits[chain[1]]  # an unreadable parent makes ancestry undecidable
+
+    report = harness.run(apply=True, baselines={UPSTREAM_ID: baseline})
+    assert report.exit_code == EXIT_STATE
+    stream = report.as_dict()["upstreams"][0]["streams"][0]
+    assert stream["status"] == "blocked"
+    assert stream["anomaly"] == "unreachable"
+    assert harness.issues() == []
+    cursor = harness.cursor("commits")
+    assert cursor is not None and cursor.sha == baseline
+
+
+# --------------------------------------------------------------------------
+# SCAN-R1-F2: a local dry run reads the existing ledger (read-only)
+# --------------------------------------------------------------------------
+def test_scan_local_dry_run_reads_the_existing_ledger_and_reports_the_real_plan(
+    tmp_path: Path,
+) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.run(apply=True)
+    pinned = harness.upstream.head
+    harness.upstream.add_chain(2)
+
+    before = _snapshot(tmp_path)
+    before_files = _file_fingerprint(tmp_path)
+    report = harness.run(apply=False)
+    assert report.exit_code == 0
+    payload = report.as_dict()
+    assert payload["state_source"] == "ledger"
+    stream = payload["upstreams"][0]["streams"][0]
+    assert stream["status"] == "planned"
+    assert stream["anomaly"] == "fast-forward"
+    assert stream["planned"] == 1
+    assert stream["cursor_before"]["sha"] == pinned
+    assert _snapshot(tmp_path) == before, "the read-only open must not create or touch a file"
+    assert _file_fingerprint(tmp_path) == before_files, "the store must stay byte-identical"
+    assert harness.issues() == []
+
+
+def test_scan_local_dry_run_reports_a_recorded_rewrite_as_blocked(tmp_path: Path) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.run(apply=True)
+    harness.upstream.add_commit(parents=[], message="rewritten root", branch="main")
+    assert harness.run(apply=True).exit_code == EXIT_STATE
+    before = _snapshot(tmp_path)
+
+    report = harness.run(apply=False)
+    assert report.exit_code == EXIT_STATE
+    stream = report.as_dict()["upstreams"][0]["streams"][0]
+    assert stream["status"] == "blocked"
+    assert stream["blocked"][0]["reason"] == "rebaseline-required"
+    assert _snapshot(tmp_path) == before
+
+
+# --------------------------------------------------------------------------
+# SCAN-R1-F3: a dry run surfaces BLOCKED ledger intents (never drives run())
+# --------------------------------------------------------------------------
+def _abandon_intent(harness: Harness, task_id: str, *, stream: str = "commits") -> None:
+    with harness.open_ledger() as ledger:
+        ledger.begin_intent(
+            task_id,
+            event_id="commit-range:range",
+            repo=UPSTREAM,
+            ref=BRANCH_REF,
+            stream=stream,
+            payload={"title": "synthetic blocked event"},
+        )
+        ledger.abandon_intent(task_id, "verify-failed")
+
+
+def test_scan_dry_run_reports_a_blocked_intent_in_local_state(tmp_path: Path) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.run(apply=True)
+    task_id = "task-" + "3" * 64
+    _abandon_intent(harness, task_id)
+    before = _snapshot(tmp_path)
+
+    report = harness.run(apply=False)
+    assert report.exit_code == EXIT_STATE
+    payload = report.as_dict()
+    assert payload["state_source"] == "ledger"
+    stream = payload["upstreams"][0]["streams"][0]
+    assert stream["status"] == "blocked"
+    assert stream["blocked"][0]["task_id"] == task_id
+    assert stream["blocked"][0]["reason"] == "verify-failed"
+    assert stream["next_action"]
+    assert _snapshot(tmp_path) == before
+
+
+def test_scan_dry_run_reports_a_blocked_intent_in_remote_state(tmp_path: Path) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head", state_mode="remote")
+    harness.run(apply=True)
+    task_id = "task-" + "4" * 64
+    remote = RemoteLedger(harness.client, TARGET)
+    try:
+        remote.begin_intent(
+            task_id,
+            event_id="commit-range:range",
+            repo=UPSTREAM,
+            ref=BRANCH_REF,
+            stream="commits",
+            payload={"title": "synthetic blocked event"},
+        )
+        remote.abandon_intent(task_id, "verify-failed")
+    finally:
+        remote.close()
+    document_before = _state_document(harness.fake)
+
+    report = harness.run(apply=False)
+    assert report.exit_code == EXIT_STATE
+    stream = report.as_dict()["upstreams"][0]["streams"][0]
+    assert stream["status"] == "blocked"
+    assert stream["blocked"][0]["task_id"] == task_id
+    assert _state_document(harness.fake) == document_before, "a dry run never writes the state doc"
+
+
+# --------------------------------------------------------------------------
+# SCAN-R1-F4: crash recovery runs even on no-work paths
+# --------------------------------------------------------------------------
+def _fail_first_record(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make ``ScanDriver.record`` raise once (a kill between commit_cursor and record)."""
+    original = ScanDriver.record
+    failures: list[str] = []
+
+    def record_once(self: ScanDriver, event: PlannedEvent, **options: object) -> object:
+        if not failures:
+            failures.append(event.task_id)
+            raise RuntimeError("simulated kill between commit_cursor and record")
+        return original(self, event, **options)
+
+    monkeypatch.setattr(ScanDriver, "record", record_once)
+    return failures
+
+
+def test_scan_recovers_a_lost_disposition_on_the_rebaseline_required_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.run(apply=True)
+    harness.upstream.add_commit(parents=[], message="rewritten root", branch="main")
+    failures = _fail_first_record(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated kill"):
+        harness.run(apply=True)
+    assert failures
+    task_id = failures[0]
+    with harness.open_ledger() as ledger:
+        assert ledger.get_intent(task_id).state == "verified"
+        assert ledger.find_task(task_id) is None
+    monkeypatch.undo()
+
+    report = harness.run(apply=True)
+    assert report.exit_code == EXIT_STATE
+    assert len(harness.issues()) == 1
+    with harness.open_ledger() as ledger:
+        assert ledger.find_task(task_id) is not None
+        pending = ledger.pending_intents(UPSTREAM, ref=BRANCH_REF, stream="commits")
+        assert all(intent.task_id != task_id for intent in pending)
+
+
+def test_scan_rebaseline_recovers_a_lost_disposition_before_rewinding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.run(apply=True)
+    added = [commit.sha for commit in harness.upstream.add_chain(2)]
+    failures = _fail_first_record(monkeypatch)
+    with pytest.raises(RuntimeError, match="simulated kill"):
+        harness.run(apply=True)
+    assert failures
+    task_id = failures[0]
+    with harness.open_ledger() as ledger:
+        assert ledger.find_task(task_id) is None
+        assert ledger.get_intent(task_id).state == "verified"
+    monkeypatch.undo()
+
+    # The re-baseline settles the empty plan before rewinding the cursor: the lost record
+    # is written while recoverable_intents can still see the verified intent.
+    report = harness.run(apply=True, baselines={UPSTREAM_ID: added[-1]})
+    assert report.exit_code == 0
+    with harness.open_ledger() as ledger:
+        assert ledger.find_task(task_id) is not None
+        assert ledger.get_cursor(UPSTREAM, BRANCH_REF, "commits").sha == added[-1]
+
+
+# --------------------------------------------------------------------------
+# Lead rulings on the residuals
+# --------------------------------------------------------------------------
+def test_scan_pin_head_does_not_skip_unprocessed_releases(tmp_path: Path) -> None:
+    """Ruling (a): --pin-head never re-pins a recorded release floor."""
+    harness = _harness(tmp_path, track=("releases",), baseline="head")
+    harness.upstream.add_release("v1", release_id=1)
+    harness.upstream.add_release("v2", release_id=2)
+    harness.run(apply=True)
+    assert harness.cursor("releases").event_id == "release:2"
+    harness.upstream.add_release("v3", release_id=3)
+
+    report = harness.run(apply=True, pin_head=True)
+    assert report.exit_code == 0
+    stream = report.as_dict()["upstreams"][0]["streams"][0]
+    assert stream["status"] == "applied"
+    tasks = harness.tasks()
+    assert len(tasks) == 1
+    assert tasks[0]["upstream"]["event_id"] == "release:3"
+    assert harness.cursor("releases").event_id == "release:3"
+
+
+def test_scan_pin_head_rebaselines_commits_but_still_processes_releases(
+    tmp_path: Path,
+) -> None:
+    harness = _harness(tmp_path, track=("commits", "releases"), baseline="head")
+    harness.upstream.add_release("v1", release_id=1)
+    harness.run(apply=True, pin_head=True)
+    added = [commit.sha for commit in harness.upstream.add_chain(2)]
+    harness.upstream.add_release("v2", release_id=2)
+
+    report = harness.run(apply=True, pin_head=True)
+    assert report.exit_code == 0
+    streams = {stream["stream"]: stream for stream in report.as_dict()["upstreams"][0]["streams"]}
+    assert streams["commits"]["status"] == "rebased"
+    assert streams["commits"]["created"] == []
+    assert streams["releases"]["status"] == "applied"
+    tasks = harness.tasks()
+    assert [task["upstream"]["event_id"] for task in tasks] == ["release:2"]
+    assert harness.cursor("commits").sha == added[-1]
+
+
+def test_scan_state_path_with_remote_mode_is_a_usage_error(tmp_path: Path) -> None:
+    """Ruling (c): --state is meaningless for the remote ledger and must not be ignored."""
+    harness = _harness(tmp_path, track=("commits",), baseline="head", state_mode="remote")
+    with pytest.raises(UsageError) as excinfo:
+        harness.run(apply=False, state_path=tmp_path / "ignored.sqlite")
+    assert excinfo.value.exit_code == 2
+    assert "--state" in str(excinfo.value)
+    assert harness.fake.requests == []
+
+
+def test_scan_renamed_target_is_blocked_before_any_write(tmp_path: Path) -> None:
+    """Ruling (e): a renamed target is detected like a renamed upstream."""
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.target.full_name = "Example/Consumer-Renamed"
+    report = harness.run(apply=True)
+    assert report.exit_code == EXIT_STATE
+    payload = report.as_dict()
+    assert payload["upstreams"][0]["status"] == "blocked"
+    stream = payload["upstreams"][0]["streams"][0]
+    assert stream["blocked"][0]["reason"] == "repository-renamed"
+    assert "target repository" in stream["detail"]
+    assert harness.issues() == []
+    assert not harness.state_path.exists()
+    assert {request.method for request in harness.fake.requests} == {"GET"}
+
+
+# --------------------------------------------------------------------------
+# dedicated state token (UPSTREAM_SYNC_STATE_TOKEN)
+# --------------------------------------------------------------------------
+def test_scan_state_token_is_used_only_for_ledger_requests_and_never_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path, track=("commits",), baseline="head", state_mode="remote")
+    state_token = "scan-state-ledger-token"
+    monkeypatch.setenv(runtime.STATE_TOKEN_ENV, state_token)
+
+    def factory(token: str | None = None) -> GitHubClient:
+        return GitHubClient(
+            token,
+            transport=FakeTransport(harness.fake),
+            sleep=lambda _delay: None,
+            max_attempts=1,
+        )
+
+    monkeypatch.setattr(runtime, "build_client", factory)
+    assert harness.run(apply=True).exit_code == 0  # pins the cursor -> ledger writes
+    harness.upstream.add_chain(2)
+    report = harness.run(apply=True)  # one issue -> normal client; ledger writes -> state token
+    assert report.exit_code == 0
+    assert len(harness.issues()) == 1
+
+    normal_bearer = f"Bearer {FAKE_TOKEN}"
+    state_bearer = f"Bearer {state_token}"
+    target_path = f"/repos/{TARGET}"
+    target_tokens: list[str | None] = []
+    seen_state = False
+    seen_normal = False
+    for request in harness.fake.requests:
+        bearer = request.header("Authorization")
+        if (
+            "/contents/.upstream-sync/state.json" in request.path
+            or request.path.endswith("/git/refs")
+            or request.path.startswith(f"/repos/{TARGET}/git/ref")
+        ):
+            # Every request that reads or writes the ledger document / state ref.
+            assert bearer == state_bearer, request.path
+            seen_state = True
+        elif request.path == target_path:
+            # The preflight target read uses the normal client; the absent-ledger
+            # disambiguation read inside read_state_ledger uses the ledger client.
+            assert bearer in {normal_bearer, state_bearer}, request.path
+            target_tokens.append(bearer)
+        else:
+            assert bearer == normal_bearer, request.path
+            seen_normal = True
+    assert seen_state, "the remote ledger must have written through the state client"
+    assert seen_normal, "issue/read requests must keep the normal client"
+    assert normal_bearer in target_tokens  # preflight / writer target reads
+    assert state_bearer in target_tokens  # the ledger's absent-document disambiguation read
+    assert state_token not in json.dumps(report.as_dict())
+    assert state_token not in repr(report)
+    assert state_token not in json.dumps({"upstreams": [upstream.as_dict() for upstream in report.upstreams]})

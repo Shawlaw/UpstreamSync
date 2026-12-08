@@ -13,12 +13,13 @@ Command surface (see ``docs/architecture.md`` for the module contract):
 * ``upstream-sync validate`` — strictly load and validate a configuration and
   print its effective summary.
 * ``upstream-sync scan`` — the scanner.  ``--dry-run`` performs the same real
-  **read-only** API calls as ``--apply`` but writes nothing (no issue, no cursor, no
-  state document, no new file), so the plan it prints is the plan ``--apply`` would
-  execute.  ``--apply`` creates issues and advances the ledger through the ordered
+  **read-only** API calls as ``--apply`` and reads an existing local ledger read-only
+  (creating nothing), so the plan it prints is the plan ``--apply`` would execute.
+  ``--apply`` creates issues and advances the ledger through the ordered
   ``intent -> create -> verify -> commit_cursor -> record`` protocol.  ``--baseline
   ID=SHA`` and ``--pin-head`` are the two explicit first-baseline/re-baseline
-  decisions; ``--state PATH`` overrides the local ledger path.
+  decisions; ``--state PATH`` overrides the local ledger path (it is a usage error in
+  ``state_mode = "remote"``).
 * ``upstream-sync status|export|reconcile`` — wired to the validated
   configuration.  The ledger does not exist yet in this milestone, so these
   commands honestly report an empty state (exit code 0) instead of inventing
@@ -212,8 +213,8 @@ def _print_scan_report(report: ScanReport) -> None:
     print(f"scan {mode}  {report.repository}  state={report.state_mode} ({report.state_source})")
     if report.state_source == "not-opened":
         print(
-            "  ledger state  not read: a dry run creates no local ledger; every stream is "
-            "planned from scratch (run --apply to establish cursors)"
+            "  ledger state  no local ledger exists yet: the dry run created nothing and every "
+            "stream is planned as a first baseline (run --apply to establish cursors)"
         )
     for upstream in report.upstreams:
         head = upstream.head_sha or "-"
@@ -413,8 +414,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help=(
-            "perform the real read-only API calls and print the plan; no issue, cursor, "
-            "state document or file is written"
+            "perform the real read-only API calls, read an existing local ledger read-only, "
+            "and print the plan --apply would execute; writes no issue, cursor, state document "
+            "or file"
         ),
     )
     scan_mode.add_argument(
@@ -429,14 +431,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="ID=SHA",
         help=(
-            "explicit baseline for the upstream id (repeatable); on a stream that already has "
-            "a cursor this is an explicit re-baseline and never creates tasks for the skipped history"
+            "explicit baseline for the upstream id (repeatable); on a stream that already has a "
+            "cursor this is an explicit re-baseline and never creates tasks for the skipped "
+            "history (an older sha re-plans history from it, because task ids bind the range "
+            "boundaries)"
         ),
     )
     scan_parser.add_argument(
         "--pin-head",
         action="store_true",
-        help="pin the current head (commits) / newest release (releases) as the baseline",
+        help=(
+            "pin a stream that has no cursor (commits at head, releases at the newest release) or "
+            "explicitly re-baseline an existing commits cursor after a rewrite; it never re-pins "
+            "a recorded releases floor"
+        ),
     )
     scan_parser.add_argument(
         "--state",

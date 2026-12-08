@@ -64,7 +64,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any
 
-from ..errors import ContractError
+from ..errors import ContractError, StateError
 from .base import Ledger, WriterLeaseHandle
 from .records import (
     BLOCKING_CURSOR_INTENT_STATES,
@@ -396,6 +396,19 @@ class LocalLedger(Ledger):
         ``after_lease_row``, ``after_record_row``, ``before_commit``) inside every write
         transaction.  Raising from it aborts the transaction, which is how the crash-safety
         tests prove that a half-written state is impossible.
+    read_only:
+        Open an **existing** store for reading only (``scan --dry-run`` needs the recorded
+        cursors).  The file is opened with the SQLite URI ``file:…?mode=ro`` (plus
+        ``immutable=1`` only when no WAL sidecar exists, so a live or uncheckpointed WAL is
+        never ignored); the store's directory, database and sidecar lock are never created,
+        the writer is not disturbed and no migration or session claim runs.  A cleanly
+        closed store is read byte-for-byte without creating a WAL sidecar; reading a store
+        that still has a WAL may let SQLite recreate its ``-shm`` (inherent to read-only WAL
+        access), which is why the immutable fast path is restricted to a store without one.
+        An absent file is an error here — callers that want "no state" semantics check
+        ``Path.exists`` first.  Every mutating method refuses with
+        :class:`~upstream_sync.errors.StateError` (exit code 6) through the single guard in
+        :meth:`_transaction`, so a read-only open can never advance state.
 
     Crash recovery and leases
     -------------------------
@@ -404,7 +417,8 @@ class LocalLedger(Ledger):
     whose ``session`` is not the fresh one).  Without that, a process killed mid-scan would wedge
     its own retry for the whole lease TTL — the OS lock proves the writer is gone, so waiting for
     ``expires_at`` would be pure ceremony.  Each open therefore starts with zero leases and a new
-    :attr:`session` id.
+    :attr:`session` id.  A ``read_only`` open does none of that: it never writes and holds no
+    lease.
     """
 
     name = "local-sqlite"
@@ -416,6 +430,7 @@ class LocalLedger(Ledger):
         executor_mode: str = "local",
         clock: Callable[[], float] = time.time,
         fault_hook: Callable[[str], None] | None = None,
+        read_only: bool = False,
     ) -> None:
         self._path = Path(path)
         self._lock_path = self._path.with_name(self._path.name + ".lock")
@@ -424,9 +439,13 @@ class LocalLedger(Ledger):
         self._fault_hook = fault_hook
         self._guard = threading.RLock()
         self._closed = False
+        self._read_only = bool(read_only)
         self._session = uuid.uuid4().hex
         self._conn: sqlite3.Connection | None = None
         self._lock = OSFileLock(self._lock_path)
+        if self._read_only:
+            self._open_read_only()
+            return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if not self._lock.acquire():
             raise LeaseConflictError(
@@ -455,6 +474,85 @@ class LocalLedger(Ledger):
                 self._conn = None
             self._lock.release()
             raise
+
+    # -- read-only construction -------------------------------------------
+    def _open_read_only(self) -> None:
+        """Open the existing store without writing anything (no dir, lock, file or sidecar)."""
+        if not self._path.is_file():
+            raise LedgerError(
+                "the ledger file does not exist; a read-only open never creates it",
+                detail=str(self._path),
+            )
+        self._conn = self._connect_read_only()
+        try:
+            self._verify_read_only_schema()
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.close()
+            self._conn = None
+            raise
+
+    def _connect_read_only(self) -> sqlite3.Connection:
+        """Read-only SQLite connection that never creates a sidecar file for a clean store.
+
+        A cleanly closed WAL store has no ``-wal``/``-shm`` file, and ``immutable=1`` then
+        reads the main database without SQLite creating the WAL sidecars.  When a WAL sidecar
+        exists (a live writer, or a crashed writer's uncheckpointed commits) ``immutable=1``
+        would *ignore* those commits, so the plain ``mode=ro`` URI is used instead and the WAL
+        stays visible (SQLite may recreate a missing ``-shm`` next to it, which is inherent to
+        read-only WAL access).  The existence check is repeated right after an immutable open:
+        if a writer started in between, the connection is reopened in ``mode=ro`` so its WAL is
+        visible rather than silently stale.
+        """
+        resolved = self._path.resolve()
+        wal_path = Path(str(resolved) + "-wal")
+        shm_path = Path(str(resolved) + "-shm")
+
+        def connect(*, immutable: bool) -> sqlite3.Connection:
+            query = "&immutable=1" if immutable else ""
+            connection = sqlite3.connect(
+                f"{resolved.as_uri()}?mode=ro{query}",
+                uri=True,
+                isolation_level=None,
+                check_same_thread=False,
+                timeout=BUSY_TIMEOUT_MS / 1000,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            return connection
+
+        if wal_path.exists() or shm_path.exists():
+            return connect(immutable=False)
+        connection = connect(immutable=True)
+        if wal_path.exists() or shm_path.exists():  # pragma: no cover - writer raced the open
+            with contextlib.suppress(sqlite3.Error):
+                connection.close()
+            return connect(immutable=False)
+        return connection
+
+    def _verify_read_only_schema(self) -> None:
+        """Refuse a file that is not a supported ledger before any query trusts it."""
+        try:
+            rows = self._read_all("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1", ())
+        except LedgerError as exc:
+            raise StoreCorruptionError(
+                "the file is not an upstream-sync ledger",
+                detail=f"{self._path}: {exc.message}",
+            ) from exc
+        if not rows:
+            raise StoreCorruptionError(
+                "the file is not an upstream-sync ledger",
+                detail=f"{self._path}: no schema version is recorded",
+            )
+        version = int(rows[0][0])
+        if version != SCHEMA_VERSION:
+            raise LedgerError(
+                "the ledger schema is not the supported version for a read-only open",
+                detail=(
+                    f"{self._path}: stored schema {version}, this build reads {SCHEMA_VERSION}; "
+                    "run an --apply scan (or reconcile) first to migrate it"
+                ),
+            )
 
     # -- construction helpers ---------------------------------------------
     def _apply_pragmas(self) -> None:
@@ -567,6 +665,11 @@ class LocalLedger(Ledger):
         return self._mode
 
     @property
+    def read_only(self) -> bool:
+        """Whether this handle was opened for reading only (it never writes)."""
+        return self._read_only
+
+    @property
     def closed(self) -> bool:
         return self._closed
 
@@ -581,7 +684,10 @@ class LocalLedger(Ledger):
         return float(self._clock())
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"LocalLedger({str(self._path)!r}, mode={self._mode!r}, closed={self._closed})"
+        return (
+            f"LocalLedger({str(self._path)!r}, mode={self._mode!r}, "
+            f"read_only={self._read_only!r}, closed={self._closed})"
+        )
 
     def integrity_check(self) -> str:
         """``PRAGMA integrity_check`` (``"ok"`` for a healthy store)."""
@@ -600,7 +706,17 @@ class LocalLedger(Ledger):
 
     @contextlib.contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """One atomic write: ``BEGIN IMMEDIATE`` ... ``COMMIT`` (rollback on any exception)."""
+        """One atomic write: ``BEGIN IMMEDIATE`` ... ``COMMIT`` (rollback on any exception).
+
+        This is the single write gate of the store: a read-only handle refuses here, so every
+        mutating method (cursor, intent, record, lease) fails with
+        :class:`~upstream_sync.errors.StateError` before touching the database.
+        """
+        if self._read_only:
+            raise StateError(
+                "the ledger is opened read-only; refusing to write",
+                detail=str(self._path),
+            )
         with self._guard:
             connection = self._require_connection()
             try:

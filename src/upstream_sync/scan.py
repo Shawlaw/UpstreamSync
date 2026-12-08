@@ -39,13 +39,17 @@ stream)``:
     from ``security:<GHSA>@<updated_at>``, so an edited advisory is a new event.  An
     inaccessible advisory endpoint is BLOCKED, never reported as "no advisories".
 
-A dry run performs the same read-only API calls (so the plan is real) but opens no
-durable state it would have to create: with ``state_mode = "local"`` the ledger file
-is neither created nor read, so every stream is planned as a first baseline and
-``state_source`` is ``"not-opened"``.  A remote ledger is read-only to open (state
-document GETs only), so a cloud dry run reports the recorded cursors.  Passing an
-open ``ledger`` explicitly makes a dry run use it for reads; the scan never writes
-through it.
+A dry run performs the same read-only API calls (so the plan is real) and reads the
+state it needs without writing it.  With ``state_mode = "local"`` an **existing** ledger
+is opened read-only (SQLite ``file:…?mode=ro``; the file, its directory and its WAL
+sidecars are never created), so the plan is the plan ``--apply`` would execute; when no
+local ledger exists yet the streams are planned as first baselines and ``state_source``
+is ``"not-opened"``.  A remote ledger is read-only to open (state document GETs only),
+so a cloud dry run reports the recorded cursors.  A dry run also reports a durably
+BLOCKED ledger intent (read-only ``blocked_intents`` probe) instead of greeting a wedged
+stream as up to date, and it never calls ``ScanDriver.run`` (which may write a recovered
+record).  Passing an open ``ledger`` explicitly makes a dry run use it for reads; the
+scan never writes through it.
 
 First baseline and explicit re-baseline
 ---------------------------------------
@@ -57,16 +61,25 @@ one ("不默认全历史"):
   commits since the baseline do become tasks.  On an existing commits cursor the same
   flag is the operator's explicit re-baseline: the cursor is written through the
   ledger's ``allow_rewind=True`` path (never silently), no task is created for the
-  skipped history, and the stream is reported as ``rebased``.
-* ``--pin-head`` (or ``[[upstream]].baseline = "head"``) pins the commits cursor at the
-  current head and the releases floor at the newest existing release; no history task
-  is created.
+  skipped history, and the stream is reported as ``rebased``.  Re-baselining to an
+  *older* commit re-plans history from that commit, and because task ids bind the range
+  boundaries those ranges get new tasks instead of being de-duplicated (documented
+  residual, ruling (b)).
+* ``--pin-head`` (or ``[[upstream]].baseline = "head"``) pins a stream that has **no**
+  cursor (commits at the current head, releases at the newest existing release) and is
+  the explicit re-baseline of an existing commits cursor after a rewrite.  It does not
+  re-pin an existing releases floor: releases above the floor are processed normally
+  (lead ruling (a)).  No history task is created for the skipped part.
 * ``[[upstream]].baseline = "explicit"`` with neither flag is a policy refusal (exit 7)
   for a stream that still needs a baseline.  The refusal is decided before the local
   ledger is created, so it writes nothing.
 * An explicit re-baseline refuses to run while the stream has an outstanding
   (``pending``/``creating``/``created``) or BLOCKED intent: a human must resolve it
   first, because moving the baseline across an unconfirmed event would skip it.
+
+A rate-limited advisory endpoint (HTTP 403 with rate-limit markers) surfaces as
+``NetworkError`` (exit 4), not as ``advisory-api-inaccessible``; a plain 403/404 there is
+BLOCKED (exit 6).  Both are fail-closed (ruling (d)).
 
 Report JSON (stable, ``ScanReport.as_dict()``)::
 
@@ -131,6 +144,7 @@ from .errors import (
     EXIT_STATE,
     AuthError,
     ConfigError,
+    ContractError,
     PolicyError,
     StateError,
     UsageError,
@@ -154,6 +168,7 @@ from .ledger import (
     ScanDriver,
     ScanOutcome,
 )
+from .ledger.records import validate_sha
 
 #: Report schema version (the JSON shape documented in the module docstring).
 REPORT_VERSION = "1.0.0"
@@ -193,7 +208,6 @@ _CANONICAL_RANGE_EVENT_ID = f"{taskgen.COMMIT_RANGE_KIND}:{taskgen.COMMIT_RANGE_
 #: Anomalies that become exactly one ``history-reset`` task (never a range).
 _HISTORY_RESET_ANOMALIES = frozenset({"force-push", "history-reset", "tag-move"})
 
-_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _RELEASE_PREFIX = f"{taskgen.RELEASE_KIND}:"
 #: Prefix of the commits cursor's event id once one history-reset task is recorded.
 _HISTORY_RESET_EVENT_PREFIX = f"{taskgen.HISTORY_RESET_KIND}:"
@@ -420,9 +434,10 @@ def run_scan(
     together with ``--baseline`` is a usage error, as are a baseline for an unknown
     upstream id and a baseline that is not a 40-hex lowercase sha.
 
-    A dry run never writes: no issue, no cursor, no state document and no new state
-    file.  The local ledger is therefore not opened (it would have to be created);
-    pass an already-open ``ledger`` if a caller wants a dry run to read local state.
+    A dry run never writes: no issue, no cursor, no state document and no state file.
+    An existing local ledger is opened read-only (it is never created); when it does not
+    exist the streams are planned as first baselines.  Pass an already-open ``ledger``
+    if a caller wants a dry run to read caller-supplied state.
     """
     if not isinstance(config, Config):
         raise ConfigError("scan requires a validated Config", detail=type(config).__name__)
@@ -435,6 +450,11 @@ def run_scan(
         raise UsageError(
             "--pin-head and --baseline are mutually exclusive",
             detail="pass one explicit re-baseline decision, not two",
+        )
+    if state_path is not None and config.state_mode == "remote":
+        raise UsageError(
+            "--state is only valid with state_mode = 'local'",
+            detail="the remote ledger lives on the upstream-state ref; its location is not configurable",
         )
     actions = _resolve_in_actions(in_actions)
     _enforce_policy(config, apply=apply, in_actions=actions)
@@ -471,8 +491,14 @@ def run_scan(
 
     owned: Ledger | None = None
     active_ledger: Ledger | None = ledger
-    if active_ledger is None and (apply or config.state_mode == "remote"):
-        active_ledger = owned = runtime.open_ledger(config, state_path=state_path, client=github)
+    # A dry run reads existing state (read-only) so its plan is the plan ``--apply`` would
+    # execute; a local store that does not exist yet is simply "no state".
+    if active_ledger is None and (
+        apply or config.state_mode == "remote" or _local_state_exists(config, state_path)
+    ):
+        active_ledger = owned = runtime.open_ledger(
+            config, state_path=state_path, client=github, read_only=not apply
+        )
 
     driver: ScanDriver | None = None
     if apply:
@@ -530,12 +556,19 @@ def _validate_baselines(config: Config, baselines: Mapping[str, str] | None) -> 
                 "--baseline names an unknown upstream id",
                 detail=f"got {key!r}; configured ids: {', '.join(sorted(known))}",
             )
-        if not isinstance(value, str) or _FULL_SHA_RE.fullmatch(value) is None:
+        if not isinstance(value, str):
             raise UsageError(
                 f"--baseline {key}=... must be a full 40-hex lowercase commit sha",
                 detail=f"got {value!r}",
             )
-        validated[key] = value
+        try:
+            # The ledger owns the 40-hex cursor-sha rule; never restate it here.
+            validated[key] = validate_sha(value, stream=COMMITS_STREAM)
+        except ContractError as exc:
+            raise UsageError(
+                f"--baseline {key}=... must be a full 40-hex lowercase commit sha",
+                detail=f"got {value!r}",
+            ) from exc
     return validated
 
 
@@ -656,8 +689,23 @@ def _preflight_upstream(
     """Resolve repository, ref and head; refuse unsafe targets before any write."""
     info = client.get_repo(upstream.repository)
     target = client.get_repo(config.repository)
-    assert_safe_target(upstream=info, target=target)
     ref_kind = "tag" if upstream.ref_kind == "tag" else "branch"
+    if target.full_name.casefold() != config.repository.casefold():
+        # A renamed/moved target is the same class of problem as a renamed upstream and is
+        # detected before any write, so issues can never be addressed to a stale name.
+        return _blocked_upstream(
+            upstream,
+            ref=upstream.ref,
+            ref_kind=ref_kind,
+            head_sha=None,
+            reason=REASON_REPOSITORY_RENAMED,
+            detail=(
+                f"the target repository was renamed or moved: the API reports "
+                f"{target.full_name!r} but the configuration names {config.repository!r}"
+            ),
+            next_action="update the top-level `repository` to the API's canonical full_name",
+        )
+    assert_safe_target(upstream=info, target=target)
     if info.full_name.casefold() != upstream.repository.casefold():
         return _blocked_upstream(
             upstream,
@@ -725,7 +773,12 @@ def _resolve_ref(upstream: UpstreamConfig, default_branch: str) -> str:
 def _commit_sha(snapshot: RefInfo) -> str | None:
     """The commit a ref points at, or ``None`` when it does not peel to one."""
     sha = snapshot.sha if snapshot.object_type == "commit" else snapshot.commit_sha
-    return sha if isinstance(sha, str) and _FULL_SHA_RE.fullmatch(sha) else None
+    if not isinstance(sha, str):
+        return None
+    try:
+        return validate_sha(sha, stream=COMMITS_STREAM)
+    except ContractError:
+        return None
 
 
 def _blocked_upstream(
@@ -782,13 +835,18 @@ def _scan_upstream(scan: _ScanContext, plan: _UpstreamPlan) -> UpstreamResult:
     results: list[StreamResult] = []
     for stream in upstream.track:
         if stream == COMMITS_STREAM:
-            results.append(_scan_commits(stream_context))
+            stream_result = _scan_commits(stream_context)
         elif stream == RELEASES_STREAM:
-            results.append(_scan_releases(stream_context))
+            stream_result = _scan_releases(stream_context)
         elif stream == SECURITY_STREAM:
-            results.append(_scan_security(stream_context))
+            stream_result = _scan_security(stream_context)
         else:  # pragma: no cover - config validates the stream names
             raise ConfigError(f"unknown track stream {stream!r}")
+        if not scan.apply:
+            # A dry run never drives the stream, so the driver's own blocked probe never
+            # runs: do the same read-only probe here (SCAN-R1-F3).
+            stream_result = _dry_run_blocked_result(scan, plan, stream, stream_result)
+        results.append(stream_result)
     status = STATUS_BLOCKED if any(item.status == STREAM_BLOCKED for item in results) else STATUS_OK
     blocked_detail = next(
         (item.detail for item in results if item.status == STREAM_BLOCKED and item.detail), None
@@ -838,6 +896,11 @@ def _scan_commits(ctx: _StreamContext) -> StreamResult:
                 next_action="--apply",
             )
         _refuse_rebaseline_with_outstanding(ctx, COMMITS_STREAM)
+        # Run the empty plan first: a crash between commit_cursor and record must be
+        # repaired *before* a rewind makes recoverable_intents unable to see it (SCAN-R1-F4).
+        settled = _settle_stream(ctx, COMMITS_STREAM, cursor_before=cursor)
+        if settled.status == STREAM_BLOCKED:
+            return settled
         updated = ctx.ledger.put_cursor(
             repo,
             ref,
@@ -865,24 +928,22 @@ def _commits_first_baseline(ctx: _StreamContext) -> StreamResult:
     repo, ref, head = ctx.repository, ctx.ref, ctx.head_sha
     if not ctx.apply:
         if ctx.baseline_sha is not None:
-            fragments = history.plan_fragments(
-                ctx.client,
-                repo=repo,
-                ref=ref,
-                baseline_sha=ctx.baseline_sha,
-                head_sha=head,
+            # Plan exactly what --apply would do from the requested baseline: a divergent
+            # or unreachable baseline is reported as blocked, never as a clean first
+            # baseline that silently pins the cursor.
+            planned_cursor = Cursor.design(repo, ref, COMMITS_STREAM, sha=ctx.baseline_sha, position=0)
+            result = _run_commits_anomaly(
+                ctx,
+                planned_cursor,
+                _detect_commits_anomaly(ctx, planned_cursor),
+                before=None,
             )
-            return StreamResult(
-                stream=COMMITS_STREAM,
-                status=STREAM_FIRST_BASELINE,
-                anomaly="first-baseline",
-                planned=len(fragments),
-                detail=(
-                    f"would pin the commits baseline at {ctx.baseline_sha} and create "
-                    f"{len(fragments)} range task(s) for the commits since it"
-                ),
-                next_action="--apply",
+            detail = f"would pin the commits baseline at {ctx.baseline_sha}; " + (
+                result.detail or "no commit range to scan"
             )
+            if result.status == STREAM_BLOCKED:
+                return replace(result, detail=detail)
+            return replace(result, status=STREAM_FIRST_BASELINE, detail=detail)
         if _first_baseline_pins_head(ctx):
             return StreamResult(
                 stream=COMMITS_STREAM,
@@ -915,14 +976,14 @@ def _commits_first_baseline(ctx: _StreamContext) -> StreamResult:
             Cursor.design(repo, ref, COMMITS_STREAM, sha=ctx.baseline_sha, position=0),
         )
         result = _run_commits_anomaly(ctx, pinned, _detect_commits_anomaly(ctx, pinned), before=None)
-        return replace(
-            result,
-            status=STREAM_FIRST_BASELINE,
-            detail=(
-                f"pinned the commits baseline at {ctx.baseline_sha}; "
-                + (result.detail or "no commit range to scan")
-            ),
+        detail = f"pinned the commits baseline at {ctx.baseline_sha}; " + (
+            result.detail or "no commit range to scan"
         )
+        if result.status == STREAM_BLOCKED:
+            # Never relabel a blocking result as a successful first baseline (SCAN-R1-F1):
+            # the stream stays blocked (exit 6) with its blocked/next_action entries.
+            return replace(result, detail=detail)
+        return replace(result, status=STREAM_FIRST_BASELINE, detail=detail)
     if _first_baseline_pins_head(ctx):
         pinned = ctx.ledger.put_cursor(
             repo,
@@ -930,6 +991,9 @@ def _commits_first_baseline(ctx: _StreamContext) -> StreamResult:
             COMMITS_STREAM,
             Cursor.design(repo, ref, COMMITS_STREAM, sha=head, position=0),
         )
+        settled = _settle_stream(ctx, COMMITS_STREAM, cursor_before=pinned)
+        if settled.status == STREAM_BLOCKED:
+            return settled
         return StreamResult(
             stream=COMMITS_STREAM,
             status=STREAM_FIRST_BASELINE,
@@ -1036,7 +1100,17 @@ def _run_commits_anomaly(
             # One history-reset task per re-baseline decision (lead ruling): the cursor's
             # event id records that a reset task was already opened for this stream, so a
             # busy rewritten branch cannot flood the tracker.  Only an explicit
-            # re-baseline clears it.
+            # re-baseline clears it.  Still drive the empty plan first so a disposition
+            # lost to a crash between commit_cursor and record is recovered (SCAN-R1-F4).
+            if ctx.apply:
+                settled = _settle_stream(ctx, COMMITS_STREAM, cursor_before=before)
+                if settled.status == STREAM_BLOCKED:
+                    result = _rebaseline_required_result(ctx, cursor, anomaly, before=before)
+                    return replace(
+                        result,
+                        cursor_after=settled.cursor_after,
+                        blocked=(*result.blocked, *settled.blocked),
+                    )
             return _rebaseline_required_result(ctx, cursor, anomaly, before=before)
         task = _history_reset_task(ctx, anomaly)
         events = [
@@ -1186,6 +1260,9 @@ def _scan_releases(ctx: _StreamContext) -> StreamResult:
                 RELEASES_STREAM,
                 Cursor.design(repo, ref, RELEASES_STREAM, sha="", event_id=floor_event, position=0),
             )
+            settled = _settle_stream(ctx, RELEASES_STREAM, cursor_before=pinned)
+            if settled.status == STREAM_BLOCKED:
+                return settled
             return StreamResult(
                 stream=RELEASES_STREAM,
                 status=STREAM_FIRST_BASELINE,
@@ -1203,42 +1280,9 @@ def _scan_releases(ctx: _StreamContext) -> StreamResult:
         )
 
     floor = _release_floor(ctx, cursor)
-    if ctx.pin_head:
-        if not ctx.apply:
-            return StreamResult(
-                stream=RELEASES_STREAM,
-                status=STREAM_PLANNED,
-                anomaly="re-baseline",
-                cursor_before=cursor,
-                cursor_after=cursor,
-                planned=0,
-                detail=(
-                    f"would re-pin the release floor from release:{floor} to {floor_event}; "
-                    "the skipped releases would not become tasks"
-                ),
-                next_action="--apply",
-            )
-        _refuse_rebaseline_with_outstanding(ctx, RELEASES_STREAM)
-        updated = ctx.ledger.put_cursor(
-            repo,
-            ref,
-            RELEASES_STREAM,
-            Cursor.design(repo, ref, RELEASES_STREAM, sha="", event_id=floor_event, position=0),
-            allow_rewind=True,
-        )
-        return StreamResult(
-            stream=RELEASES_STREAM,
-            status=STREAM_REBASED,
-            anomaly="re-baseline",
-            cursor_before=cursor,
-            cursor_after=updated,
-            planned=0,
-            detail=(
-                f"the operator re-pinned the release floor from release:{floor} to {floor_event}; "
-                "the skipped releases were not turned into tasks"
-            ),
-        )
-
+    # ``--pin-head`` deliberately does not re-pin a recorded release floor (lead ruling):
+    # it is an explicit decision for the commits cursor only, so releases above the floor
+    # are processed normally instead of being skipped.
     fresh = [release for release in releases if release.id > floor]
     fragments = (
         history.plan_events(
@@ -1337,14 +1381,27 @@ def _scan_security(ctx: _StreamContext) -> StreamResult:
             ),
         )
     if not advisories:
-        return StreamResult(
-            stream=SECURITY_STREAM,
-            status=STREAM_UP_TO_DATE,
-            anomaly=None,
+        detail = "no published advisories"
+        if not ctx.apply:
+            return StreamResult(
+                stream=SECURITY_STREAM,
+                status=STREAM_UP_TO_DATE,
+                anomaly=None,
+                cursor_before=cursor,
+                cursor_after=cursor,
+                planned=0,
+                detail=detail,
+            )
+        # An empty advisory list is still a no-work path for the driver: recover a lost
+        # disposition and surface a BLOCKED intent (SCAN-R1-F4).
+        return _drive_stream(
+            ctx,
+            SECURITY_STREAM,
+            [],
             cursor_before=cursor,
-            cursor_after=cursor,
+            anomaly=None,
             planned=0,
-            detail="no published advisories",
+            detail=detail,
         )
     fragments = history.plan_events(
         ctx.client,
@@ -1518,6 +1575,68 @@ def _get_cursor(ctx: _StreamContext, stream: str) -> Cursor | None:
     if ctx.ledger is None:
         return None
     return ctx.ledger.get_cursor(ctx.repository, ctx.ref, stream)
+
+
+def _settle_stream(
+    ctx: _StreamContext,
+    stream: str,
+    *,
+    cursor_before: Cursor | None = None,
+) -> StreamResult:
+    """Drive an empty plan under ``--apply`` so recovery and the blocked probe always run.
+
+    ``ScanDriver.run`` with no events is a cheap no-op unless a verified intent lost its
+    disposition to a crash (:meth:`ScanDriver.recover_records`) or the stream is durably
+    BLOCKED; both states must not be skipped by a no-work path (SCAN-R1-F4).
+    """
+    return _drive_stream(
+        ctx,
+        stream,
+        [],
+        cursor_before=cursor_before,
+        anomaly=None,
+        planned=0,
+        detail=None,
+    )
+
+
+def _dry_run_blocked_result(
+    scan: _ScanContext,
+    plan: _UpstreamPlan,
+    stream: str,
+    result: StreamResult,
+) -> StreamResult:
+    """Report BLOCKED ledger intents on a dry run without ever driving the stream.
+
+    ``ScanDriver.run`` performs this probe before its first write, so a dry run must show
+    the same verdict or it would report green for a wedged stream (SCAN-R1-F3).  This is
+    a read (``blocked_intents``) and writes nothing.
+    """
+    ledger = scan.ledger
+    if ledger is None or result.status == STREAM_BLOCKED:
+        return result
+    blocked = ledger.blocked_intents(plan.repository, ref=plan.ref, stream=stream)
+    if not blocked:
+        return result
+    entries = tuple(
+        BlockedTask(
+            task_id=intent.task_id,
+            reason=intent.reason or "blocked",
+            detail=intent.reason_detail,
+        )
+        for intent in blocked
+    )
+    detail = (
+        f"{len(blocked)} BLOCKED ledger intent(s) stop this stream; a dry run reports the block "
+        "read-only and never drives the stream (--apply would refuse it before writing)"
+    )
+    return replace(
+        result,
+        status=STREAM_BLOCKED,
+        blocked=entries,
+        detail=detail,
+        next_action=("resolve the BLOCKED intent(s) explicitly; --apply will refuse this stream until then"),
+    )
 
 
 def _refuse_rebaseline_with_outstanding(ctx: _StreamContext, stream: str) -> None:

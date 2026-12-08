@@ -2131,12 +2131,23 @@ def test_u05_lease_seconds_must_be_finite_and_bounded(workspace: Any, backend: s
 
     space = workspace(backend)
     ledger = space.open()
-    for bad in (float("nan"), float("inf"), float("-inf"), 1e308, 0, -1, MAX_LEASE_SECONDS + 1, "900", True):
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1e308,
+        10**400,
+        0,
+        -1,
+        MAX_LEASE_SECONDS + 1,
+        "900",
+        True,
+    ):
         with pytest.raises(ContractError):
             ledger.acquire_writer("scan", "runner-a", lease_seconds=bad)
     assert ledger.acquire_writer("scan", "runner-a", lease_seconds=MAX_LEASE_SECONDS).epoch == 1
     handle = ledger.acquire_writer("repo:owner/upstream", "runner-a", lease_seconds=60)
-    for bad in (float("nan"), float("inf"), 1e308, 0, -5, MAX_LEASE_SECONDS + 1):
+    for bad in (float("nan"), float("inf"), 1e308, 10**400, 0, -5, MAX_LEASE_SECONDS + 1):
         with pytest.raises(ContractError):
             handle.renew(bad)
     assert handle.renew(60).expires_at > handle.lease.acquired_at
