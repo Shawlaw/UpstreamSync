@@ -15,9 +15,24 @@ model/execution step is explicitly **out of scope** for this tool.
 
 | command | purpose | writes | exit codes |
 |---|---|---|---|
-| `upstream-sync status --config PATH [--json] [--state PATH]` | project the recorded state (cursors, intents, records, blocks, revision) | nothing | `0`; `2` bad config/usage |
-| `upstream-sync export --config PATH --format jsonl\|json [--state PATH]` | emit the recorded contract tasks for a consumer | nothing | `0`; `2` bad config/format; `3` a recorded payload fails the contract |
-| `upstream-sync reconcile --config PATH [--json] [--state PATH]` | compare the target repository's issues with the ledger, report drift | nothing | `0` no drift; `2` bad config/usage; `4/5` network/auth; `6` drift found |
+| `upstream-sync status --config PATH [--json] [--state PATH]` | project the recorded state (cursors, intents, records, blocks, revision) | nothing | `0`; `2` bad config/usage; `4`/`5` network/auth while reading the remote state ref (`state_mode = "remote"`); `6` unreadable/corrupt ledger |
+| `upstream-sync export --config PATH --format jsonl\|json [--state PATH]` | emit the recorded contract tasks for a consumer | nothing | `0`; `2` bad config/format; `3` a recorded payload fails the contract; `4`/`5` network/auth while reading the remote state ref; `6` a recorded payload is unavailable (remote state) or the ledger is unreadable/corrupt |
+| `upstream-sync reconcile --config PATH [--json] [--state PATH]` | compare the target repository's issues with the ledger, report drift | nothing | `0` no drift; `2` bad config/usage; `4`/`5` network/auth; `6` drift found, or an unreadable/corrupt ledger |
+
+Exit codes are the `upstream_sync.errors` taxonomy: `0` ok, `2` usage/config, `3` contract,
+`4` network, `5` auth, `6` state/BLOCKED, `7` policy, `8` internal.
+
+Credentials, per command:
+
+| command | what it needs |
+|---|---|
+| `status`, `export` (`state_mode = "local"`) | nothing — they read the local SQLite ledger |
+| `status`, `export` (`state_mode = "remote"`) | read access to the target (the state ref is fetched) |
+| `reconcile` | **read** access to the target's issues (all states, paginated) |
+| `scan --apply` | read access to every upstream + `issues: write` on the target |
+
+A local consumer therefore needs no token for `status`/`export`, but the drift gate and the
+scanner do: a private target needs read credentials for `reconcile`.
 
 All three:
 
@@ -199,17 +214,17 @@ re-verify.
 }
 ```
 
-Finding kinds:
+Finding kinds (each finding has `severity` `error` or `warning`; any finding exits `6`):
 
-| kind | what it means |
-|---|---|
-| `issue-without-record` | an issue carries a task id the ledger has no record **and no intent** for |
-| `record-issue-missing` | a record points at an issue number the tracker does not return |
-| `record-envelope-invalid` | the issue a record points at exists but no longer parses to that task id (edited/plain body) |
-| `record-without-issue-reference` | a record carries neither `issue_number` nor `issue_url` evidence |
-| `record-issue-mismatch` | the task id is carried by a different issue than the one the record points at |
-| `task-id-duplicated` | more than one issue carries the same task id |
-| `cursor-without-record` | a cursor points at an event id no disposition record accounts for |
+| kind | severity | what it means |
+|---|---|---|
+| `issue-without-record` | `warning` when the ledger has an intent for the task id (crash window between verify and record — `scan --apply` recovers it), `error` when the task id is unknown to the ledger | an issue carries a task id the ledger has no **disposition record** for |
+| `record-issue-missing` | error | a record points at an issue number the tracker does not return |
+| `record-envelope-invalid` | error | the issue a record points at exists but no longer parses to that task id (edited/plain body) |
+| `record-without-issue-reference` | error | a record carries neither `issue_number` nor `issue_url` evidence (reported even when some issue carries the task id: the record itself is unverifiable) |
+| `record-issue-mismatch` | error | the task id is carried by a different issue than the one the record points at |
+| `task-id-duplicated` | error | more than one issue carries the same task id |
+| `cursor-without-record` | error | a cursor at position `>= 1` points at an event id no disposition record accounts for |
 
 Enumeration details:
 
@@ -223,9 +238,13 @@ Enumeration details:
   instruction or permission;
 * a maintainer task's envelope cannot be identity-verified without a trusted key, so it is
   treated as an unparseable body and is only reported when a ledger record points at it;
-* a missing disposition record for a task the ledger *does* know (a verified intent awaiting
-  its record) is unfinished work, not drift: `status`'s `next_action` covers it (`scan
-  --apply` writes the record).
+* a cursor at **position 0** is a baseline marker (`scan --apply --pin-head` pins a first
+  baseline or the releases floor there with no disposition record), so it is never drift; real
+  event cursors are numbered from `cursor.position + 1` and are `>= 1`;
+* a verified intent without its disposition record is a real gap (the crash window between
+  `verify` and `record`): it is reported as an `issue-without-record` **warning** whose
+  suggested action is "run `scan --apply`; it recovers the lost disposition record" — the drift
+  gate stays red (`6`) rather than hiding it.
 
 ## Compatibility with a local executor (including an existing Dispatcher)
 

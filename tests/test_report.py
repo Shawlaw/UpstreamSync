@@ -27,6 +27,7 @@ from upstream_sync import contracts, report, taskgen
 from upstream_sync.config import Config, load_config
 from upstream_sync.errors import ContractError, StateError
 from upstream_sync.ledger import Cursor, LocalLedger, Record, payload_digest
+from upstream_sync.scan import run_scan
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGET = "Example/Camera"
@@ -428,10 +429,12 @@ def test_u08_export_emits_only_recorded_tasks_in_ledger_order(tmp_path: Path) ->
         second["task_id"],
         third["task_id"],
     ]
-    # One contract task per line, canonical bytes, and the strict parser accepts the stream.
+    # One contract task per line: each yielded line is newline-terminated, so the concatenation
+    # of all lines *is* a strict JSONL document (the exact bytes `export --format jsonl` writes).
     assert len(lines) == 3
-    assert [contracts.dumps_canonical(task) for task in result.tasks] == lines
-    assert taskgen.parse_jsonl("\n".join(lines) + "\n") == list(result.tasks)
+    assert [contracts.dumps_canonical(task) + "\n" for task in result.tasks] == lines
+    assert all(line.endswith("\n") for line in lines)
+    assert taskgen.parse_jsonl("".join(lines)) == list(result.tasks)
     assert {item["reason"] for item in result.skipped} == {report.SKIP_NOT_VERIFIED}
     assert {item["task_id"] for item in result.skipped} == {retired["task_id"]}
 
@@ -786,3 +789,117 @@ def test_u08_report_helpers_never_mutate_the_store(tmp_path: Path) -> None:
     finally:
         reader.close()
     assert _file_state(tmp_path) == before
+
+
+def test_u08_reconcile_accepts_a_clean_first_baseline(tmp_path: Path) -> None:
+    """A position-0 cursor is a baseline marker (the release floor), never drift.
+
+    ``scan --apply --pin-head`` pins the releases cursor at ``release:<newest>`` with position 0
+    and writes no disposition record for it.  A real first baseline must leave the drift gate
+    green, and a later release must stay green once its record exists.
+    """
+    fake, client = _github()
+    fake.repo(UPSTREAM).add_release("v1.0.0", release_id=12)
+    config = _config(tmp_path)
+    state_path = tmp_path / ".upstream-sync" / "ledger.sqlite"
+
+    first = run_scan(config, apply=True, client=client, pin_head=True)
+    assert first.exit_code == 0
+    with LocalLedger(state_path, read_only=True) as reader:
+        releases = reader.get_cursor(UPSTREAM, REF, "releases")
+        assert releases is not None and releases.position == 0
+        payload = report.reconcile(config, reader, client)
+    assert payload["findings"] == []
+    assert payload["ok"] is True
+    assert payload["exit_code"] == 0
+
+    fake.repo(UPSTREAM).add_release("v1.0.1", release_id=13)
+    second = run_scan(config, apply=True, client=client)
+    assert second.exit_code == 0
+    with LocalLedger(state_path, read_only=True) as reader:
+        payload = report.reconcile(config, reader, client)
+    assert payload["findings"] == []
+    assert payload["exit_code"] == 0
+
+
+def test_u08_reconcile_reports_an_unreferenced_record_even_when_an_issue_carries_the_task(
+    tmp_path: Path,
+) -> None:
+    """A record with no issue evidence is drift on its own; a carrier does not repair it."""
+    clock = _Clock()
+    config = _config(tmp_path)
+    task = _task()
+    path = tmp_path / "ledger.sqlite"
+    with _ledger(path, clock) as ledger:
+        ledger.begin_intent(
+            task["task_id"],
+            event_id="commit-range:range",
+            repo=UPSTREAM,
+            ref=REF,
+            stream="commits",
+            payload=task,
+        )
+        ledger.mark_intent_creating(task["task_id"])
+        ledger.mark_intent_created(task["task_id"], 2)
+        ledger.mark_intent_verified(task["task_id"], "2024-01-01T00:00:00Z", BODY_DIGEST)
+        ledger.record_disposition(task["task_id"], "deferred", evidence={"event_id": "commit-range:range"})
+    fake, client = _github()
+    fake.repo(TARGET).add_issue(number=2, body=taskgen.render_issue_body(task))
+    with LocalLedger(path, read_only=True) as reader:
+        payload = report.reconcile(config, reader, client)
+    assert [item["kind"] for item in payload["findings"]] == [report.FINDING_RECORD_WITHOUT_ISSUE]
+    assert payload["exit_code"] == 6
+
+
+def test_u08_reconcile_warns_about_a_verified_intent_without_a_disposition_record(
+    tmp_path: Path,
+) -> None:
+    """The crash window between verify and record must be visible to the drift gate."""
+    clock = _Clock()
+    config = _config(tmp_path)
+    task = _task()
+    path = tmp_path / "ledger.sqlite"
+    with _ledger(path, clock) as ledger:
+        ledger.begin_intent(
+            task["task_id"],
+            event_id="commit-range:range",
+            repo=UPSTREAM,
+            ref=REF,
+            stream="commits",
+            payload=task,
+        )
+        ledger.mark_intent_creating(task["task_id"])
+        ledger.mark_intent_created(task["task_id"], 2)
+        ledger.mark_intent_verified(task["task_id"], "2024-01-01T00:00:00Z", BODY_DIGEST)
+    fake, client = _github()
+    fake.repo(TARGET).add_issue(number=2, body=taskgen.render_issue_body(task))
+    with LocalLedger(path, read_only=True) as reader:
+        payload = report.reconcile(config, reader, client)
+    findings = payload["findings"]
+    assert len(findings) == 1
+    assert findings[0]["kind"] == report.FINDING_ISSUE_WITHOUT_RECORD
+    assert findings[0]["severity"] == "warning"
+    assert findings[0]["issue_number"] == 2
+    assert "scan --apply" in findings[0]["suggested_action"]
+    assert payload["exit_code"] == 6
+
+
+def test_u08_reconcile_errors_on_an_issue_unknown_to_the_ledger(tmp_path: Path) -> None:
+    """An issue whose task id the ledger never saw is an error, not a recoverable warning."""
+    clock = _Clock()
+    config = _config(tmp_path)
+    task = _task()
+    path = tmp_path / "ledger.sqlite"
+    with _ledger(path, clock) as ledger:
+        ledger.put_cursor(
+            UPSTREAM,
+            REF,
+            "commits",
+            Cursor.design(UPSTREAM, REF, "commits", sha=SHA_A, event_id="commit-range:range", position=0),
+        )
+    fake, client = _github()
+    fake.repo(TARGET).add_issue(number=2, body=taskgen.render_issue_body(task))
+    with LocalLedger(path, read_only=True) as reader:
+        payload = report.reconcile(config, reader, client)
+    assert [item["kind"] for item in payload["findings"]] == [report.FINDING_ISSUE_WITHOUT_RECORD]
+    assert payload["findings"][0]["severity"] == "error"

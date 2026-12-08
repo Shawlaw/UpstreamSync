@@ -895,3 +895,23 @@ def test_u08_read_only_commands_document_the_state_option(
     help_text = " ".join(capsys.readouterr().out.split())
     assert "--state" in help_text
     assert "read-only" in help_text.lower()
+
+
+def test_u08_export_jsonl_writes_one_task_per_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression (U08-R1-F1): two recorded tasks must produce two parseable JSONL lines."""
+    from upstream_sync import taskgen
+
+    path = _u08_config(tmp_path)
+    first = _u08_task()
+    second = _u08_task(to_sha="d" * 40, from_sha="c" * 40, title="Second U08 range")
+    state_path = tmp_path / ".upstream-sync" / "ledger.sqlite"
+    _u08_seed(state_path, first, issue_number=11)
+    _u08_seed(state_path, second, issue_number=12)
+    assert main(["export", "--config", str(path), "--format", "jsonl"]) == 0
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    assert len(out.splitlines()) == 2
+    parsed = taskgen.parse_jsonl(out)  # the strict parser is what the consumer runs
+    assert [task["task_id"] for task in parsed] == [first["task_id"], second["task_id"]]

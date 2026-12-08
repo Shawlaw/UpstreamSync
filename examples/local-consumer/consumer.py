@@ -202,14 +202,21 @@ class ClaimStore:
         snapshot_for: Callable[[int, str], Mapping[str, Any]],
         liveness: LivenessCheck = owner_liveness_unknown,
     ) -> ClaimOutcome:
-        """Claim ``task_id`` or fail; the snapshot is validated before anything is written."""
-        if not self._lock.acquire():
+        """Claim ``task_id`` or fail; the snapshot is validated before anything is written.
+
+        The store's parent directory is created *before* the OS lock is taken: the lock is a
+        sidecar file next to the store, so a fresh ``--store <dir>/claims.sqlite`` (the
+        documented default ``<config dir>/.local-consumer/claims.sqlite`` included) must be able
+        to open its lock.  A filesystem failure is reported as a state error (exit 6), never as
+        a traceback.
+        """
+        self._prepare_directory()
+        if not self._acquire_lock():
             raise ClaimRefused(
                 "another consumer holds the claim store",
                 detail=f"{self._path}: the OS lock is held; a second consumer must fail, not wait",
             )
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             connection = self._connect()
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -273,7 +280,7 @@ class ClaimStore:
         """Release a live claim (the owner only); the task becomes claimable again."""
         if not self._path.is_file():
             raise ClaimRefused("there is no claim to release", detail=f"{self._path} does not exist")
-        if not self._lock.acquire():
+        if not self._acquire_lock():
             raise ClaimRefused(
                 "another consumer holds the claim store",
                 detail=f"{self._path}: the OS lock is held; a second consumer must fail, not wait",
@@ -318,6 +325,31 @@ class ClaimStore:
             self._lock.release()
 
     # -- plumbing ---------------------------------------------------------
+    def _prepare_directory(self) -> None:
+        """Create the store's parent directory before the sidecar lock file is opened.
+
+        ``OSFileLock`` opens ``<store>.lock`` and creates it when missing; on a fresh machine the
+        parent does not exist yet, so creating it here is what makes the first claim succeed on
+        the documented default path ``<config dir>/.local-consumer/claims.sqlite``.
+        """
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise StateError(
+                "the claim store directory cannot be created",
+                detail=f"{self._path.parent}: {exc}",
+            ) from exc
+
+    def _acquire_lock(self) -> bool:
+        """Take the store's exclusive OS lock, mapping a filesystem failure to a state error."""
+        try:
+            return bool(self._lock.acquire())
+        except OSError as exc:
+            raise StateError(
+                "the claim store lock cannot be opened",
+                detail=f"{self._lock.path}: {exc}",
+            ) from exc
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self._path), isolation_level=None, timeout=5.0)
         connection.row_factory = sqlite3.Row

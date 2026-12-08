@@ -36,19 +36,23 @@ create the very state it is describing (``DESIGN.md`` §命令设计, ``SECURITY
     ledger and reports drift without repairing it ("不擅自推进").  Finding kinds:
 
     ``issue-without-record``
-        an issue carries a task id the ledger has no record (and no intent) for;
+        an issue carries a task id the ledger has no **disposition record** for; a ``warning``
+        when an intent exists (the crash window between verify and record, which ``scan
+        --apply`` recovers) and an ``error`` when the ledger never saw the task id;
     ``record-issue-missing``
         a record points at an issue number the tracker does not return;
     ``record-envelope-invalid``
         the issue a record points at exists but no longer parses to that task id;
     ``record-without-issue-reference``
-        a record carries neither ``issue_number`` nor ``issue_url`` evidence;
+        a record carries neither ``issue_number`` nor ``issue_url`` evidence (reported even
+        when an issue carries the task id: the record itself is unverifiable);
     ``record-issue-mismatch``
         the task id is carried by a different issue than the recorded one;
     ``task-id-duplicated``
         more than one issue carries the same task id;
     ``cursor-without-record``
-        a cursor points at an event id no disposition record accounts for.
+        a cursor at position ``>= 1`` points at an event id no disposition record accounts for.
+        A position-``0`` cursor is a first-baseline / release-floor marker, never drift.
 
     Each finding carries ``severity``, a human ``message`` and a ``suggested_action``; the
     result's ``exit_code`` is ``6`` (state) when at least one finding exists, ``0``
@@ -213,8 +217,12 @@ def _collect(ledger: Ledger | None) -> _LedgerRows:
 
     ``pending_intents`` covers ``pending``/``creating``/``created`` plus verified intents that
     have no disposition yet; ``blocked_intents`` covers ``abandoned``; the remaining verified
-    intents are reached through their disposition records.  One pass, so a projection cannot
-    mix two different views of a live store.
+    intents are reached through their disposition records.  The protocol exposes no snapshot or
+    transaction read, so this is a handful of independent reads: a writer running *between* them
+    can show up as a slightly newer or older view (for example an intent that moved to
+    ``verified`` after the pending read and before the record read).  Every individual read is
+    consistent and read-only; the aggregate is recent, not atomic.  A caller that needs an
+    atomic gate uses ``scan`` or retries the projection.
     """
     if ledger is None:
         return _LedgerRows(intents={}, records=(), triples=frozenset())
@@ -487,9 +495,15 @@ class ExportResult:
     ledger_available: bool = True
 
     def lines(self) -> Iterator[str]:
-        """One canonical JSON object (the validated task payload) per line."""
+        """One canonical JSON object per yielded *line* (each one newline-terminated).
+
+        ``export --format jsonl`` is a line protocol: the newline is part of the projection, so
+        a consumer that reads stdin line by line receives exactly one task per line and the
+        concatenation of all yields is a valid JSONL document for
+        :func:`~upstream_sync.taskgen.parse_jsonl`.
+        """
         for task in self.tasks:
-            yield contracts.dumps_canonical(task)
+            yield contracts.dumps_canonical(task) + "\n"
 
     def as_dict(self) -> dict[str, Any]:
         """The documented ``export --format json`` shape."""
@@ -692,8 +706,22 @@ def reconcile(
             continue
         intent = ledger.get_intent(task_id)
         if intent is not None:
-            # The ledger knows this task; a missing record is unfinished work, which
-            # ``status`` reports as a next action rather than drift between two ledgers.
+            # The ledger knows the task id but has no disposition record: this is the crash
+            # window between ``verify`` and ``record``.  The next ``scan --apply`` recovers the
+            # lost record (``ScanDriver.recover_records``), so the issue is reported as a
+            # warning instead of an unknown-id error — but it is reported, because a
+            # "reconcile is clean" gate must not hide a task whose disposition was lost.
+            findings.append(
+                _finding(
+                    FINDING_ISSUE_WITHOUT_RECORD,
+                    f"{config.repository}#{numbers[0]} carries {task_id} but the ledger has no "
+                    f"disposition record for it (its intent is {intent.state!r})",
+                    "run `scan --apply`; it recovers the lost disposition record",
+                    task_id=task_id,
+                    issue_number=numbers[0],
+                    severity="warning",
+                )
+            )
             continue
         findings.append(
             _finding(
@@ -713,6 +741,12 @@ def reconcile(
             continue
         checked["cursors"] += 1
         if not cursor.event_id:
+            continue
+        if cursor.position == 0:
+            # A first baseline / release floor pins the cursor at position 0 with the event it
+            # stopped at and no disposition record (``scan --apply --pin-head``).  It is a
+            # baseline marker, not an event the ledger forgot: real event cursors are >= 1
+            # (``ScanDriver.plan`` numbers planned events from ``cursor.position + 1``).
             continue
         accounted = any(
             record.repo == repository
@@ -758,23 +792,28 @@ def _record_findings(
     unparseable: set[int],
     known_issue_numbers: set[int],
 ) -> list[dict[str, Any]]:
-    """Drift findings for one disposition record."""
+    """Drift findings for one disposition record.
+
+    A record that points at no issue at all (neither ``issue_number`` nor ``issue_url``
+    evidence) is reported on its own, whether or not some issue happens to carry the task id:
+    the record is the thing that cannot be verified, and a carrier does not repair it.
+    """
     findings: list[dict[str, Any]] = []
     numbers = carriers.get(record.task_id, [])
     recorded_number = _recorded_issue_number(record)
-    if not numbers:
-        if recorded_number is None:
-            findings.append(
-                _finding(
-                    FINDING_RECORD_WITHOUT_ISSUE,
-                    f"the record of {record.task_id} carries no issue number or issue URL",
-                    "recover the issue number from the tracker and resolve it by hand; the record "
-                    "cannot be verified automatically",
-                    task_id=record.task_id,
-                    event_id=record.event_id,
-                )
+    if recorded_number is None:
+        findings.append(
+            _finding(
+                FINDING_RECORD_WITHOUT_ISSUE,
+                f"the record of {record.task_id} carries no issue number or issue URL",
+                "recover the issue number from the tracker and resolve it by hand; the record "
+                "cannot be verified automatically",
+                task_id=record.task_id,
+                event_id=record.event_id,
             )
-        elif recorded_number not in known_issue_numbers:
+        )
+    if not numbers:
+        if recorded_number is not None and recorded_number not in known_issue_numbers:
             findings.append(
                 _finding(
                     FINDING_RECORD_ISSUE_MISSING,
@@ -786,7 +825,7 @@ def _record_findings(
                     event_id=record.event_id,
                 )
             )
-        elif recorded_number in unparseable:
+        elif recorded_number is not None and recorded_number in unparseable:
             findings.append(
                 _finding(
                     FINDING_RECORD_ENVELOPE_INVALID,
@@ -800,7 +839,7 @@ def _record_findings(
                     event_id=record.event_id,
                 )
             )
-        else:
+        elif recorded_number is not None:
             findings.append(
                 _finding(
                     FINDING_RECORD_ENVELOPE_INVALID,

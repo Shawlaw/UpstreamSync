@@ -787,3 +787,48 @@ def test_u08_example_configuration_is_valid_and_consumable(
     assert code == 0
     assert "no tasks on stdin" in capsys.readouterr().err
     assert not (tmp_path / "claims.sqlite").exists()
+
+
+def test_u08_local_consumer_creates_a_missing_store_directory(
+    consumer: ModuleType,
+    config: Config,
+    task: dict[str, Any],
+    state_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A fresh ``--store <dir>/claims.sqlite`` must claim: the store parent is created first."""
+    _seed_ledger(state_path, task)
+    store = tmp_path / "nested" / "deeper" / "claims.sqlite"
+    assert not store.parent.exists()
+    code = _run(
+        consumer,
+        config,
+        stdin=_line(task),
+        extra=["--store", str(store), "--handoff-dir", str(tmp_path / "handoff")],
+        monkeypatch=monkeypatch,
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert store.is_file()
+    assert _row(store, task["task_id"])["revision"] == 1
+
+
+def test_u08_local_consumer_default_store_path_works_on_a_fresh_machine(
+    consumer: ModuleType,
+    config: Config,
+    task: dict[str, Any],
+    state_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The documented default store (``<config dir>/.local-consumer``) is absent until claim."""
+    _seed_ledger(state_path, task)
+    store = tmp_path / ".local-consumer" / "claims.sqlite"
+    assert not store.parent.exists()
+    code = _run(consumer, config, stdin=_line(task), monkeypatch=monkeypatch)
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert _row(store, task["task_id"])["revision"] == 1

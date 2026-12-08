@@ -40,8 +40,18 @@ package) and `python -m upstream_sync` are equivalent; the commands below use
 
 Authentication: use the GitHub CLI (`gh auth login`) or a fine-grained token that can read the
 upstream and write issues on the **private** target. Keep it in the environment, never on a
-command line (`SECURITY.md`). A scan needs `issues: write` on the target and read access to the
-upstream; a local consumer needs *no* token at all, because it only reads local files.
+command line (`SECURITY.md`). The commands need credentials as follows:
+
+| command | credentials |
+|---|---|
+| `scan --apply` | read access to every upstream + `issues: write` on the target |
+| `reconcile` | **read** access to the target's issues (it compares them with the ledger) |
+| `status`, `export` (local state) | none — they read the local ledger only |
+| `status`, `export` (`state_mode = "remote"`) | read access to the target (the state ref is fetched) |
+| `consumer.py` | none — it reads the trusted ledger and writes only local files |
+
+A local consumer therefore needs no token for `export`/`status`, but the drift gate
+(`reconcile`) and the scanner do: a private target needs read credentials for `reconcile`.
 
 ## 2. Configure a private repository
 
@@ -92,35 +102,43 @@ OS lock and the second writer fails fast (exit `6`) instead of duplicating issue
 
 ### Windows Task Scheduler (`schtasks`)
 
-Run every six hours, as the logged-in user, at minute 17:
+Run every six hours, as the logged-in user, at minute 17. Task Scheduler has no shell of its
+own, so schedule a small wrapper: the `.cmd` file keeps the quoting of the executable path and
+its arguments, and turns the tool's exit code into the *Last Run Result* your monitoring can
+branch on.
 
-```powershell
-schtasks /Create /TN "UpstreamSync scan" /SC HOURLY /MO 6 /ST 00:17 /F ^
-  /TR "\"C:\tools\upstream-sync\upstream-sync.exe\" scan --config \"C:\work\upstream-sync.toml\" --apply"
-```
-
-* Task Scheduler records the process exit code as *Last Run Result* (`0x0` = success, `0x6` =
-  drift/BLOCKED, `0x7` = policy refusal). `schtasks /Query /TN "UpstreamSync scan" /V /FO LIST`
-  shows it; your monitoring should alert on anything but `0`.
-* The default "multiple instances" policy for a `schtasks`-created task is *do not start a new
-  instance*, which is what you want. Verify with
-  `schtasks /Query /TN "UpstreamSync scan" /XML`.
-* To branch on the exit code (recommended), create one `scan.cmd` and let the task call it:
+`C:\work\scan.cmd` (a `.cmd` file, executed by `cmd.exe`; adapt the paths):
 
 ```bat
 @echo off
 "C:\tools\upstream-sync\upstream-sync.exe" scan --config "C:\work\upstream-sync.toml" --apply
-set RC=%ERRORLEVEL%
+set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" exit /b 0
+if "%RC%"=="2" ( echo UpstreamSync configuration error 1>&2 & exit /b 2 )
+if "%RC%"=="5" ( echo UpstreamSync authentication error 1>&2 & exit /b 5 )
 if "%RC%"=="6" ( echo UpstreamSync is BLOCKED: run status and resolve it 1>&2 & exit /b 6 )
 if "%RC%"=="7" ( echo UpstreamSync refused by policy: check scan_owner/baseline 1>&2 & exit /b 7 )
-if "%RC%"=="2" ( echo UpstreamSync configuration error 1>&2 & exit /b 2 )
 exit /b %RC%
 ```
+
+Register it with this **single-line** command (it works identically in `pwsh` and `cmd.exe`;
+`/TR` takes exactly one argument, so keep it to the wrapper path instead of embedding a quoted
+command line):
 
 ```powershell
 schtasks /Create /TN "UpstreamSync scan" /SC HOURLY /MO 6 /ST 00:17 /F /TR "C:\work\scan.cmd"
 ```
+
+* Task Scheduler records the wrapper's exit code as *Last Run Result* (`0x0` = success, `0x2` =
+  config, `0x5` = auth, `0x6` = drift/BLOCKED, `0x7` = policy refusal).
+  `schtasks /Query /TN "UpstreamSync scan" /V /FO LIST` shows it; your monitoring should alert
+  on anything but `0`.
+* The default "multiple instances" policy for a `schtasks`-created task is *do not start a new
+  instance*, which is what you want. Verify with
+  `schtasks /Query /TN "UpstreamSync scan" /XML`.
+* Run it once now with `schtasks /Run /TN "UpstreamSync scan"`, and check `scan.cmd` by hand
+  before trusting the schedule: `cmd /c C:\work\scan.cmd` from PowerShell sets
+  `$LASTEXITCODE` to the wrapper's result (`0` clean, `6`/`7`/`2` means the wrapper branched).
 
 ### cron (Linux/macOS)
 
@@ -214,16 +232,35 @@ authorization are your executor's concern, not this tool's.
 
 ### 4d. Scheduling the consumer
 
+`C:\work\consumer.cmd` (export first, then feed the file to the consumer, so the two exit codes
+stay separate; `cmd.exe` runs it under Task Scheduler):
+
+```bat
+@echo off
+"C:\tools\upstream-sync\upstream-sync.exe" export --config "C:\work\upstream-sync.toml" --format jsonl > "C:\work\tasks.jsonl"
+set "EXPORT_RC=%ERRORLEVEL%"
+if not "%EXPORT_RC%"=="0" ( echo UpstreamSync export failed with %EXPORT_RC% 1>&2 & exit /b %EXPORT_RC% )
+"C:\tools\upstream-sync\.venv\Scripts\python.exe" "C:\work\consumer.py" --config "C:\work\upstream-sync.toml" --store "C:\work\.local-consumer\claims.sqlite" --executor local-1 < "C:\work\tasks.jsonl"
+exit /b %ERRORLEVEL%
+```
+
 ```powershell
 # Windows: every five minutes, do not start a second instance.
-schtasks /Create /TN "UpstreamSync consumer" /SC MINUTE /MO 5 /F ^
-  /TR "cmd /c type C:\work\tasks.jsonl | \"C:\tools\upstream-sync\.venv\Scripts\python.exe\" C:\work\consumer.py --config C:\work\upstream-sync.toml --store C:\work\.local-consumer\claims.sqlite --executor local-1"
+schtasks /Create /TN "UpstreamSync consumer" /SC MINUTE /MO 5 /F /TR "C:\work\consumer.cmd"
 ```
 
 ```cron
-# Linux/macOS: keep the export and the consumer in one pipeline, and log the exit code.
-*/5 * * * * cd /srv/upstream-sync && set -o pipefail && ./bin/upstream-sync export --config ./upstream-sync.toml --format jsonl | ./bin/consumer.py --config ./upstream-sync.toml >> /var/log/upstream-sync-consumer.log 2>&1
+# Linux/macOS consumer (add it to the crontab whose scan line is shown in §3). The pipeline needs
+# `pipefail`: without it a failed export leaves the consumer reading empty stdin and exiting 0,
+# so a broken export would look healthy. cron's default /bin/sh is dash on Debian/Ubuntu and
+# rejects `set -o pipefail`, so the pipeline runs in an explicit bash; both stage statuses are
+# logged and a failing stage makes the cron job fail.
+*/5 * * * * cd /srv/upstream-sync && bash -o pipefail -c './bin/upstream-sync export --config ./upstream-sync.toml --format jsonl | ./bin/consumer.py --config ./upstream-sync.toml; s=("${PIPESTATUS[@]}"); echo "consumer: export=${s[0]} consumer=${s[1]}"; if [ "${s[0]}" -ne 0 ]; then exit "${s[0]}"; fi; exit "${s[1]}"' >> /var/log/upstream-sync-consumer.log 2>&1
 ```
+
+(`SHELL=/bin/bash` as the first line of the crontab also works. Do not use
+`set -o pipefail` in a plain `sh` line: dash aborts the `&&` chain before the pipeline runs, so
+the consumer never executes and the failure is invisible.)
 
 Two consumer instances are safe by construction (the store's OS lock refuses the second one),
 but two **stores** for one repository are not: they would each hold a valid claim for the same
@@ -298,6 +335,7 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 | `status` shows `not-observable` for a cursor | `ref = "default"`: run `scan --dry-run` to observe the resolved branch |
 | `export` exits `6` "payload is not available" | `state_mode = "remote"` stores digests only; a local export needs `state_mode = "local"` |
 | `reconcile` exits `6` | drift between the ledger and the tracker: read the finding's `suggested_action`, fix by hand, re-run |
+| `reconcile` exit `6` with a `warning`: "no disposition record" | the crash window between verify and record: run `scan --apply`, which recovers the record |
 | `consumer.py` exits `6`, "already claimed ... lease is live" | another run (or an earlier one) holds the claim: wait for the lease or release it |
 | `consumer.py` exits `6`, "liveness is unproven" | the lease expired but nobody proved the old owner is gone; check by hand, then `--take-over-expired` |
 | `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor; only `status`/`export`/`reconcile` may run here |
