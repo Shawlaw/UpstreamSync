@@ -1504,3 +1504,86 @@ def test_u05_remote_refuses_arbitrary_pr_and_reference_urls() -> None:
         ).evidence["pr_url"]
         == "https://github.com/Owner/Target/pull/1"
     )
+
+
+# --------------------------------------------------------------------------
+# U05 review round 7 — F2/F3 on the remote backend
+# --------------------------------------------------------------------------
+_BAD_OWNER = "http://ghe.corp.local/private/project"
+
+
+def _poisoned_block_document() -> dict[str, Any]:
+    """An abandoned content-changed block that claims a verified origin but records no issue."""
+    entry = {
+        "event_id": "release:9",
+        "repo": REPO,
+        "ref": REF,
+        "stream": "releases",
+        "payload_digest": digest_value({"title": "old"}),
+        "position": 1,
+        "state": "abandoned",
+        "attempts": 1,
+        "created_at": "2024-01-01T00:00:00.000000Z",
+        "updated_at": "2024-01-01T00:00:00.000000Z",
+        "expires_at": None,
+        "issue_number": None,
+        "issue_url": None,
+        "verified_at": None,
+        "body_digest": None,
+        "reason": "content-changed",
+        "claimed_by": None,
+        "observed_digest": digest_value({"title": "EDITED"}),
+        "blocked_from_state": "verified",
+    }
+    document = _v1_document()
+    document["schema_version"] = DOCUMENT_SCHEMA_VERSION
+    document["intents"] = {TASK: entry}
+    document["resolutions"] = []
+    return document
+
+
+def test_u05_remote_accept_refuses_an_origin_without_its_evidence() -> None:
+    """U05R7-F2: a resolution must never write a state the ledger then refuses to read."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _write_document(fake, encode_document(_poisoned_block_document()))
+
+    with pytest.raises(StateError) as caught:
+        ledger.resolve_block(TASK, operator="ops-bot", note="legacy", accept_content=True)
+    message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    assert "would then refuse to read" in message
+    # Nothing was written, and the ledger is still readable and still blocked.
+    intent = ledger.get_intent(TASK)
+    assert intent.state == "abandoned"
+    assert intent.issue_number is None
+    assert ledger.resolutions(TASK) == []
+    assert ledger.get_cursor(REPO, REF, "releases") is None
+    document = _document(fake)
+    assert document["revision"] == 3, "a refused resolution writes nothing"
+
+
+def test_u05_remote_load_refuses_a_token_shaped_claimed_by() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    document = _document(fake)
+    document["intents"][TASK]["claimed_by"] = _BAD_OWNER
+    _write_document(fake, encode_document(document))
+    with pytest.raises(StoreCorruptionError) as caught:
+        ledger.get_intent(TASK)
+    assert "invalid claiming owner" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+
+
+@pytest.mark.parametrize("field", ["owner", "previous_owner"])
+def test_u05_remote_load_refuses_a_token_shaped_lease_owner(field: str) -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    scope = "repo:owner/upstream"
+    ledger.acquire_writer(scope, "runner-a", lease_seconds=60)
+    document = _document(fake)
+    document["leases"][scope][field] = _BAD_OWNER
+    _write_document(fake, encode_document(document))
+    with pytest.raises(StoreCorruptionError) as caught:
+        ledger.acquire_writer("scan", "runner-b", lease_seconds=60)
+    assert "invalid owner" in f"{caught.value} {getattr(caught.value, 'detail', '')}"

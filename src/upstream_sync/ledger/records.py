@@ -75,7 +75,7 @@ import json
 import re
 import secrets
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -1279,9 +1279,16 @@ def decide_block_resolution(
                     "pre-release ledger state and let the next scan re-plan the event."
                 ),
             )
-        if origin == "verified":
-            return "verified", None
-        issue_number = existing.issue_number if origin == "created" else None
+        issue_number = existing.issue_number if origin in ("created", "verified") else None
+        restored = replace(existing, state=origin, issue_number=issue_number)
+        problem = intent_evidence_problem(restored)
+        if problem is not None:
+            # A resolution must never write a state the ledger then refuses to read: that would
+            # brick the store for every later operation (U05R7-F2).
+            raise IntentStateError(
+                "refusing to restore a state the ledger would then refuse to read",
+                detail=(f"{existing.task_id}: origin {origin!r} is not backed by evidence. {problem}"),
+            )
         return origin, issue_number
     if accept_content:
         raise IntentStateError(

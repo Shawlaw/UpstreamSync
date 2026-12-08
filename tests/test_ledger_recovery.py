@@ -1843,8 +1843,8 @@ def test_u05_content_change_accept_refuses_an_unknown_origin() -> None:
         expires_at=None,
         issue_number=1,
         issue_url=None,
-        verified_at=None,
-        body_digest=None,
+        verified_at=UTC,
+        body_digest="c" * 64,
         reason="content-changed",
         reason_detail=None,
         claimed_by=None,
@@ -1866,8 +1866,17 @@ def test_u05_content_change_accept_refuses_an_unknown_origin() -> None:
         assert number == (1 if origin == "created" else None)
     assert _decide_block_resolution(replace(intent, blocked_from_state="verified"), accept_content=True) == (
         "verified",
-        None,
+        1,
     )
+    # U05R7-F2: an origin that is not backed by its own evidence is refused, never restored --
+    # resolving to a state the ledger would then refuse to read would brick the store.
+    blind_origin = replace(intent, blocked_from_state="verified", verified_at=None)
+    with pytest.raises(StateError) as caught:
+        _decide_block_resolution(blind_origin, accept_content=True)
+    assert "would then refuse to read" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    numberless_created = replace(intent, blocked_from_state="created", issue_number=None)
+    with pytest.raises(StateError):
+        _decide_block_resolution(numberless_created, accept_content=True)
 
 
 # --------------------------------------------------------------------------

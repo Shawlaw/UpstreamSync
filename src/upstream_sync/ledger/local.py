@@ -833,6 +833,18 @@ class LocalLedger(Ledger):
                 (repo, ref, stream, *sorted(BLOCKING_CURSOR_INTENT_STATES)),
             ).fetchall()
             blocking = [self._row_to_intent(row) for row in blocking_rows]
+            # A cursor is never written past a state the ledger could not read back: the unfenced
+            # path (``via_intent=None``, e.g. the explicit re-baseline) validates the stream's
+            # ``verified`` rows exactly like the fenced path does (U05R7-F1).  Validation only —
+            # these rows are not blockers.
+            verified_rows = connection.execute(
+                "SELECT "
+                + _INTENT_COLUMNS
+                + " FROM intents WHERE repo = ? AND ref = ? AND stream = ? AND state = 'verified'",
+                (repo, ref, stream),
+            ).fetchall()
+            for row in verified_rows:
+                self._row_to_intent(row)
             via = None
             if via_intent is not None:
                 via_row = connection.execute(

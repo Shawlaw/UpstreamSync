@@ -1196,3 +1196,151 @@ def test_u05_local_stale_writer_leaves_the_ledger_untouched(tmp_path: Path) -> N
     assert tracker.create_calls == 1
     lease_a.release()
     ledger.close()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 7 — F1: the unfenced put_cursor validates the stream's rows
+# --------------------------------------------------------------------------
+def test_u05_local_put_cursor_refuses_a_poisoned_verified_row(tmp_path: Path) -> None:
+    """`put_cursor` without `via_intent` (the explicit re-baseline) must not write past a phantom."""
+    from upstream_sync.ledger import StoreCorruptionError
+
+    path = tmp_path / "state.sqlite"
+    clock = FakeClock()
+    ledger = _open(path, clock=clock)
+    tracker = _Tracker()
+    assert _scan(ledger, tracker, owner="runner-a").run(REPO, REF, STREAM, _EVENTS).created == (TASK,)
+    assert ledger.get_cursor(REPO, REF, STREAM).position == 1
+    ledger.close()
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("UPDATE intents SET issue_number = NULL WHERE task_id = ?", (TASK,))
+        connection.commit()
+    finally:
+        connection.close()
+
+    ledger = _open(path, clock=clock)
+    try:
+        target = _cursor(position=2, sha=SHA_2)
+        with pytest.raises(StoreCorruptionError):
+            ledger.put_cursor(REPO, REF, STREAM, target)
+        assert ledger.get_cursor(REPO, REF, STREAM).position == 1, "the cursor must not move"
+        with pytest.raises(StoreCorruptionError):
+            ledger.get_intent(TASK)
+    finally:
+        ledger.close()
+
+
+def test_u05_local_put_cursor_checks_the_verified_rows_of_its_own_stream(tmp_path: Path) -> None:
+    """A poisoned row in *another* stream does not block this stream's re-baseline."""
+    from upstream_sync.ledger import StoreCorruptionError
+
+    path = tmp_path / "state.sqlite"
+    ledger = _open(path)
+    tracker = _Tracker()
+    assert _scan(ledger, tracker, owner="runner-a").run(REPO, REF, STREAM, _EVENTS).created == (TASK,)
+    ledger.close()
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("UPDATE intents SET issue_number = NULL WHERE task_id = ?", (TASK,))
+        connection.commit()
+    finally:
+        connection.close()
+    ledger = _open(path)
+    try:
+        with pytest.raises(StoreCorruptionError):
+            ledger.put_cursor(REPO, REF, STREAM, _cursor(position=2, sha=SHA_2))
+        # The *other* stream has no poisoned verified row, so a re-baseline there is allowed.
+        other = Cursor.design(REPO, REF, "releases", sha=SHA_2, event_id="release:9", position=1)
+        assert ledger.put_cursor(REPO, REF, "releases", other).position == 1
+    finally:
+        ledger.close()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 7 — F2: a resolution never writes a state the ledger would refuse
+# --------------------------------------------------------------------------
+def test_u05_local_accept_refuses_an_origin_without_its_evidence(tmp_path: Path) -> None:
+
+    path = tmp_path / "state.sqlite"
+    ledger = _open(path)
+    _begin(ledger)
+    ledger.abandon_intent(TASK, "content-changed", detail="forced", observed_digest="e" * 64)
+    ledger.close()
+    connection = sqlite3.connect(path)
+    try:
+        # A hand-edited/legacy row: the block claims a verified origin but records no issue.
+        connection.execute("UPDATE intents SET blocked_from_state = 'verified' WHERE task_id = ?", (TASK,))
+        connection.commit()
+    finally:
+        connection.close()
+
+    ledger = _open(path)
+    try:
+        with pytest.raises(IntentStateError) as caught:
+            ledger.resolve_block(TASK, operator="ops-bot", note="legacy", accept_content=True)
+        message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+        assert "would then refuse to read" in message
+        # Nothing was written: the store is still readable and the intent is still blocked.
+        intent = ledger.get_intent(TASK)
+        assert intent.state == "abandoned"
+        assert intent.issue_number is None
+        assert ledger.resolutions(TASK) == []
+        assert ledger.get_cursor(REPO, REF, STREAM) is None
+    finally:
+        ledger.close()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 7 — F3: every on-load owner validation is pinned
+# --------------------------------------------------------------------------
+_BAD_OWNER = "http://ghe.corp.local/private/project"
+
+
+def test_u05_local_load_refuses_a_poisoned_claimed_by(tmp_path: Path) -> None:
+    from upstream_sync.ledger import StoreCorruptionError
+
+    path = tmp_path / "state.sqlite"
+    ledger = _open(path)
+    _begin(ledger)
+    ledger.close()
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("UPDATE intents SET claimed_by = ? WHERE task_id = ?", (_BAD_OWNER, TASK))
+        connection.commit()
+    finally:
+        connection.close()
+    ledger = _open(path)
+    try:
+        with pytest.raises(StoreCorruptionError) as caught:
+            ledger.get_intent(TASK)
+        assert "invalid claiming owner" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("column", ["owner", "previous_owner"])
+def test_u05_local_load_refuses_a_poisoned_lease_owner(tmp_path: Path, column: str) -> None:
+    from upstream_sync.ledger import StoreCorruptionError
+
+    path = tmp_path / "state.sqlite"
+    clock = FakeClock()
+    ledger = _open(path, clock=clock)
+    handle = ledger.acquire_writer("repo:owner/upstream", "runner-a", lease_seconds=60)
+    assert handle is not None
+    # Poison through a second connection while the first handle is still attached.
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            f"UPDATE writer_leases SET {column} = ? WHERE scope = ?", (_BAD_OWNER, "repo:owner/upstream")
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    try:
+        with pytest.raises(StoreCorruptionError) as caught:
+            ledger.acquire_writer("repo:owner/upstream", "runner-b", lease_seconds=60)
+        assert "invalid owner" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    finally:
+        ledger.close()
