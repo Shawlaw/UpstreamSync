@@ -1085,20 +1085,32 @@ def test_scan_first_baseline_with_a_divergent_baseline_is_blocked_not_success(
     assert cursor is not None and cursor.sha == orphan.sha
 
 
-def test_scan_dry_run_with_a_divergent_baseline_plans_the_reset_without_writing(
-    tmp_path: Path,
-) -> None:
+def test_scan_divergent_baseline_dry_run_and_apply_agree(tmp_path: Path) -> None:
+    """A divergent explicit baseline is BLOCKED in the plan and in the applied scan."""
     harness = _harness(tmp_path, track=("commits",), baseline="explicit")
     harness.upstream.add_chain(2)
     orphan = harness.upstream.add_commit(parents=[], message="orphan", branch="other")
     before = _snapshot(tmp_path)
-    report = harness.run(apply=False, baselines={UPSTREAM_ID: orphan.sha})
-    assert report.exit_code == 0
-    stream = report.as_dict()["upstreams"][0]["streams"][0]
-    assert stream["anomaly"] == "force-push"
-    assert stream["planned"] == 1
+
+    planned = harness.run(apply=False, baselines={UPSTREAM_ID: orphan.sha})
+    assert planned.exit_code == EXIT_STATE
+    planned_stream = planned.as_dict()["upstreams"][0]["streams"][0]
+    assert planned_stream["status"] == "blocked"
+    assert planned_stream["anomaly"] == "force-push"
+    assert planned_stream["planned"] == 1
+    assert planned_stream["next_action"]
     assert harness.issues() == []
-    assert _snapshot(tmp_path) == before
+    assert _snapshot(tmp_path) == before, "the dry run must write nothing"
+
+    applied = harness.run(apply=True, baselines={UPSTREAM_ID: orphan.sha})
+    assert applied.exit_code == EXIT_STATE
+    applied_stream = applied.as_dict()["upstreams"][0]["streams"][0]
+    assert applied_stream["status"] == planned_stream["status"]
+    assert applied_stream["anomaly"] == planned_stream["anomaly"]
+    assert applied_stream["next_action"] == planned_stream["next_action"]
+    assert applied_stream["planned"] == planned_stream["planned"]
+    assert applied_stream["created"] != [], "apply creates the reset task it planned"
+    assert len(harness.issues()) == 1
 
 
 def test_scan_first_baseline_with_an_unreachable_history_is_blocked(tmp_path: Path) -> None:

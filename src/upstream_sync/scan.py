@@ -943,6 +943,16 @@ def _commits_first_baseline(ctx: _StreamContext) -> StreamResult:
             )
             if result.status == STREAM_BLOCKED:
                 return replace(result, detail=detail)
+            if result.anomaly in _HISTORY_RESET_ANOMALIES:
+                # --apply records the reset task and exits 6 (blocked pending an explicit
+                # re-baseline).  A dry run must print the same status; only the side effect
+                # (the created task) differs.
+                return replace(
+                    result,
+                    status=STREAM_BLOCKED,
+                    detail=detail,
+                    next_action=_history_reset_next_action(ctx),
+                )
             return replace(result, status=STREAM_FIRST_BASELINE, detail=detail)
         if _first_baseline_pins_head(ctx):
             return StreamResult(
@@ -1151,10 +1161,7 @@ def _run_commits_anomaly(
         return replace(
             driven,
             status=STREAM_BLOCKED,
-            next_action=(
-                "resolve the history-reset task, then re-baseline explicitly with "
-                f"--apply --baseline {ctx.upstream.id}=<new head sha> or --apply --pin-head"
-            ),
+            next_action=_history_reset_next_action(ctx),
         )
     reason = anomaly.kind if anomaly.kind in {"ref-deleted"} else REASON_UNREACHABLE
     return StreamResult(
@@ -1173,6 +1180,14 @@ def _run_commits_anomaly(
         ),
         detail=anomaly.detail,
         next_action="repair the upstream ref or the recorded baseline; nothing was written",
+    )
+
+
+def _history_reset_next_action(ctx: _StreamContext) -> str:
+    """The exact operator action after a history rewrite (same text in dry run and apply)."""
+    return (
+        "resolve the history-reset task, then re-baseline explicitly with "
+        f"--apply --baseline {ctx.upstream.id}=<new head sha> or --apply --pin-head"
     )
 
 
