@@ -17,7 +17,7 @@ no duplicate issue, no cursor advance past an unconfirmed event, no silent skip,
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ from upstream_sync.ledger import (
     Cursor,
     EventPlan,
     ExecutorModeError,
+    Intent,
     IssueSnapshot,
     LeaseConflictError,
     LocalLedger,
@@ -1542,3 +1543,326 @@ def test_u05_point_event_with_a_changing_sha_is_refused(workspace: Any, backend:
         )
     assert "derived, stable cursor sha" in str(caught.value)
     assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+
+
+# --------------------------------------------------------------------------
+# U05 review round 4 — accept_content resumes the *origin* state, never fabricates `verified`
+# --------------------------------------------------------------------------
+OLD_PAYLOAD = {"title": "old", "markdown": "## old", "type": "upstream.port"}
+NEW_PAYLOAD = {"title": "NEW", "markdown": "## NEW", "type": "upstream.port"}
+THIRD_PAYLOAD = {"title": "THIRD", "markdown": "## THIRD", "type": "upstream.port"}
+UTC = "2024-01-01T00:00:00.000000Z"
+
+
+def _changed(event_id: str = "release:9", task_id: str = TASK, payload: Any = None) -> EventPlan:
+    return EventPlan(
+        event_id=event_id,
+        task_id=task_id,
+        payload=dict(payload if payload is not None else NEW_PAYLOAD),
+        cursor_sha=SHA_1,
+    )
+
+
+def _book_content_change(ledger: Any, driver: ScanDriver, tracker: FakeBackend, origin: str) -> None:
+    """Drive the ledger to ``origin`` and then change the payload so the block is booked there."""
+    event = driver.plan("Owner/Upstream", REF, "releases", (_changed(payload=OLD_PAYLOAD),)).events[0]
+    driver.intent(event)
+    if origin in ("creating", "created", "verified"):
+        ledger.mark_intent_creating(TASK)
+    if origin in ("created", "verified"):
+        tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")
+        ledger.mark_intent_created(TASK, 1, "https://github.com/Owner/Target/issues/1")
+    if origin == "verified":
+        ledger.mark_intent_verified(TASK, verified_at=UTC, body_digest="b" * 64)
+    with pytest.raises(BlockedError) as caught:
+        _driver(ledger, tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert caught.value.reason == "content-changed"
+    blocked = ledger.get_intent(TASK)
+    assert blocked.state == "abandoned"
+    assert blocked.blocked_from_state == origin, f"the block must record its origin ({origin})"
+    assert blocked.observed_digest is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("origin", ["pending", "creating", "created", "verified"])
+def test_u05_content_change_accept_never_fabricates_verified(
+    workspace: Any, backend: str, origin: str
+) -> None:
+    """The restored state is the *origin* state; a fabricated `verified` would report a phantom."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, origin)
+    issues_before = len(tracker.issues)
+
+    restored = space.current.resolve_block(
+        TASK, operator="ops-bot", note="reviewed the change", accept_content=True
+    )
+    assert restored.state == origin, "restore the state the block came from"
+    assert restored.reason is None
+    assert restored.payload_digest == ledger_digest(OLD_PAYLOAD), "recorded content kept"
+    assert restored.observed_digest == ledger_digest(NEW_PAYLOAD)
+    if origin != "verified":
+        assert restored.verified_at is None, "no verified state may be fabricated"
+
+    # Nothing about the outcome is decided by the resolution alone.
+    assert len(tracker.issues) == issues_before
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases") is None
+
+
+def ledger_digest(payload: Any) -> str:
+    from upstream_sync.ledger import digest_value
+
+    return digest_value(payload)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_accept_pending_origin_creates_exactly_one_issue(
+    workspace: Any, backend: str
+) -> None:
+    """The reviewer's repro: intent() -> payload change -> run -> blocked -> accept -> run."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "pending")
+    assert tracker.issues == {}
+    assert tracker.create_calls == 0
+
+    restored = space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True)
+    assert restored.state == "pending"
+
+    # The accepted content is what the caller offers next: it is created, verified, committed.
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert outcome.created == (TASK,)
+    assert tracker.create_calls == 1
+    assert len(tracker.issues) == 1
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+    final = space.current.get_intent(TASK)
+    assert final.state == "verified"
+    assert final.observed_digest == ledger_digest(NEW_PAYLOAD)
+    audit = space.current.resolutions(TASK)
+    assert audit[-1]["restored_state"] == "pending"
+    assert audit[-1]["payload_digest"] == ledger_digest(OLD_PAYLOAD)
+    assert audit[-1]["observed_digest"] == ledger_digest(NEW_PAYLOAD)
+
+    # Offering the original content afterwards is a quiet skip, never a second issue.
+    outcome = _driver(space.open(), tracker).run(
+        "Owner/Upstream", REF, "releases", (_changed(payload=OLD_PAYLOAD),)
+    )
+    assert outcome.skipped == (TASK,)
+    assert tracker.create_calls == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_accept_creating_origin_never_invents_an_issue(
+    workspace: Any, backend: str
+) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "creating")
+
+    restored = space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True)
+    assert restored.state == "creating"
+    # The marker never appears: the run must stay BLOCKED, not fabricate a verified state.
+    with pytest.raises(BlockedError) as caught:
+        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert caught.value.reason == "create-outcome-unknown"
+    assert tracker.create_calls == 0
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases") is None
+    assert space.current.get_intent(TASK).state == "abandoned"
+
+    # An explicit retry then creates exactly one issue.
+    assert (
+        space.current.resolve_block(
+            TASK, operator="ops-bot", note="no marker exists; retry", allow_retry=True
+        ).state
+        == "pending"
+    )
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert outcome.created == (TASK,)
+    assert tracker.create_calls == 1
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_accept_pending_origin_commits_only_after_verification(
+    workspace: Any, backend: str
+) -> None:
+    """The pending-origin recovery must not advance the cursor for an unverified issue."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    tracker.return_body = False
+    tracker.read_lag = 99  # the freshly created issue is never readable: verify must fail
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "pending")
+    space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True)
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert caught.value.reason == "verify-failed"
+    assert tracker.create_calls == 1, "the issue was created ..."
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases") is None, (
+        "... but an unverified issue must never advance the cursor"
+    )
+    assert space.current.get_intent(TASK).state == "abandoned"
+    assert space.current.find_task(TASK) is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_accept_creating_origin_adopts_a_visible_issue(
+    workspace: Any, backend: str
+) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "creating")
+    tracker.seed(f"<!-- issue-task:v1 -->\n{TASK}\n")  # the POST did land after all
+
+    assert (
+        space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True).state
+        == "creating"
+    )
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert outcome.adopted == (TASK,)
+    assert tracker.create_calls == 0
+    assert len(tracker.issues) == 1
+    assert space.current.get_intent(TASK).state == "verified"
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_accept_created_origin_reads_the_issue_back(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "created")
+
+    restored = space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True)
+    assert restored.state == "created"
+    assert restored.issue_number == 1
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert outcome.adopted == (TASK,)
+    assert tracker.create_calls == 0
+    final = space.current.get_intent(TASK)
+    assert final.state == "verified"
+    assert final.observed_digest == ledger_digest(NEW_PAYLOAD)
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+    assert space.current.find_task(TASK) is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_change_accept_verified_origin_commits_the_cursor(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    status = backend
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "verified")
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases") is None
+    assert status == backend
+
+    restored = space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True)
+    assert restored.state == "verified"
+    outcome = _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert outcome.created == ()
+    assert outcome.verified == (TASK,)
+    assert tracker.create_calls == 0
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+    record = space.current.find_task(TASK)
+    assert record is not None, "the missing disposition record is written by the replay"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_third_content_version_after_an_accept_blocks_again(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "pending")
+    space.current.resolve_block(TASK, operator="ops-bot", note="accepted", accept_content=True)
+    _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert tracker.create_calls == 1
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(space.open(), tracker).run(
+            "Owner/Upstream", REF, "releases", (_changed(payload=THIRD_PAYLOAD),)
+        )
+    assert caught.value.reason == "content-changed"
+    blocked = space.current.get_intent(TASK)
+    assert blocked.state == "abandoned"
+    assert blocked.blocked_from_state == "verified"
+    assert tracker.create_calls == 1, "a third version never creates a second issue"
+    assert space.current.get_cursor("Owner/Upstream", REF, "releases").position == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_content_changed_abandon_requires_the_observed_digest(workspace: Any, backend: str) -> None:
+    """M11: the public API cannot book a content-changed block it could never resolve."""
+    space = workspace(backend)
+    ledger = space.open()
+    driver = _driver(ledger, FakeBackend())
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver.intent(event)
+    with pytest.raises(ContractError):
+        ledger.abandon_intent(TASK, "content-changed")
+    with pytest.raises(ContractError):
+        ledger.abandon_intent(TASK, "verify-failed", observed_digest="a" * 64)
+    assert space.current.get_intent(TASK).state == "pending"
+
+
+def _decide_block_resolution(intent: Any, **kwargs: Any) -> Any:
+    from upstream_sync.ledger.records import decide_block_resolution
+
+    return decide_block_resolution(intent, **kwargs)
+
+
+def test_u05_content_change_accept_refuses_an_unknown_origin() -> None:
+    """A block whose origin is unknown is refused rather than guessed (verified is never made up)."""
+    intent = Intent(
+        task_id=TASK,
+        event_id="release:9",
+        repo=REPO,
+        ref=REF,
+        stream="releases",
+        payload_digest="a" * 64,
+        payload=None,
+        position=1,
+        state="abandoned",
+        attempts=1,
+        created_at=UTC,
+        updated_at=UTC,
+        expires_at=None,
+        issue_number=1,
+        issue_url=None,
+        verified_at=None,
+        body_digest=None,
+        reason="content-changed",
+        reason_detail=None,
+        claimed_by=None,
+        blocked_from_state=None,
+        observed_digest="b" * 64,
+    )
+    with pytest.raises(StateError):
+        _decide_block_resolution(intent, accept_content=True)
+    # A block that cannot describe what was observed is refused too.
+    blind = replace(intent, observed_digest=None)
+    with pytest.raises(StateError):
+        _decide_block_resolution(blind, accept_content=True)
+    # The origin, when recorded, is what is restored -- never a blanket ``verified``.
+    for origin in ("pending", "creating", "created"):
+        state, number = _decide_block_resolution(
+            replace(intent, blocked_from_state=origin), accept_content=True
+        )
+        assert state == origin
+        assert number == (1 if origin == "created" else None)
+    assert _decide_block_resolution(replace(intent, blocked_from_state="verified"), accept_content=True) == (
+        "verified",
+        None,
+    )

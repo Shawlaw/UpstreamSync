@@ -105,6 +105,7 @@ from .records import (
     Record,
     StaleFenceError,
     WriterLease,
+    accepts_digest,
     digest_text,
     parse_timestamp,
     payload_digest,
@@ -360,14 +361,26 @@ class Ledger(ABC):
           no issue exists, try once more").  Even that path searches with the full retry budget
           (and reads a recorded number back) before it POSTs.
 
-        A ``content-changed`` block is resolved with ``accept_content=True`` instead: the intent
-        was *verified* and its event is already covered by the cursor, so restoring a create
-        state would make the next run skip the event and leave an outstanding intent behind the
-        cursor — every later advance would be refused.  ``accept_content`` restores ``verified``,
-        keeps the recorded payload digest (it is never overwritten) and keeps the observed digest
-        as the acknowledged content, so the stream keeps moving and the next event is processed.
-        Passing ``accept_content`` for any other block, or omitting it for ``content-changed``,
-        is refused.
+        A ``content-changed`` block is resolved with ``accept_content=True``, meaning *"the
+        observed content is acknowledged; resume the normal recovery path of the pre-block
+        state"*.  The restored state is the state the block was booked from
+        (:attr:`~upstream_sync.ledger.records.Intent.blocked_from_state`):
+
+        ======================  ===========================================================
+        block origin            what the next run does
+        ======================  ===========================================================
+        ``pending``             marker search, create, verify, commit — exactly one issue
+        ``creating``            bounded marker search; absent stays durable BLOCKED
+        ``created``             read back by number, verify, commit, record
+        ``verified``            commit the cursor and write the missing record
+        ======================  ===========================================================
+
+        ``verified`` is never fabricated: restoring it is refused unless the block genuinely
+        came from ``verified`` (a block that cannot say where it came from is refused too,
+        because guessing would report an event as handled).  The recorded payload digest is
+        never overwritten; the observed digest is added to the accepted set, so the caller may
+        offer either content and a *third* version still conflicts.  Passing ``accept_content``
+        for any other block, or omitting it for ``content-changed``, is refused.
 
         Who may call this is an authorization decision the caller owns: the ledger binds the
         operator name into the audit trail but cannot authenticate it, so the CLI must gate the
@@ -833,10 +846,10 @@ class ScanDriver:
             if (
                 existing is not None
                 and existing.state != "abandoned"
-                and existing.payload_digest != offered_digest
-                # An operator who reviewed the change acknowledged this exact content: the
-                # recorded digest stands (it is never overwritten) and the stream keeps moving.
-                and existing.observed_digest != offered_digest
+                # The accepted set is the recorded identity plus the observed digest an operator
+                # may acknowledge; anything else is a fresh conflict.  The recorded digest is
+                # never overwritten.
+                and not accepts_digest(existing, offered_digest)
             ):
                 conflicts.append(
                     ContentConflict(

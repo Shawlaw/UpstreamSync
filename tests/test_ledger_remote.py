@@ -1230,7 +1230,7 @@ def _v1_document() -> dict[str, Any]:
     }
 
 
-def test_u05_remote_reads_a_v1_document_and_writes_v3() -> None:
+def test_u05_remote_reads_a_v1_document_and_writes_v4() -> None:
     fake, client = _fake()
     ledger = _ledger(client)
     _begin(ledger)  # creates the state ref so the fake serves our document
@@ -1254,8 +1254,50 @@ def test_u05_remote_reads_a_v1_document_and_writes_v3() -> None:
     )
     document = fake.repo(STATE_REPO).files[STATE_REF][STATE_LEDGER_PATH].content.decode("utf-8")
     parsed = json.loads(document)
-    assert parsed["schema_version"] == DOCUMENT_SCHEMA_VERSION == "3"
+    assert parsed["schema_version"] == DOCUMENT_SCHEMA_VERSION == "4"
     assert [entry["state"] for entry in parsed["resolutions"]] == ["pending"]
+    assert parsed["resolutions"][0]["payload_digest"] is None
+    assert parsed["resolutions"][0]["observed_digest"] is None
     assert parsed["intents"][TASK]["state"] == "abandoned"
     assert parsed["intents"][TASK]["reason"] == "content-changed"
     assert parsed["intents"][TASK]["issue_number"] == 1
+    assert parsed["intents"][TASK]["blocked_from_state"] == "verified"
+
+
+def _v3_document() -> dict[str, Any]:
+    document = _v1_document()
+    document["schema_version"] = "3"
+    document["intents"][TASK]["state"] = "abandoned"
+    document["intents"][TASK]["reason"] = "content-changed"
+    document["intents"][TASK]["observed_digest"] = "e" * 64
+    document["resolutions"] = [
+        {
+            "task_id": TASK,
+            "operator": "ops-bot",
+            "issue": 1,
+            "reason": "content-changed",
+            "state": "verified",
+            "at": "2024-01-01T00:00:00.000000Z",
+        }
+    ]
+    return document
+
+
+def test_u05_remote_v3_upgrade_records_the_truthful_block_origin() -> None:
+    """Before schema 4 a content-changed block could only come from ``verified``."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _write_document(fake, encode_document(_v3_document()))
+    intent = ledger.get_intent(TASK)
+    assert intent is not None
+    assert intent.state == "abandoned"
+    assert intent.observed_digest == "e" * 64
+    assert intent.blocked_from_state == "verified", "the only origin that build could block from"
+    audit = ledger.resolutions(TASK)
+    assert audit[0]["payload_digest"] is None
+    accepted = ledger.resolve_block(TASK, operator="ops-bot", note="acknowledged", accept_content=True)
+    assert accepted.state == "verified"
+    assert accepted.payload_digest == digest_value({"title": "old"}), "recorded content kept"
+    assert accepted.blocked_from_state == "verified"
+    assert audit[0]["restored_state"] == "verified"

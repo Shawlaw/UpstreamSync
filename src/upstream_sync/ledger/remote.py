@@ -91,6 +91,7 @@ from ..github.api import STATE_REF, LedgerRef
 from .base import DEFAULT_LEASE_SECONDS, Ledger, WriterLeaseHandle
 from .records import (
     BLOCKING_CURSOR_INTENT_STATES,
+    CONTENT_CHANGED_REASON,
     INTENT_STATES,
     MAX_DOCUMENT_BYTES,
     Claim,
@@ -146,12 +147,13 @@ from .records import (
 
 #: Schema version of the remote document (independent of the SQLite schema version).
 #: ``2`` added ``intents.*.claimed_by`` and the ``resolutions`` audit list; ``3`` added
-#: ``intents.*.observed_digest`` (the acknowledged content of a ``content-changed`` block).
-#: Older documents are still *read* (upgraded in memory, written back as ``3`` on the next
-#: mutation) so a state ref written by an earlier build does not become unreadable.
-DOCUMENT_SCHEMA_VERSION = "3"
+#: ``intents.*.observed_digest`` (the acknowledged content of a ``content-changed`` block);
+#: ``4`` added ``intents.*.blocked_from_state`` (what ``accept_content`` restores) and the two
+#: digests in the audit entries.  Older documents are still *read* (upgraded in memory, written
+#: back as ``4`` on the next mutation) so a state ref written by an earlier build stays readable.
+DOCUMENT_SCHEMA_VERSION = "4"
 #: Document versions this build can read.
-SUPPORTED_DOCUMENT_VERSIONS: tuple[str, ...] = ("1", "2", "3")
+SUPPORTED_DOCUMENT_VERSIONS: tuple[str, ...] = ("1", "2", "3", "4")
 #: CAS attempts before the write is reported as lost.
 DEFAULT_CAS_ATTEMPTS = 5
 #: First (injectable) delay between CAS attempts, in seconds.  Non-zero: a retry loop that never
@@ -187,6 +189,7 @@ _INTENT_FIELDS = frozenset(
         "reason",
         "claimed_by",
         "observed_digest",
+        "blocked_from_state",
     }
 )
 _RECORD_FIELDS = frozenset(
@@ -229,7 +232,18 @@ _TOP_LEVEL_FIELDS = frozenset(
         "resolutions",
     }
 )
-_RESOLUTION_FIELDS = frozenset({"task_id", "operator", "issue", "reason", "state", "at"})
+_RESOLUTION_FIELDS = frozenset(
+    {
+        "task_id",
+        "operator",
+        "issue",
+        "reason",
+        "state",
+        "payload_digest",
+        "observed_digest",
+        "at",
+    }
+)
 
 
 class StateStore(Protocol):
@@ -459,7 +473,7 @@ class RemoteLedger(Ledger):
         whose *shape* changed (the ``resolutions`` audit entries written by ``1`` have five fields
         and no ``state``, so they are normalised here rather than rejected by the validator later).
         """
-        if version not in ("1", "2"):  # pragma: no cover - defensive: supported but unhandled
+        if version not in ("1", "2", "3"):  # pragma: no cover - defensive: supported but unhandled
             raise StoreCorruptionError(
                 "the remote ledger document cannot be upgraded",
                 detail=f"no upgrade path from schema {version!r}",
@@ -470,12 +484,23 @@ class RemoteLedger(Ledger):
                 if isinstance(entry, dict):
                     entry.setdefault("claimed_by", None)
                     entry.setdefault("observed_digest", None)
+                    if "blocked_from_state" not in entry:
+                        # Before schema 4 a ``content-changed`` block could only be booked from
+                        # ``verified`` (``decide_abandon`` refused every other origin), so that
+                        # is the truthful origin; other reasons keep ``None`` (unknown).
+                        blocked_from_verified = (
+                            entry.get("state") == "abandoned"
+                            and entry.get("reason") == CONTENT_CHANGED_REASON
+                        )
+                        entry["blocked_from_state"] = "verified" if blocked_from_verified else None
         resolutions = document.setdefault("resolutions", [])
         if isinstance(resolutions, list):
             for entry in resolutions:
                 if isinstance(entry, dict):
                     # A schema-1 entry predates ``state``: that build always restored ``pending``.
                     entry.setdefault("state", "pending")
+                    entry.setdefault("payload_digest", None)
+                    entry.setdefault("observed_digest", None)
         document["schema_version"] = DOCUMENT_SCHEMA_VERSION
 
     def _validate_entries(self, document: dict[str, Any]) -> None:
@@ -664,6 +689,7 @@ class RemoteLedger(Ledger):
             reason_detail=None,  # never published: it is human text (local store only)
             claimed_by=entry["claimed_by"],
             observed_digest=entry["observed_digest"],
+            blocked_from_state=entry["blocked_from_state"],
         )
 
     @staticmethod
@@ -687,6 +713,7 @@ class RemoteLedger(Ledger):
             "reason": intent.reason,
             "claimed_by": intent.claimed_by,
             "observed_digest": intent.observed_digest,
+            "blocked_from_state": intent.blocked_from_state,
         }
 
     @staticmethod
@@ -1016,7 +1043,10 @@ class RemoteLedger(Ledger):
                 intent,
                 state="abandoned",
                 reason=reason,
-                observed_digest=observed_digest,
+                # A later block (e.g. ``create-outcome-unknown``) must not erase the digest an
+                # acknowledgement still needs: only a content-change block sets it.
+                observed_digest=(observed_digest if observed_digest is not None else intent.observed_digest),
+                blocked_from_state=intent.state,
                 updated_at=utc_now(self._clock),
             )
             document["intents"][task_id] = self._intent_entry(updated)
@@ -1070,6 +1100,8 @@ class RemoteLedger(Ledger):
                     "issue": number,
                     "reason": intent.reason,
                     "state": restored_state,
+                    "payload_digest": intent.payload_digest,
+                    "observed_digest": intent.observed_digest,
                     "at": now,
                 }
             )
@@ -1089,6 +1121,8 @@ class RemoteLedger(Ledger):
                 "evidence": entry["issue"],
                 "reason": entry["reason"],
                 "restored_state": entry["state"],
+                "payload_digest": entry["payload_digest"],
+                "observed_digest": entry["observed_digest"],
                 "resolved_at": entry["at"],
             }
             for entry in document.get("resolutions", [])

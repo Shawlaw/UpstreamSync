@@ -120,7 +120,7 @@ from .records import (
 )
 
 #: Current schema version.  A store written by a newer version is refused, never downgraded.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 #: Bytes locked in the sidecar file (any non-empty range works for both platforms).
 LOCK_BYTES = 1
 #: SQLite's own timeout, for the pathological case of an external connection in the file.
@@ -257,13 +257,25 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "ALTER TABLE intents ADD COLUMN observed_digest TEXT",
         ),
     ),
+    (
+        5,
+        (
+            # Which state the intent was in when it went BLOCKED.  ``accept_content`` restores
+            # *that* state: fabricating ``verified`` would report an event as handled with no
+            # issue in existence.
+            "ALTER TABLE intents ADD COLUMN blocked_from_state TEXT",
+            # The two digests a content-change resolution decided between, kept in the audit.
+            "ALTER TABLE resolutions ADD COLUMN payload_digest TEXT",
+            "ALTER TABLE resolutions ADD COLUMN observed_digest TEXT",
+        ),
+    ),
 )
 
 _CURSOR_COLUMNS = "repo, ref, stream, sha, event_id, position, updated_at, digest"
 _INTENT_COLUMNS = (
     "task_id, event_id, repo, ref, stream, payload_digest, payload, position, state, attempts, "
     "created_at, updated_at, expires_at, issue_number, issue_url, verified_at, body_digest, "
-    "reason, reason_detail, claimed_by, observed_digest"
+    "reason, reason_detail, claimed_by, observed_digest, blocked_from_state"
 )
 _RECORD_COLUMNS = (
     "task_id, repo, ref, stream, event_id, disposition, evidence, evidence_digest, "
@@ -686,6 +698,7 @@ class LocalLedger(Ledger):
             reason_detail=row["reason_detail"],
             claimed_by=row["claimed_by"],
             observed_digest=row["observed_digest"],
+            blocked_from_state=row["blocked_from_state"],
         )
 
     @staticmethod
@@ -994,8 +1007,9 @@ class LocalLedger(Ledger):
                 return intent
             connection.execute(
                 "UPDATE intents SET state = 'abandoned', reason = ?, reason_detail = ?, "
-                "observed_digest = COALESCE(?, observed_digest), updated_at = ? WHERE task_id = ?",
-                (reason, detail, observed_digest, utc_now(self._clock), task_id),
+                "observed_digest = COALESCE(?, observed_digest), blocked_from_state = ?, "
+                "updated_at = ? WHERE task_id = ?",
+                (reason, detail, observed_digest, intent.state, utc_now(self._clock), task_id),
             )
             self._fault("after_intent_row")
             self._bump_revision(connection)
@@ -1025,8 +1039,19 @@ class LocalLedger(Ledger):
             now = utc_now(self._clock)
             connection.execute(
                 "INSERT INTO resolutions (task_id, operator, note, evidence, reason, "
-                "restored_state, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (task_id, operator, note, evidence, intent.reason, restored_state, now),
+                "restored_state, payload_digest, observed_digest, resolved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    operator,
+                    note,
+                    evidence,
+                    intent.reason,
+                    restored_state,
+                    intent.payload_digest,
+                    intent.observed_digest,
+                    now,
+                ),
             )
             connection.execute(
                 "UPDATE intents SET state = ?, issue_number = COALESCE(?, issue_number), "
@@ -1042,8 +1067,8 @@ class LocalLedger(Ledger):
         """The audit trail of explicit BLOCKED resolutions for one task (oldest first)."""
         task_id = validate_task_id(task_id)
         rows = self._read_all(
-            "SELECT operator, note, evidence, reason, restored_state, resolved_at "
-            "FROM resolutions WHERE task_id = ? ORDER BY id",
+            "SELECT operator, note, evidence, reason, restored_state, payload_digest, "
+            "observed_digest, resolved_at FROM resolutions WHERE task_id = ? ORDER BY id",
             (task_id,),
         )
         return [dict(row) for row in rows]
@@ -1077,7 +1102,7 @@ class LocalLedger(Ledger):
             "SELECT i.task_id, i.event_id, i.repo, i.ref, i.stream, i.payload_digest, i.payload, "
             "i.position, i.state, i.attempts, i.created_at, i.updated_at, i.expires_at, "
             "i.issue_number, i.issue_url, i.verified_at, i.body_digest, i.reason, "
-            "i.reason_detail, i.claimed_by, i.observed_digest "
+            "i.reason_detail, i.claimed_by, i.observed_digest, i.blocked_from_state "
             "FROM intents AS i LEFT JOIN records AS r ON r.task_id = i.task_id "
             "WHERE " + " AND ".join(clauses) + " ORDER BY i.created_at, i.task_id",
             params,

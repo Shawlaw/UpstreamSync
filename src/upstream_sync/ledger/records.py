@@ -846,6 +846,10 @@ class Intent:
     reason_detail: str | None = None
     #: Owner that claimed the create step (structured: :func:`validate_owner` shape).
     claimed_by: str | None = None
+    #: State the intent was in when it went BLOCKED (``pending``/``creating``/``created``/
+    #: ``verified``), or ``None`` for a block that predates this field.  It is what makes
+    #: ``accept_content`` restore the *origin* state instead of fabricating ``verified``.
+    blocked_from_state: str | None = None
     #: Digest of the *observed* payload that raised a ``content-changed`` block.  It is recorded
     #: when the block is booked and, once an operator accepts the change, it stops the stream
     #: conflicting: ``plan`` accepts either :attr:`payload_digest` (the recorded identity) or
@@ -1027,6 +1031,24 @@ class WriterLease:
 # returns the action the backend must perform or raises.  Both backends call the very same
 # functions, inside their own transaction/CAS, so the two storage engines cannot drift apart.
 # --------------------------------------------------------------------------
+#: States a ``content-changed`` block can originate from, i.e. the only states an
+#: ``accept_content`` resolution may restore (plus the fallback for an upgraded document).
+CONTENT_CHANGED_ORIGINS: frozenset[str] = frozenset({"pending", "creating", "created", "verified"})
+
+
+def accepts_digest(intent: Intent, digest: str) -> bool:
+    """Whether ``digest`` is in the intent's accepted content set.
+
+    The set is the recorded identity (:attr:`Intent.payload_digest`) plus, once a
+    ``content-changed`` block has recorded what changed, the observed digest the operator may
+    acknowledge.  The recorded digest is never overwritten; a *third* version is outside the set
+    and is a fresh conflict.
+    """
+    return digest == intent.payload_digest or (
+        intent.observed_digest is not None and digest == intent.observed_digest
+    )
+
+
 def decide_begin_intent(
     existing: Intent | None,
     *,
@@ -1036,7 +1058,7 @@ def decide_begin_intent(
     if existing is None:
         return "create"
     validate_digest(payload_digest, label="payload_digest")
-    if existing.payload_digest != payload_digest:
+    if not accepts_digest(existing, payload_digest):
         raise IntentConflictError(
             "task id already exists with different content; refusing to overwrite it",
             detail=(
@@ -1143,13 +1165,22 @@ def decide_block_resolution(
     A *different* issue number in the evidence than the one recorded is a conflict: the operator
     must not merge two issues by resolving a block.
 
-    A ``content-changed`` block is different in kind: the intent was **verified** and its event
-    is already covered by the cursor, so restoring ``created``/``creating``/``pending`` would make
-    the next run *skip* the event (the cursor covers it) while the intent stays outstanding —
-    permanently blocking every later cursor advance.  It is therefore resolved by
-    ``accept_content=True``, which restores ``verified`` and keeps
-    :attr:`Intent.observed_digest` as the acknowledged content; ``plan`` then accepts either
-    digest and the cursor keeps moving.  ``allow_retry`` is meaningless here and is refused.
+    A ``content-changed`` block is resolved by ``accept_content=True``, which means *"the
+    observed content is acknowledged; resume the normal recovery path of the pre-block state"*.
+    The restored state is therefore :attr:`Intent.blocked_from_state` — the state the intent was
+    in when the block was booked — and not a blanket ``verified``:
+
+    ``pending``    nothing was created: search the marker, create, verify, commit.
+    ``creating``   the create outcome is unknown: search the marker; not found stays BLOCKED.
+    ``created``    the issue exists: re-read it by number, verify, commit, record.
+    ``verified``   only the bookkeeping is missing: commit the cursor and write the record.
+                   (When the cursor already covers the event this is the acknowledgement-only
+                   case and nothing else needs to happen.)
+
+    Restoring ``verified`` is legal **only** when the block genuinely came from ``verified``:
+    fabricating it would report an event as handled with no issue in existence.
+    ``allow_retry`` is meaningless here and is refused, as is ``accept_content`` for any other
+    block reason.
     """
     if existing.state != "abandoned":
         raise IntentStateError(
@@ -1165,12 +1196,32 @@ def decide_block_resolution(
             raise IntentStateError(
                 "a content-changed block is resolved by accepting the observed content",
                 detail=(
-                    f"{existing.task_id}: the event is already recorded at this cursor position, "
-                    "so restoring a create step would skip it and wedge the cursor; pass "
-                    "accept_content=True after reviewing the change"
+                    f"{existing.task_id}: pass accept_content=True after reviewing the change "
+                    "(the accepted content then stops conflicting and the recovery path of the "
+                    "pre-block state resumes)"
                 ),
             )
-        return "verified", None
+        if existing.observed_digest is None:
+            raise IntentStateError(
+                "the block does not record the observed content",
+                detail=(
+                    f"{existing.task_id}: there is no acknowledged digest, so accepting would "
+                    "resolve a conflict the ledger cannot describe"
+                ),
+            )
+        origin = existing.blocked_from_state
+        if origin not in CONTENT_CHANGED_ORIGINS:
+            raise IntentStateError(
+                "the block does not record which state it came from; refusing to guess",
+                detail=(
+                    f"{existing.task_id}: blocked_from_state={origin!r} is not one of "
+                    f"{sorted(CONTENT_CHANGED_ORIGINS)}; a verified state is never fabricated"
+                ),
+            )
+        if origin == "verified":
+            return "verified", None
+        issue_number = existing.issue_number if origin == "created" else None
+        return origin, issue_number
     if accept_content:
         raise IntentStateError(
             "there is no content change to accept",
