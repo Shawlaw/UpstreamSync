@@ -492,6 +492,109 @@ def test_scan_rebaseline_after_force_push_then_fast_forward_works(
     assert task["upstream"]["to_sha"] == added[-1]
 
 
+def test_scan_repeated_rewrite_heads_do_not_flood_history_reset_tasks(
+    tmp_path: Path,
+) -> None:
+    """One history-reset task per re-baseline decision (lead ruling)."""
+    harness = _harness(tmp_path, track=("commits",), baseline="head")
+    harness.run(apply=True)
+    pinned = harness.upstream.head
+    harness.upstream.add_commit(parents=[], message="rewritten root", branch="main")
+    first = harness.run(apply=True)
+    assert first.exit_code == EXIT_STATE
+    assert len(harness.issues()) == 1
+    cursor = harness.cursor("commits")
+    assert cursor is not None and cursor.event_id.startswith("history-reset:")
+
+    # The rewritten branch keeps moving: still exactly one history-reset task, and
+    # the stream is blocked with the machine reason and the exact re-baseline flags.
+    for round_number in range(2):
+        harness.upstream.add_chain(2)
+        harness.fake.reset_requests()
+        report = harness.run(apply=True)
+        assert report.exit_code == EXIT_STATE
+        assert len(harness.issues()) == 1, f"round {round_number} created a duplicate reset task"
+        assert _post_issue_calls(harness.fake) == []
+        stream = report.as_dict()["upstreams"][0]["streams"][0]
+        assert stream["status"] == "blocked"
+        assert stream["anomaly"] in {"force-push", "history-reset"}
+        assert stream["planned"] == 0
+        assert stream["blocked"][0]["reason"] == "rebaseline-required"
+        assert "--baseline" in (stream["next_action"] or "")
+        assert "--pin-head" in (stream["next_action"] or "")
+        assert harness.cursor("commits").sha == pinned
+
+    # A second, different rewrite is still covered by the same single task.
+    harness.upstream.add_commit(parents=[], message="second rewrite", branch="main")
+    rewritten = harness.upstream.head
+    again = harness.run(apply=True)
+    assert again.exit_code == EXIT_STATE
+    assert len(harness.issues()) == 1
+
+    rebased = harness.run(apply=True, baselines={UPSTREAM_ID: rewritten})
+    assert rebased.exit_code == 0
+    assert rebased.as_dict()["upstreams"][0]["streams"][0]["status"] == "rebased"
+    assert len(harness.issues()) == 1
+
+    added = [commit.sha for commit in harness.upstream.add_chain(2)]
+    forward = harness.run(apply=True)
+    assert forward.exit_code == 0
+    issues = harness.issues()
+    assert len(issues) == 2
+    task = parse_issue_body(issues[1]["body"], expected_repository=TARGET)
+    assert task["upstream"]["event_id"] == "commit-range:range"
+    assert task["upstream"]["from_sha"] == rewritten
+    assert task["upstream"]["to_sha"] == added[-1]
+
+
+def test_scan_canonical_upstream_casing_is_used_for_payload_and_ledger(
+    tmp_path: Path,
+) -> None:
+    """A config casing variant must still key the ledger and the task by the API full_name.
+
+    With the issue writer fixed, the planned event's upstream key and the payload's
+    ``upstream.repository`` are the same value; a divergent casing would be a
+    ``PolicyError`` before any write, so this pins that they can never diverge.
+    """
+    fake = FakeGitHub()
+    upstream = fake.add_repo("Example/Upstream")
+    fake.add_repo(TARGET)
+    config = Config(
+        schema_version="1.0.0",
+        repository=TARGET,
+        scan_owner="local",
+        execution_owner="disabled",
+        priority="P2",
+        state_mode="local",
+        watch=WatchConfig(interval_hours=6),
+        upstreams=(
+            UpstreamConfig(
+                id=UPSTREAM_ID,
+                repository="example/UPSTREAM",  # case-insensitive configuration spelling
+                ref="default",
+                track=("commits",),
+                baseline="head",
+            ),
+        ),
+    )
+    state_path = tmp_path / "state" / "ledger.sqlite"
+    client = make_client(FakeTransport(fake))
+    first = run_scan(config, apply=True, client=client, state_path=state_path, in_actions=False)
+    assert first.exit_code == 0
+    upstream.add_chain(2)
+    second = run_scan(config, apply=True, client=client, state_path=state_path, in_actions=False)
+    assert second.exit_code == 0
+    assert second.as_dict()["upstreams"][0]["repository"] == "Example/Upstream"
+    issues = fake.repo(TARGET).issues
+    assert len(issues) == 1
+    task = parse_issue_body(issues[0]["body"], expected_repository=TARGET)
+    assert task["upstream"]["repository"] == "Example/Upstream"
+    with LocalLedger(state_path) as ledger:
+        cursor = ledger.get_cursor("Example/Upstream", BRANCH_REF, "commits")
+        assert cursor is not None
+        assert ledger.find_task(task["task_id"]) is not None
+
+
 def test_scan_tag_move_creates_one_history_reset_issue(tmp_path: Path) -> None:
     harness = _harness(tmp_path, track=("commits",), baseline="head", upstream_ref=TAG_REF)
     harness.upstream.add_tag("v1", harness.upstream.head)

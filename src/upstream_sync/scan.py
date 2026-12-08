@@ -16,12 +16,13 @@ stream)``:
     ``up-to-date``; a descendant move is split by
     :func:`upstream_sync.history.plan_fragments` into contiguous fragments of at most
     250 commits, and each fragment becomes one ``commit-range`` task.  A rewritten
-    history (force push, rewind, tag move) produces exactly one ``history-reset``
-    task and the cursor *sha* is deliberately **not** advanced to the new head
-    ("禁止自动快进未知历史"): the stream stays blocked until an operator re-baselines
-    explicitly.  The reset task's ledger position still records that the event was
-    accounted for, which is what de-duplicates a repeated scan (the task id is
-    unchanged, so a second issue is never created).
+    history (force push, rewind, tag move) produces exactly **one** ``history-reset``
+    task per re-baseline decision: the cursor *sha* is deliberately **not** advanced to
+    the new head ("禁止自动快进未知历史"), and its event id records that the reset task
+    exists, so later rewritten heads report the stream BLOCKED with reason
+    ``rebaseline-required`` instead of opening another task.  Only an explicit
+    re-baseline (``--baseline``/``--pin-head``) clears that state and resumes normal
+    fast-forward scanning.
 
 ``releases``
     The cursor is anchored on the event id ``release:<floor id>`` with an empty sha.
@@ -146,12 +147,9 @@ from .issue_writer import IssueWriter
 from .ledger import (
     OUTSTANDING_INTENT_STATES,
     BlockedError,
-    CreatedIssue,
     Cursor,
     EventPlan,
-    IssueSnapshot,
     Ledger,
-    PlannedEvent,
     ScanBackend,
     ScanDriver,
     ScanOutcome,
@@ -185,6 +183,8 @@ REASON_REF_UNREADABLE = "ref-unreadable"
 REASON_ADVISORY_INACCESSIBLE = "advisory-api-inaccessible"
 REASON_UNREACHABLE = "unreachable"
 REASON_REF_DELETED = "ref-deleted"
+#: A rewritten stream already has its one history-reset task; only a re-baseline clears it.
+REASON_REBASELINE_REQUIRED = "rebaseline-required"
 
 #: The canonical event id of a commit range (PROTOCOL.md §幂等键; the shas live in
 #: ``from_sha``/``to_sha``, so the key never spells the range out).
@@ -195,6 +195,8 @@ _HISTORY_RESET_ANOMALIES = frozenset({"force-push", "history-reset", "tag-move"}
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _RELEASE_PREFIX = f"{taskgen.RELEASE_KIND}:"
+#: Prefix of the commits cursor's event id once one history-reset task is recorded.
+_HISTORY_RESET_EVENT_PREFIX = f"{taskgen.HISTORY_RESET_KIND}:"
 
 #: Display text limits (contract maxima; the values are clipped defensively).
 _MAX_TITLE = taskgen.MAX_TITLE_LENGTH
@@ -476,7 +478,7 @@ def run_scan(
     if apply:
         if active_ledger is None:  # pragma: no cover - defensive: apply always opens one
             raise StateError("a scan --apply requires a ledger")
-        active_backend = backend if backend is not None else _TargetScopedBackend(IssueWriter(config, github))
+        active_backend = backend if backend is not None else IssueWriter(config, github)
         options = dict(driver_options or {})
         owner = options.pop("owner", _default_owner())
         driver = ScanDriver(active_ledger, active_backend, owner=owner, **options)
@@ -571,37 +573,8 @@ def _enforce_policy(config: Config, *, apply: bool, in_actions: bool) -> None:
 
 
 # --------------------------------------------------------------------------
-# backend adapter
+# pre-ledger refusal prediction (no state really needed)
 # --------------------------------------------------------------------------
-class _TargetScopedBackend:
-    """Bind ``IssueWriter``'s ``ScanBackend`` view to the configured write target.
-
-    The ledger keys every scan by the **upstream** repository (the brief's stream
-    model: ``(upstream repo, ref, stream)``), so the driver hands the backend
-    ``PlannedEvent.repo == <upstream>``.  ``IssueWriter.create_task_issue`` however treats
-    ``event.repo`` as the write *target* and refuses anything that is not
-    ``config.repository`` (it cannot be edited here).  This adapter rewrites only the
-    ``repo`` the backend sees for a create; the driver keeps the upstream key for its
-    intent, cursor and disposition records, and the payload still names the target.
-    No other backend method depends on ``event.repo``.
-    """
-
-    __slots__ = ("_writer", "_target")
-
-    def __init__(self, writer: IssueWriter) -> None:
-        self._writer = writer
-        self._target = writer.config.repository
-
-    def find_task_issue(self, task_id: str) -> IssueSnapshot | None:
-        return self._writer.find_task_issue(task_id)
-
-    def create_task_issue(self, event: PlannedEvent) -> CreatedIssue:
-        return self._writer.create_task_issue(replace(event, repo=self._target))
-
-    def read_issue(self, number: int) -> IssueSnapshot | None:
-        return self._writer.read_issue(number)
-
-
 def _local_state_exists(config: Config, state_path: str | os.PathLike[str] | None) -> bool:
     path = Path(state_path) if state_path is not None else runtime.default_local_state_path(config)
     return Path(path).exists()
@@ -1059,6 +1032,12 @@ def _run_commits_anomaly(
             detail=detail,
         )
     if anomaly.kind in _HISTORY_RESET_ANOMALIES:
+        if cursor.event_id.startswith(_HISTORY_RESET_EVENT_PREFIX):
+            # One history-reset task per re-baseline decision (lead ruling): the cursor's
+            # event id records that a reset task was already opened for this stream, so a
+            # busy rewritten branch cannot flood the tracker.  Only an explicit
+            # re-baseline clears it.
+            return _rebaseline_required_result(ctx, cursor, anomaly, before=before)
         task = _history_reset_task(ctx, anomaly)
         events = [
             EventPlan(
@@ -1120,6 +1099,41 @@ def _run_commits_anomaly(
         ),
         detail=anomaly.detail,
         next_action="repair the upstream ref or the recorded baseline; nothing was written",
+    )
+
+
+def _rebaseline_required_result(
+    ctx: _StreamContext,
+    cursor: Cursor,
+    anomaly: history.Anomaly,
+    *,
+    before: Cursor | None,
+) -> StreamResult:
+    """Report a rewritten stream whose single history-reset task is already recorded."""
+    detail = (
+        f"{anomaly.detail}; a history-reset task was already recorded for this stream "
+        f"({cursor.event_id}), so no second task was created. The commits cursor stays at "
+        f"{cursor.sha} until an operator re-baselines explicitly."
+    )
+    return StreamResult(
+        stream=COMMITS_STREAM,
+        status=STREAM_BLOCKED,
+        anomaly=anomaly.kind,
+        cursor_before=before,
+        cursor_after=cursor,
+        planned=0,
+        blocked=(
+            BlockedTask(
+                task_id=None,
+                reason=REASON_REBASELINE_REQUIRED,
+                detail=detail,
+            ),
+        ),
+        detail=detail,
+        next_action=(
+            f"re-baseline explicitly with --apply --baseline {ctx.upstream.id}=<new head sha> "
+            "or --apply --pin-head"
+        ),
     )
 
 
@@ -1687,7 +1701,7 @@ def _default_owner() -> str:
     host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "host"
     slug = re.sub(r"[^A-Za-z0-9-]+", "-", host).strip("-")[:32] or "host"
     owner = f"upstream-sync.{slug}.{os.getpid()}"
-    return owner if len(owner) <= 65 else owner[:65].rstrip(".-")
+    return owner if len(owner) <= 64 else owner[:64].rstrip(".-")
 
 
 __all__ = [
