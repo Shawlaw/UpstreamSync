@@ -8,10 +8,14 @@ the sidecar lock and a WAL), which is why this mode exists.
 The contract pinned here:
 
 * a read-only handle opens an **existing** file with the SQLite URI ``file:…?mode=ro``;
-  it creates no directory, database, lock or WAL sidecar, and it does not take the
-  writer lock (so it can read while a writer is open);
-* ``immutable=1`` is only used when no WAL sidecar exists (a live WAL must stay visible;
-  the cleanly-closed-store case is what keeps the tree byte-identical);
+  for a **cleanly closed** store it creates no directory, database, lock or WAL sidecar,
+  and it does not take the writer lock (so it can read while a writer is open).  A store
+  left by a *crashed* writer may have its existing sidecars touched by SQLite's read-only
+  WAL access — the database file and the WAL contents are never modified;
+* ``immutable=1`` is only trusted while the store is clean and unchanged; a writer that
+  starts later (or lands between the post-open re-check and the mark) forces a plain
+  ``mode=ro`` connection, and a refresh on a store that is clean again reopens immutable
+  so it creates nothing;
 * cursors, intents, blocked intents and records are readable;
 * every mutating method refuses with ``StateError`` (exit code 6) through the single
   write guard, and the store is left byte-identical; and
@@ -566,3 +570,151 @@ def test_readonly_reports_the_stored_executor_mode(tmp_path: Path) -> None:
     with LocalLedger(path, read_only=True) as reader:
         assert reader.executor_mode == "cloud"
         assert reader.read_only is True
+
+
+# --------------------------------------------------------------------------
+# LEDGER-RO2-F1: a mark is trusted only when the store was clean when taken
+# --------------------------------------------------------------------------
+SHA_D = "d" * 40
+
+
+def test_readonly_never_trusts_a_mark_that_is_already_dirty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer landing between the post-open re-check and the mark must not be ignored."""
+    path = tmp_path / "ledger.sqlite"
+    _seed(path)  # clean
+    state: dict[str, object] = {"raced": False, "writer": None}
+    original_mark = LocalLedger._store_mark
+
+    def racing_mark(self: LocalLedger) -> tuple[int, int, bool, bool]:
+        if not state["raced"]:
+            state["raced"] = True
+            writer = LocalLedger(path)
+            writer.put_cursor(
+                REPO,
+                REF,
+                STREAM,
+                Cursor.design(REPO, REF, STREAM, sha=SHA_D, position=5),
+            )
+            state["writer"] = writer
+        return original_mark(self)
+
+    # ``racing_mark`` runs during construction, before the handle exists.
+    monkeypatch.setattr(LocalLedger, "_store_mark", racing_mark)
+    reader = LocalLedger(path, read_only=True)
+    writer = state["writer"]
+    try:
+        cursor = reader.get_cursor(REPO, REF, STREAM)
+        assert cursor is not None and cursor.position == 5, "the racing writer's WAL must be read"
+        assert reader.read_only is True
+    finally:
+        reader.close()
+        if writer is not None:
+            writer.close()  # type: ignore[union-attr]
+
+
+# --------------------------------------------------------------------------
+# LEDGER-RO2-F2: a refresh on a clean store creates no sidecar
+# --------------------------------------------------------------------------
+def test_readonly_refresh_on_a_clean_store_creates_no_sidecar(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.sqlite"
+    _seed(path)  # clean: the handle opens immutable
+    reader = LocalLedger(path, read_only=True)
+    writer = LocalLedger(path)
+    try:
+        writer.put_cursor(
+            REPO,
+            REF,
+            STREAM,
+            Cursor.design(REPO, REF, STREAM, sha=SHA_C, position=6),
+        )
+    finally:
+        writer.close()  # checkpoint + WAL removal: the store is clean again
+    wal_path = Path(str(path.resolve()) + "-wal")
+    shm_path = Path(str(path.resolve()) + "-shm")
+    try:
+        cursor = reader.get_cursor(REPO, REF, STREAM)
+        assert cursor is not None and cursor.position == 6
+        # The refresh chose immutable again for the clean store: nothing was created.
+        assert not wal_path.exists() and not shm_path.exists()
+    finally:
+        reader.close()
+    assert not wal_path.exists() and not shm_path.exists()
+    assert {item.name for item in tmp_path.iterdir()} <= {"ledger.sqlite", "ledger.sqlite.lock"}
+
+
+# --------------------------------------------------------------------------
+# LEDGER-RO2-F3: a read that overlaps a commit is retaken after fetch
+# --------------------------------------------------------------------------
+def test_readonly_retakes_a_read_when_a_writer_commits_before_fetchall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "ledger.sqlite"
+    _seed(path)  # position 0, clean: the handle opens immutable
+    reader = LocalLedger(path, read_only=True)
+    original_fetch = LocalLedger._fetch_all
+    state: dict[str, bool] = {"committed": False}
+
+    def racing_fetch(self: LocalLedger, cursor: sqlite3.Cursor) -> list[sqlite3.Row]:
+        if self is reader and not state["committed"]:
+            # A writer commits after the statement started but before its rows are materialised.
+            state["committed"] = True
+            writer = LocalLedger(path)
+            try:
+                writer.put_cursor(
+                    REPO,
+                    REF,
+                    STREAM,
+                    Cursor.design(REPO, REF, STREAM, sha=SHA_C, position=7),
+                )
+            finally:
+                writer.close()
+        return original_fetch(self, cursor)
+
+    monkeypatch.setattr(LocalLedger, "_fetch_all", racing_fetch)
+    try:
+        cursor = reader.get_cursor(REPO, REF, STREAM)
+        assert cursor is not None and cursor.position == 7, "the overlapping read must be retaken"
+    finally:
+        reader.close()
+
+
+# --------------------------------------------------------------------------
+# LEDGER-RO2-F4: a failed refresh leaves the handle usable for the next read
+# --------------------------------------------------------------------------
+def test_readonly_failed_refresh_leaves_the_handle_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from upstream_sync.ledger import local as local_module
+
+    path = tmp_path / "ledger.sqlite"
+    _seed(path)  # clean: the handle opens immutable
+    reader = LocalLedger(path, read_only=True)
+    writer = LocalLedger(path)
+    writer.put_cursor(
+        REPO,
+        REF,
+        STREAM,
+        Cursor.design(REPO, REF, STREAM, sha=SHA_C, position=8),
+    )
+    real_connect = local_module.sqlite3.connect
+    attempts: list[int] = []
+
+    def flaky_connect(*args: object, **kwargs: object) -> object:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("simulated transient open failure")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(local_module.sqlite3, "connect", flaky_connect)
+    try:
+        with pytest.raises(LedgerError):
+            reader.get_cursor(REPO, REF, STREAM)  # the refresh fails...
+        assert attempts == [1]
+        cursor = reader.get_cursor(REPO, REF, STREAM)  # ...the handle is still usable
+        assert cursor is not None and cursor.position == 8
+        assert reader.read_only is True
+    finally:
+        reader.close()
+        writer.close()

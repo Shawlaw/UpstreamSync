@@ -404,12 +404,21 @@ class LocalLedger(Ledger):
         the writer is not disturbed, no migration or session claim runs, and the recorded
         ``executor_mode`` is read (never claimed).  An immutable connection is trusted only
         while the store stays exactly what it was at the open; every read re-checks that mark
-        and falls back to a plain ``mode=ro`` connection (which sees any WAL) as soon as a
-        writer touched the store, retrying a read that overlapped the change.  Guarantee:
-        **nothing is created for a cleanly closed store; a crashed store's sidecars may be
-        touched by SQLite's read-only WAL access — the database file and the WAL contents are
-        never modified.**  An absent file is an error here — callers that want "no state"
-        semantics check ``Path.exists`` first.  Every mutating method refuses with
+        and reopens through the same chooser (plain ``mode=ro`` while a writer's sidecars
+        exist, immutable again when the store is clean) as soon as a writer touched the store,
+        retrying a read that overlapped the change.  Guarantee: **nothing is created for a
+        cleanly closed store; a crashed store's sidecars may be touched by SQLite's read-only
+        WAL access — the database file and the WAL contents are never modified.**
+
+        Known residual of these lock-free reads: the mark is the main file's size and
+        ``mtime_ns`` plus sidecar existence, so a writer that commits within the same
+        filesystem timestamp tick without changing the file size can go unnoticed for the
+        lifetime of one handle.  A dry run simply re-reads on the next scan; this never
+        affects a writer's own view, and closing the gap would require a lock a read-only
+        handle must not take.
+
+        An absent file is an error here — callers that want "no state" semantics check
+        ``Path.exists`` first.  Every mutating method refuses with
         :class:`~upstream_sync.errors.StateError` (exit code 6) through the single guard in
         :meth:`_transaction`, so a read-only open can never advance state.
 
@@ -490,7 +499,7 @@ class LocalLedger(Ledger):
                 "the ledger file does not exist; a read-only open never creates it",
                 detail=str(self._path),
             )
-        self._conn = self._connect_read_only()
+        self._conn, self._immutable_mark = self._open_read_only_connection()
         try:
             self._verify_read_only_schema()
             # A read-only open never claims an executor mode: it reads the stored one.
@@ -531,32 +540,40 @@ class LocalLedger(Ledger):
             ) from exc
         return connection
 
-    def _connect_read_only(self) -> sqlite3.Connection:
-        """Read-only connection: immutable for a clean store, ``mode=ro`` once a WAL exists.
+    def _open_read_only_connection(
+        self,
+    ) -> tuple[sqlite3.Connection, tuple[int, int, bool, bool] | None]:
+        """Choose, open and validate one read-only connection, returning it with its mark.
 
         A cleanly closed WAL store has no ``-wal``/``-shm`` file, and ``immutable=1`` then
         reads the main database without SQLite creating the WAL sidecars.  When a WAL sidecar
         exists (a live writer, or a crashed writer's uncheckpointed commits) ``immutable=1``
         would *ignore* those commits, so the plain ``mode=ro`` URI is used instead and the WAL
-        stays visible.  Guarantee: nothing is created for a cleanly closed store; a crashed
-        store's sidecars may be touched by SQLite's read-only WAL access — the database file
-        and the WAL contents are never modified.
+        stays visible; no mark is returned because nothing is trusted without re-checking.
+        Guarantee: nothing is created for a cleanly closed store; a crashed store's sidecars
+        may be touched by SQLite's read-only WAL access — the database file and the WAL
+        contents are never modified.
 
         ``immutable=1`` is a promise that the file never changes, so the open records the
         store mark (:meth:`_store_mark`) and every read re-checks it; a writer that starts
         *after* this open therefore cannot leave the handle on stale pages.  The existence
-        check is repeated right after the open too: if a writer started in between, the
-        connection is reopened in ``mode=ro`` so its WAL is visible rather than silently stale.
+        check is repeated right after the open too, and the mark itself is trusted only when
+        it shows a clean store: a writer landing between the re-check and the mark is visible
+        in the mark's sidecar flags and forces the plain ``mode=ro`` connection.
         """
         if self._sidecars_exist():
-            return self._connect_uri(immutable=False)
+            return self._connect_uri(immutable=False), None
         connection = self._connect_uri(immutable=True)
         if self._sidecars_exist():  # a writer started while this open was in flight
             with contextlib.suppress(sqlite3.Error):
                 connection.close()
-            return self._connect_uri(immutable=False)
-        self._immutable_mark = self._store_mark()
-        return connection
+            return self._connect_uri(immutable=False), None
+        mark = self._store_mark()
+        if mark[2] or mark[3]:  # ...or a writer landed between the re-check and the mark
+            with contextlib.suppress(sqlite3.Error):
+                connection.close()
+            return self._connect_uri(immutable=False), None
+        return connection, mark
 
     def _store_mark(self) -> tuple[int, int, bool, bool]:
         """Identifies the bytes an immutable connection may trust.
@@ -572,21 +589,27 @@ class LocalLedger(Ledger):
         return (stat.st_size, stat.st_mtime_ns, wal_path.exists(), shm_path.exists())
 
     def _refresh_read_only_connection(self) -> None:
-        """Fall back to ``mode=ro`` once a writer touched the store after an immutable open.
+        """Reopen through the open's chooser once the store changed after an immutable open.
 
         An immutable connection ignores a WAL and caches the pages it has read, so after a
-        writer starts it would answer stale or mixed data.  A plain read-only connection sees
-        every committed frame, and now that the sidecars exist it creates nothing itself.
+        writer starts it would answer stale or mixed data.  The replacement uses the same
+        chooser as the open — plain ``mode=ro`` while the writer's sidecars exist, immutable
+        with a fresh mark when the store is clean again — so a store that is cleanly closed
+        gets no sidecar files from the refresh either.  The replacement is opened *before* the
+        live connection and mark are touched: a failed reopen leaves the handle exactly as it
+        was, so the next read retries instead of hitting a closed connection.
         """
         if not self._read_only or self._immutable_mark is None:
             return
         if self._store_mark() == self._immutable_mark:
             return
+        connection, mark = self._open_read_only_connection()
+        previous = self._conn
+        self._conn = connection
+        self._immutable_mark = mark
         with contextlib.suppress(sqlite3.Error):
-            if self._conn is not None:
-                self._conn.close()
-        self._immutable_mark = None
-        self._conn = self._connect_uri(immutable=False)
+            if previous is not None:
+                previous.close()
 
     def _read_stored_executor_mode(self) -> str:
         """The executor mode recorded in the store (a read-only open reports, never claims)."""
@@ -805,7 +828,7 @@ class LocalLedger(Ledger):
                 self._refresh_read_only_connection()
             connection = self._require_connection()
             try:
-                rows = list(connection.execute(sql, params).fetchall())
+                rows = self._fetch_all(connection.execute(sql, params))
             except sqlite3.DatabaseError as exc:
                 raise LedgerError("could not read the ledger", detail=str(exc)) from exc
             if (
@@ -814,10 +837,14 @@ class LocalLedger(Ledger):
                 and self._store_mark() != self._immutable_mark
             ):
                 # The store changed while this statement ran: an immutable read of a moving
-                # file is not trustworthy, so take it again on the ``mode=ro`` connection.
+                # file is not trustworthy, so take it again on the refreshed connection.
                 self._refresh_read_only_connection()
                 return self._read_all(sql, params)
             return rows
+
+    def _fetch_all(self, cursor: sqlite3.Cursor) -> list[sqlite3.Row]:
+        """Materialise one statement's rows (the seam a test uses to interleave a commit)."""
+        return list(cursor.fetchall())
 
     def _read_one(self, sql: str, params: Sequence[Any]) -> sqlite3.Row | None:
         rows = self._read_all(sql, params)
