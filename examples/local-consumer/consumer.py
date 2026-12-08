@@ -1,0 +1,819 @@
+#!/usr/bin/env python3
+"""A minimal **local** consumer for tasks exported by ``upstream-sync export --format jsonl``.
+
+What this example is
+--------------------
+A complete, reviewable implementation of the consumer half of the issue-task protocol: it
+reads one contract task per line on **stdin**, verifies it three ways (contract schema,
+deterministic identity, and the trusted local ledger), claims it in its own SQLite store
+with a single-writer OS lock, writes the two artefacts an executor needs, and **stops**.
+
+The two artefacts are the whole compatibility contract with any local executor (including an
+existing Dispatcher):
+
+1. the task payload, exactly as exported and re-validated against
+   ``contracts/issue-task/v1/task.schema.json``;
+2. a hand-off snapshot that validates against
+   ``contracts/issue-task/v1/state.schema.json`` (``state: "CLAIMED"``, ``executor: "local"``,
+   ``lease_owner``, ``lease_until``, ``base_sha``, ``head_sha: null``, ``revision``,
+   ``round: 0``, ``attempt: 1``, ``pr_number: null``, and the ``issue_number`` the trusted
+   ledger recorded for the task).
+
+Nothing else crosses the boundary, and nothing here is executed: this program never runs a
+model, a shell, a subprocess, ``git`` or upstream code, and never opens a network connection
+(all modules it imports are the standard library plus ``upstream_sync``).  Deciding *how* to
+implement a task belongs to the operator's executor; see ``README.md``.
+
+Why claim at all
+----------------
+``PROTOCOL.md`` §Claim 与证据: one ``execution_owner`` per repository, a lease, and a
+monotonic revision.  Two consumers (or the same consumer restarted with a different
+``--executor`` name) must never end up with two valid claims for one task id, so the claim is
+a single row keyed by ``task_id`` and the store enforces it with ``BEGIN IMMEDIATE`` plus an
+OS-level lock on the store file.  A lease that expired may only be taken over when a
+liveness check *proves* the previous owner is gone; the default hook proves nothing, and the
+operator can assert it explicitly with ``--take-over-expired`` after checking by hand.
+
+Exit codes (the ``upstream_sync.errors`` taxonomy, so a scheduler can branch on them)
+------------------------------------------------------------------------------------
+===== ==========================================================================
+0     every task on stdin was verified (and claimed, unless ``--dry-run``)
+2     usage/configuration problem (bad option, bad lease, bad config file)
+3     contract violation (bad JSONL line, schema, or task identity)
+6     state conflict (claim refused, unproven liveness, ledger disagrees)
+7     policy refusal (maintainer task, foreign target, upstream not allow-listed,
+      cloud-owned queue)
+===== ==========================================================================
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from upstream_sync import CONTRACT_VERSION, contracts, runtime, taskgen
+from upstream_sync.config import Config, load_config
+from upstream_sync.errors import (
+    EXIT_OK,
+    EXIT_STATE,
+    ContractError,
+    PolicyError,
+    StateError,
+    UpstreamSyncError,
+    UsageError,
+)
+from upstream_sync.ledger import (
+    DEFAULT_LEASE_SECONDS,
+    OSFileLock,
+    payload_digest,
+    validate_lease_seconds,
+)
+
+PROG = "consumer"
+#: Directory (next to the configuration file) that holds the claim store by default.
+STORE_DIRECTORY = ".local-consumer"
+STORE_FILENAME = "claims.sqlite"
+#: Where the two hand-off artefacts are written by default.
+HANDOFF_DIRECTORY = "handoff"
+#: ``state.schema.json`` only accepts ``cloud``/``local``; a local consumer is ``local``.
+EXECUTOR = "local"
+
+_CLAIM_COLUMNS = "task_id, state, executor, lease_until, revision, snapshot"
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS claims (
+    task_id     TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    executor    TEXT NOT NULL,
+    lease_until TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    snapshot    TEXT NOT NULL
+)
+"""
+
+
+# --------------------------------------------------------------------------
+# claim store
+# --------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """One row of the claim store (the snapshot is the hand-off artefact, kept as JSON text)."""
+
+    task_id: str
+    state: str
+    executor: str
+    lease_until: str
+    revision: int
+    snapshot: Mapping[str, Any]
+
+    @property
+    def lease_instant(self) -> float:
+        """``lease_until`` as epoch seconds (the format is the contract's ``date-time``)."""
+        return _parse_instant(self.lease_until)
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimOutcome:
+    """What a successful claim did (``took_over`` never hides a takeover)."""
+
+    claim: Claim
+    took_over: bool = False
+    previous: Claim | None = None
+
+
+class ClaimRefused(StateError):
+    """The claim cannot be made safely (live lease, unproven liveness, wrong owner)."""
+
+
+#: A liveness hook: ``True`` only when the previous owner is *proven* gone.
+LivenessCheck = Callable[[Claim], bool]
+
+
+def owner_liveness_unknown(previous: Claim) -> bool:
+    """Default hook: a local example can never prove another process is dead.
+
+    ``PROTOCOL.md`` §Claim 与证据 requires the expired lease's owner to be checked before
+    recovery.  Returning ``False`` fails closed: the operator has to prove it (or pass
+    ``--take-over-expired`` after checking by hand).
+    """
+    del previous
+    return False
+
+
+def owner_gone_asserted(previous: Claim) -> bool:
+    """Hook for ``--take-over-expired``: the operator confirms the previous owner is gone."""
+    del previous
+    return True
+
+
+class ClaimStore:
+    """One SQLite file, one row per task id, one OS lock for the whole store.
+
+    ``BEGIN IMMEDIATE`` makes the read-decide-write block atomic against another SQLite
+    connection, and :class:`~upstream_sync.ledger.OSFileLock` makes it atomic against another
+    *process* (and is released by the OS when a consumer crashes, so a killed run cannot wedge
+    the queue).  The row is keyed by ``task_id``, not by executor: switching ``--executor``
+    therefore cannot produce a second claim.
+    """
+
+    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
+        self._path = Path(path)
+        self._lock = OSFileLock(self._path.with_name(self._path.name + ".lock"))
+        self._clock = clock
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def now(self) -> float:
+        return float(self._clock())
+
+    # -- read-only --------------------------------------------------------
+    def peek(self, task_id: str) -> Claim | None:
+        """The recorded claim for ``task_id`` or ``None`` (creates nothing)."""
+        if not self._path.is_file():
+            return None
+        connection = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            row = connection.execute(
+                f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        except sqlite3.Error as exc:  # a file that is not a claim store is state corruption
+            raise StateError("the claim store cannot be read", detail=f"{self._path}: {exc}") from exc
+        finally:
+            connection.close()
+        return None if row is None else _row_to_claim(row)
+
+    # -- mutation ---------------------------------------------------------
+    def claim(
+        self,
+        task_id: str,
+        *,
+        executor: str,
+        lease_seconds: float,
+        snapshot_for: Callable[[int, str], Mapping[str, Any]],
+        liveness: LivenessCheck = owner_liveness_unknown,
+    ) -> ClaimOutcome:
+        """Claim ``task_id`` or fail; the snapshot is validated before anything is written."""
+        if not self._lock.acquire():
+            raise ClaimRefused(
+                "another consumer holds the claim store",
+                detail=f"{self._path}: the OS lock is held; a second consumer must fail, not wait",
+            )
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                previous = None if row is None else _row_to_claim(row)
+                now = self.now()
+                if previous is None:
+                    revision = 1
+                    took_over = False
+                else:
+                    _require_expired(previous, now)
+                    # A released claim belongs to nobody: the owner gave it up explicitly, so it
+                    # can be claimed again without a liveness proof.  An *expired* claim still
+                    # needs one, because nobody proved the previous owner is gone.
+                    released = previous.state == "RELEASED"
+                    if not released and liveness(previous) is not True:
+                        raise ClaimRefused(
+                            "the expired claim cannot be taken over: the previous owner's "
+                            "liveness is unproven",
+                            detail=(
+                                f"{task_id} was claimed by {previous.executor!r} until "
+                                f"{previous.lease_until}; prove it is gone (or pass "
+                                "--take-over-expired after checking by hand)"
+                            ),
+                        )
+                    revision = previous.revision + 1
+                    took_over = not released
+                lease_until = _format_instant(now + lease_seconds)
+                snapshot = dict(snapshot_for(revision, lease_until))
+                contracts.validate(snapshot, "state")
+                payload = contracts.dumps_canonical(snapshot)
+                if previous is None:
+                    connection.execute(
+                        "INSERT INTO claims (task_id, state, executor, lease_until, revision, snapshot) "
+                        "VALUES (?, 'CLAIMED', ?, ?, ?, ?)",
+                        (task_id, executor, lease_until, revision, payload),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE claims SET state = 'CLAIMED', executor = ?, lease_until = ?, "
+                        "revision = ?, snapshot = ? WHERE task_id = ?",
+                        (executor, lease_until, revision, payload, task_id),
+                    )
+                connection.commit()
+                written = connection.execute(
+                    f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE task_id = ?", (task_id,)
+                ).fetchone()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+            assert written is not None
+            return ClaimOutcome(claim=_row_to_claim(written), took_over=took_over, previous=previous)
+        finally:
+            self._lock.release()
+
+    def release(self, task_id: str, *, executor: str) -> Claim:
+        """Release a live claim (the owner only); the task becomes claimable again."""
+        if not self._path.is_file():
+            raise ClaimRefused("there is no claim to release", detail=f"{self._path} does not exist")
+        if not self._lock.acquire():
+            raise ClaimRefused(
+                "another consumer holds the claim store",
+                detail=f"{self._path}: the OS lock is held; a second consumer must fail, not wait",
+            )
+        try:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if row is None:
+                    raise ClaimRefused("there is no claim to release", detail=task_id)
+                current = _row_to_claim(row)
+                if current.state != "CLAIMED":
+                    raise ClaimRefused("the claim is not live", detail=f"{task_id} is {current.state!r}")
+                if current.executor != executor:
+                    raise ClaimRefused(
+                        "the claim belongs to another executor",
+                        detail=f"{task_id} is claimed by {current.executor!r}, not {executor!r}",
+                    )
+                revision = current.revision + 1
+                snapshot = _released_snapshot(current.snapshot, revision, _format_instant(self.now()))
+                contracts.validate(snapshot, "state")
+                connection.execute(
+                    "UPDATE claims SET state = 'RELEASED', revision = ?, lease_until = ?, "
+                    "snapshot = ? WHERE task_id = ?",
+                    (revision, snapshot["lease_until"], contracts.dumps_canonical(snapshot), task_id),
+                )
+                connection.commit()
+                released = connection.execute(
+                    f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE task_id = ?", (task_id,)
+                ).fetchone()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+            assert released is not None
+            return _row_to_claim(released)
+        finally:
+            self._lock.release()
+
+    # -- plumbing ---------------------------------------------------------
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(str(self._path), isolation_level=None, timeout=5.0)
+        connection.row_factory = sqlite3.Row
+        connection.execute(_SCHEMA)
+        return connection
+
+
+def _row_to_claim(row: sqlite3.Row) -> Claim:
+    try:
+        snapshot = json.loads(str(row["snapshot"]))
+    except (TypeError, ValueError) as exc:  # pragma: no cover - writer controls the column
+        raise StateError("the stored hand-off snapshot is not JSON", detail=str(exc)) from exc
+    return Claim(
+        task_id=str(row["task_id"]),
+        state=str(row["state"]),
+        executor=str(row["executor"]),
+        lease_until=str(row["lease_until"]),
+        revision=int(row["revision"]),
+        snapshot=snapshot if isinstance(snapshot, dict) else {},
+    )
+
+
+def _require_expired(claim: Claim, now: float) -> None:
+    """Refuse a second claim while the lease is live."""
+    if claim.lease_instant > now:
+        raise ClaimRefused(
+            "the task is already claimed and the lease is live",
+            detail=(
+                f"{claim.task_id} is claimed by {claim.executor!r} until {claim.lease_until} "
+                f"(revision {claim.revision}); a second claim is refused"
+            ),
+        )
+
+
+def _parse_instant(value: str) -> float:
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
+    except ValueError as exc:
+        raise StateError("a stored lease timestamp is not an RFC 3339 UTC instant", detail=value) from exc
+
+
+def _format_instant(epoch_seconds: float) -> str:
+    moment = datetime.fromtimestamp(epoch_seconds, UTC).replace(microsecond=0)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------------------
+# task verification
+# --------------------------------------------------------------------------
+def parse_tasks(text: str) -> list[dict[str, Any]]:
+    """Parse the JSONL export strictly: one validated task payload per line.
+
+    Every line goes through the authorities: :func:`contracts.loads_strict` (duplicate keys,
+    NaN, 64 KiB limit), :func:`contracts.validate` (``task.schema.json``) and
+    :func:`contracts.verify_task_identity` (the id is recomputed from the payload).  A blank
+    line, a duplicate ``task_id`` or any malformed line is an error — never a silent skip.
+    """
+    tasks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # a single trailing newline terminates the last line
+    for number, line in enumerate(lines, start=1):
+        if not line.strip():
+            raise ContractError("the export contains a blank line", detail=f"line {number}")
+        payload = contracts.loads_strict(line)
+        if not isinstance(payload, dict):
+            raise ContractError("a task line must be a JSON object", detail=f"line {number}")
+        source = payload.get("source")
+        if source == taskgen.SOURCE_MAINTAINER:
+            raise PolicyError(
+                "refusing a maintainer task",
+                detail=(
+                    f"line {number}: a maintainer task id can only be verified with a trusted "
+                    "key, which this example does not have"
+                ),
+            )
+        if source != taskgen.SOURCE_UPSTREAM:
+            raise ContractError("unknown task source", detail=f"line {number}: {source!r}")
+        contracts.validate(payload, "task")
+        contracts.verify_task_identity(payload)
+        task_id = str(payload["task_id"])
+        if task_id in seen:
+            raise ContractError("duplicate task_id in the export", detail=f"line {number}: {task_id}")
+        seen.add(task_id)
+        tasks.append(payload)
+    return tasks
+
+
+def verify_task(
+    payload: Mapping[str, Any],
+    config: Config,
+    ledger: Any | None,
+) -> Any:
+    """Check the target, the upstream allow-list and the trusted ledger; return its intent.
+
+    The export is only a convenience: a consumer must not trust the pipe.  The ledger is the
+    authority on *what was recorded* (payload digest, event, issue number, verification), and
+    the configuration is the authority on *what may be consumed* (target and allow-listed
+    upstreams).
+    """
+    task_id = str(payload["task_id"])
+    if payload.get("repository") != config.repository:
+        raise PolicyError(
+            "refusing a task for another repository",
+            detail=(
+                f"{task_id}: payload targets {payload.get('repository')!r}, "
+                f"config targets {config.repository!r}"
+            ),
+        )
+    upstream = payload.get("upstream")
+    if not isinstance(upstream, Mapping):
+        raise PolicyError("refusing a task without an upstream block", detail=task_id)
+    allowlisted = {item.repository for item in config.upstreams}
+    if upstream.get("repository") not in allowlisted:
+        raise PolicyError(
+            "refusing a task whose upstream is not allow-listed",
+            detail=f"{task_id}: {upstream.get('repository')!r} not in {sorted(allowlisted)}",
+        )
+    if ledger is None:
+        raise StateError(
+            "the trusted ledger is missing, so the task cannot be verified",
+            detail=(
+                f"{task_id}: this consumer verifies the local SQLite ledger; a remote state mode "
+                "or a fresh machine has none"
+            ),
+        )
+    intent = ledger.get_intent(task_id)
+    if intent is None:
+        raise StateError(
+            "the trusted ledger does not know this task",
+            detail=f"{task_id}: no intent is recorded, so the export cannot be trusted",
+        )
+    if intent.state != "verified":
+        raise StateError(
+            "the trusted ledger has not verified this task's issue",
+            detail=f"{task_id}: intent state is {intent.state!r}",
+        )
+    if ledger.find_task(task_id) is None:
+        raise StateError(
+            "the trusted ledger has no disposition record for this task",
+            detail=f"{task_id}: only a recorded task may be handed off",
+        )
+    digest = payload_digest(payload)
+    if digest != intent.payload_digest:
+        raise StateError(
+            "the exported payload does not match the trusted ledger",
+            detail=f"{task_id}: the payload was modified after it was recorded",
+        )
+    if (intent.repo, intent.ref) != (upstream.get("repository"), upstream.get("ref")):
+        raise StateError(
+            "the exported task disagrees with the recorded stream",
+            detail=f"{task_id}: the ledger recorded {intent.repo} {intent.ref}",
+        )
+    if intent.issue_number is None:
+        raise StateError(
+            "the trusted ledger does not record the task's issue number",
+            detail=f"{task_id}: a hand-off snapshot needs it",
+        )
+    return intent
+
+
+def build_handoff_snapshot(
+    payload: Mapping[str, Any],
+    *,
+    repository: str,
+    issue_number: int,
+    executor: str,
+    lease_until: str,
+    revision: int,
+    round_number: int = 0,
+    attempt: int = 1,
+) -> dict[str, Any]:
+    """The ``state.schema.json`` hand-off snapshot for one claimed task.
+
+    ``base_sha`` is the upstream ``to_sha`` (the range head for a commit range; for a release,
+    security or history-reset event it is the contract's *derived* anchor, which the executor
+    must never fetch or resolve as a real commit).  ``head_sha``/``pr_number`` are ``null``
+    because nothing has been implemented yet; ``next_eligible_at`` is the lease expiry.
+    """
+    upstream = payload.get("upstream")
+    if not isinstance(upstream, Mapping):
+        raise ContractError("a hand-off snapshot needs an upstream task", detail=str(payload["task_id"]))
+    return {
+        "schema_version": CONTRACT_VERSION,
+        "task_id": payload["task_id"],
+        "repository": repository,
+        "issue_number": issue_number,
+        "state": "CLAIMED",
+        "revision": revision,
+        "executor": EXECUTOR,
+        "lease_owner": executor,
+        "lease_until": lease_until,
+        "base_sha": upstream["to_sha"],
+        "head_sha": None,
+        "round": round_number,
+        "attempt": attempt,
+        "next_eligible_at": lease_until,
+        "reason": "",
+        "pr_number": None,
+    }
+
+
+def _released_snapshot(previous: Mapping[str, Any], revision: int, now: str) -> dict[str, Any]:
+    """The snapshot of a released claim: the task is READY for any executor again."""
+    snapshot = dict(previous)
+    snapshot["state"] = "READY"
+    snapshot["revision"] = revision
+    snapshot["lease_until"] = now
+    snapshot["next_eligible_at"] = now
+    return snapshot
+
+
+# --------------------------------------------------------------------------
+# hand-off
+# --------------------------------------------------------------------------
+def write_handoff(
+    directory: str | Path, payload: Mapping[str, Any], snapshot: Mapping[str, Any]
+) -> tuple[Path, Path]:
+    """Write the two public artefacts next to each other and prove the payload round-trips."""
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    task_id = str(payload["task_id"])
+    task_path = target / f"{task_id}.task.json"
+    state_path = target / f"{task_id}.state.json"
+    task_text = contracts.dumps_canonical(payload)
+    if contracts.loads_strict(task_text) != dict(payload):  # pragma: no cover - canonical JSON
+        raise ContractError("the task payload does not round-trip", detail=task_id)
+    task_path.write_text(task_text + "\n", encoding="utf-8")
+    state_path.write_text(contracts.dumps_canonical(snapshot) + "\n", encoding="utf-8")
+    return task_path, state_path
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description=(
+            "Verify exported upstream-sync tasks, claim them in a local SQLite store and write "
+            "the contract task + state snapshot an executor consumes. It never executes a model, "
+            "a shell or upstream code."
+        ),
+        epilog=("Exit codes: 0 ok, 2 usage/config, 3 contract, 6 state/claim refusal, 7 policy refusal."),
+    )
+    parser.add_argument(
+        "--config",
+        required=True,
+        metavar="PATH",
+        help="the upstream-sync TOML configuration (target repository + allow-listed upstreams)",
+    )
+    parser.add_argument(
+        "--store",
+        default=None,
+        metavar="PATH",
+        help=f"claim store file (default: <config dir>/{STORE_DIRECTORY}/{STORE_FILENAME})",
+    )
+    parser.add_argument(
+        "--executor",
+        default="local-1",
+        metavar="NAME",
+        help="lease owner name recorded in the claim and the hand-off snapshot (default: local-1)",
+    )
+    parser.add_argument(
+        "--lease-seconds",
+        default=float(DEFAULT_LEASE_SECONDS),
+        type=float,
+        metavar="SECONDS",
+        help=f"claim lease length, 0 < s <= 86400 (default: {DEFAULT_LEASE_SECONDS})",
+    )
+    parser.add_argument(
+        "--handoff-dir",
+        default=None,
+        metavar="PATH",
+        help=f"where the task + snapshot artefacts are written (default: <config dir>/{HANDOFF_DIRECTORY})",
+    )
+    parser.add_argument(
+        "--state",
+        default=None,
+        metavar="PATH",
+        help="override the local ledger path used to verify the tasks (state_mode = local)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="verify and report what would be claimed; write no claim, no file",
+    )
+    parser.add_argument(
+        "--release",
+        default=None,
+        metavar="TASK_ID",
+        help="release a live claim of this task id (owner only) instead of consuming stdin",
+    )
+    parser.add_argument(
+        "--take-over-expired",
+        action="store_true",
+        help=(
+            "allow taking over an expired claim; pass it only after you verified the previous "
+            "executor is gone (execution_owner is single per repository)"
+        ),
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(_run(args))
+    except UpstreamSyncError as exc:
+        print(f"{PROG}: {exc.kind}: {exc.message}", file=sys.stderr)
+        if exc.detail:
+            print(f"  detail: {exc.detail}", file=sys.stderr)
+        return int(exc.exit_code)
+    except sqlite3.Error as exc:
+        # An unreadable/locked claim store is a state failure, never a traceback.
+        print(f"{PROG}: state: the claim store failed: {exc}", file=sys.stderr)
+        return EXIT_STATE
+
+
+def _run(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    lease_seconds = _lease_seconds(args.lease_seconds)
+    executor = _executor_name(args.executor)
+    store_path = _store_path(config, args.store)
+    store = ClaimStore(store_path)
+    _require_local_deployment(config)
+    if args.release is not None:
+        released = store.release(args.release, executor=executor)
+        print(
+            f"released  {released.task_id}  state={released.state} revision={released.revision} "
+            f"executor={released.executor}"
+        )
+        return EXIT_OK
+    ledger = _open_ledger(config, args.state)
+    try:
+        tasks = parse_tasks(sys.stdin.read())
+        if not tasks:
+            print(
+                f"{PROG}: no tasks on stdin (pipe `upstream-sync export --format jsonl`)",
+                file=sys.stderr,
+            )
+            return EXIT_OK
+        for payload in tasks:
+            _consume(
+                payload,
+                config=config,
+                ledger=ledger,
+                store=store,
+                executor=executor,
+                lease_seconds=lease_seconds,
+                handoff_dir=_handoff_dir(config, args.handoff_dir),
+                dry_run=bool(args.dry_run),
+                liveness=owner_gone_asserted if args.take_over_expired else owner_liveness_unknown,
+            )
+    finally:
+        if ledger is not None:
+            ledger.close()
+    return EXIT_OK
+
+
+def _consume(
+    payload: Mapping[str, Any],
+    *,
+    config: Config,
+    ledger: Any | None,
+    store: ClaimStore,
+    executor: str,
+    lease_seconds: float,
+    handoff_dir: str,
+    dry_run: bool,
+    liveness: LivenessCheck,
+) -> None:
+    """Verify, (dry-)claim and hand off one task; print what was done and stop there."""
+    intent = verify_task(payload, config, ledger)
+    task_id = str(payload["task_id"])
+    upstream = payload["upstream"]
+    print(
+        f"task  {task_id}  {config.repository}#{intent.issue_number}  "
+        f"{upstream['repository']} {upstream['ref']}  event={upstream['event_id']}"
+    )
+    print("  verified  contract schema, task identity and the trusted ledger digest match")
+    if dry_run:
+        current = store.peek(task_id)
+        if current is None:
+            state = "claimable (no claim recorded)"
+        elif current.lease_instant > store.now():
+            state = f"blocked by a live lease of {current.executor!r} until {current.lease_until}"
+        else:
+            state = f"expired lease of {current.executor!r} (takeover needs a proven liveness check)"
+        print(f"  dry-run   would hand off revision 1: {state}")
+        return
+
+    def snapshot_for(revision: int, lease_until: str) -> Mapping[str, Any]:
+        return build_handoff_snapshot(
+            payload,
+            repository=config.repository,
+            issue_number=int(intent.issue_number),
+            executor=executor,
+            lease_until=lease_until,
+            revision=revision,
+        )
+
+    outcome = store.claim(
+        task_id,
+        executor=executor,
+        lease_seconds=lease_seconds,
+        snapshot_for=snapshot_for,
+        liveness=liveness,
+    )
+    claim = outcome.claim
+    if outcome.took_over and outcome.previous is not None:
+        print(
+            f"  takeover  expired lease of {outcome.previous.executor!r} "
+            f"(previously until {outcome.previous.lease_until}); revision bumped"
+        )
+    task_path, state_path = write_handoff(handoff_dir, payload, claim.snapshot)
+    print(f"  claim     revision {claim.revision} executor {claim.executor} lease until {claim.lease_until}")
+    print(f"  hand-off  {task_path}")
+    print(f"            {state_path}  (state {claim.snapshot['state']}, base {claim.snapshot['base_sha']})")
+    print("  stopped: implementing the task belongs to the operator's executor (not this example)")
+
+
+def _require_local_deployment(config: Config) -> None:
+    """Refuse a queue this machine does not own (``PROTOCOL.md`` §Claim 与证据).
+
+    A configuration may name only one concrete owner role (``config.py`` rejects both), so the
+    local runbook uses the template's ``scan_owner = "local"`` / ``execution_owner = "disabled"``.
+    A queue with a ``cloud`` owner is consumed by the cloud executor: this example must not
+    claim from it.  A configuration with no local role at all is refused as well, because a
+    disabled queue has no authorized executor.
+    """
+    if "cloud" in (config.scan_owner, config.execution_owner):
+        raise PolicyError(
+            "refusing to claim tasks: this queue is owned by the cloud executor",
+            detail=(
+                f"scan_owner={config.scan_owner!r}, execution_owner={config.execution_owner!r}; "
+                "two executors never consume one repository's queue. On this machine only "
+                "`upstream-sync status`/`export`/`reconcile` are allowed"
+            ),
+        )
+    if config.scan_owner != "local" and config.execution_owner != "local":
+        raise PolicyError(
+            "refusing to claim tasks: neither scan_owner nor execution_owner is 'local'",
+            detail="set scan_owner = 'local' (the documented local deployment) before consuming",
+        )
+    if config.state_mode != "local":
+        raise PolicyError(
+            "refusing to claim tasks without a local ledger",
+            detail=(
+                "state_mode is 'remote': the payload digests live on the upstream-state ref, so a "
+                "local consumer cannot verify the exported tasks; use state_mode = 'local'"
+            ),
+        )
+
+
+def _open_ledger(config: Config, state_path: str | None) -> Any | None:
+    """Open the trusted local ledger read-only (``None`` when it does not exist yet)."""
+    path = Path(state_path) if state_path is not None else runtime.default_local_state_path(config)
+    if not path.is_file():
+        return None
+    return runtime.open_ledger(config, state_path=path, read_only=True)
+
+
+def _store_path(config: Config, override: str | None) -> Path:
+    if override is not None:
+        return Path(override)
+    base = config.config_path.parent if config.config_path is not None else Path.cwd()
+    return Path(base) / STORE_DIRECTORY / STORE_FILENAME
+
+
+def _handoff_dir(config: Config, override: str | None) -> str:
+    """The hand-off directory: next to the configuration unless the operator names one."""
+    if override is not None:
+        return override
+    base = config.config_path.parent if config.config_path is not None else Path.cwd()
+    return str(Path(base) / HANDOFF_DIRECTORY)
+
+
+def _lease_seconds(value: object) -> float:
+    """Apply the ledger's own lease rule (``0 < s <= 86400``); a bad value is usage error 2."""
+    try:
+        return validate_lease_seconds(value)
+    except ContractError as exc:
+        raise UsageError("--lease-seconds is not a valid lease", detail=exc.message) from exc
+
+
+def _executor_name(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise UsageError("--executor must be a non-empty name", detail=repr(value))
+    name = value.strip()
+    if len(name) > 128:
+        raise UsageError("--executor is too long", detail="at most 128 characters")
+    return name
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

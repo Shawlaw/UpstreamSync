@@ -20,10 +20,14 @@ Command surface (see ``docs/architecture.md`` for the module contract):
   ID=SHA`` and ``--pin-head`` are the two explicit first-baseline/re-baseline
   decisions; ``--state PATH`` overrides the local ledger path (it is a usage error in
   ``state_mode = "remote"``).
-* ``upstream-sync status|export|reconcile`` — wired to the validated
-  configuration.  The ledger does not exist yet in this milestone, so these
-  commands honestly report an empty state (exit code 0) instead of inventing
-  records.
+* ``upstream-sync status|export|reconcile`` — the read-only local-consumer projections
+  (``report.py``).  They never create an issue, a cursor, a state file or a lease: a local
+  ledger is opened read-only and a missing file is "no state yet" (exit 0).  ``status``
+  reports cursors, intents by state, records, blocked tasks and the ledger revision;
+  ``export`` emits one validated contract task per line (``jsonl``) or a JSON envelope;
+  ``reconcile`` compares the target repository's issues with the ledger and exits 6 when it
+  finds drift, without ever repairing it.  ``--state PATH`` overrides the local ledger path
+  for all three (it is a usage error in ``state_mode = "remote"``).
 """
 
 from __future__ import annotations
@@ -36,15 +40,13 @@ import sys
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 
-from . import CONTRACT_VERSION, __version__, contracts
+from . import CONTRACT_VERSION, __version__, contracts, report, runtime
 from .config import Config, load_config, write_example_config
 from .errors import EXIT_INTERNAL, EXIT_OK, UpstreamSyncError, UsageError
+from .ledger import Ledger
 from .scan import ScanReport, run_scan
 
 PROG = "upstream-sync"
-
-#: Shown wherever a command is wired but its data source is a later milestone.
-_NOT_IN_THIS_MILESTONE = "not implemented in this milestone"
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -269,73 +271,169 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return report.exit_code
 
 
+# --------------------------------------------------------------------------
+# read-only consumer projections (status / export / reconcile)
+# --------------------------------------------------------------------------
+def _reject_state_option(config: Config, state_path: str | None) -> None:
+    """``--state`` only names a local ledger; the remote document has a fixed location."""
+    if state_path is not None and config.state_mode == "remote":
+        raise UsageError(
+            "--state is only valid with state_mode = 'local'",
+            detail="the remote ledger lives on the upstream-state ref; its location is not configurable",
+        )
+
+
+def _open_read_state(config: Config, state_path: str | None, client: object | None = None) -> Ledger | None:
+    """Open the configured ledger read-only; ``None`` means "no state yet"."""
+    return runtime.open_ledger(config, state_path=state_path, client=client, read_only=True)
+
+
+def _close_ledger(ledger: Ledger | None) -> None:
+    if ledger is not None:
+        ledger.close()
+
+
+def _short_sha(value: object) -> str:
+    text = "" if value is None else str(value)
+    return text if len(text) <= 12 else f"{text[:12]}…"
+
+
+def _status_cursor_text(cursor: Mapping[str, object] | None, cursor_state: str) -> str:
+    if cursor_state == report.CURSOR_NOT_OBSERVABLE:
+        return "not observed (the default-branch ref is resolved by a scan)"
+    if not cursor:
+        return "none (no cursor recorded)"
+    sha = cursor.get("sha")
+    event_id = cursor.get("event_id")
+    anchor = f"sha {_short_sha(sha)}" if sha else f"event {event_id or '-'}"
+    return f"{anchor}  position {cursor.get('position')}  event {event_id or '-'}"
+
+
+def _print_status(payload: Mapping[str, object]) -> None:
+    print(f"status  {payload['config_path'] or '<programmatic config>'}")
+    print(f"  repository        {payload['repository']}")
+    print(f"  state_mode        {payload['state_mode']}")
+    ledger = payload["ledger"]
+    if ledger["available"]:
+        print(f"  ledger            {ledger['backend']}  revision={ledger['revision']}")
+    else:
+        print(f"  ledger            no state yet  ({ledger['message']})")
+    lease = payload["lease"]
+    print(
+        f"  lease             {lease['state']} (executor_mode={lease['executor_mode'] or '-'}, "
+        f"execution_owner={lease['execution_owner']}, scan_owner={lease['scan_owner']})"
+    )
+    for upstream in payload["upstreams"]:
+        print(f"  {upstream['id']}  {upstream['repository']}  ref={upstream['ref']} ({upstream['ref_kind']})")
+        for stream in upstream["streams"]:
+            counts = stream["intents"]
+            cursor_text = _status_cursor_text(stream["cursor"], stream["cursor_state"])
+            print(f"    {stream['stream']:<9} cursor {cursor_text}")
+            print(
+                f"      intents  pending {counts['pending']} creating {counts['creating']} "
+                f"created {counts['created']} verified {counts['verified']} "
+                f"abandoned {counts['abandoned']}  records {stream['records']}"
+            )
+            for item in stream["blocked"]:
+                print(f"      blocked  {item['task_id']} ({item['reason']})")
+                if item["detail"]:
+                    print(f"               detail: {item['detail']}")
+                print(f"               next:   {item['next_action']}")
+            if stream["next_action"] and not stream["blocked"]:
+                print(f"      next     {stream['next_action']}")
+    for triple in payload["unconfigured_state"]:
+        print(f"  unconfigured  {triple['repository']} {triple['ref']} {triple['stream']}")
+    for note in payload["notes"]:
+        print(f"  note  {note}")
+
+
+def _print_reconcile(payload: Mapping[str, object]) -> None:
+    print(f"reconcile  {payload['config_path'] or '<programmatic config>'}")
+    print(f"  repository  {payload['repository']}  state_mode={payload['state_mode']}")
+    checked = payload["checked"]
+    print(
+        f"  checked     issues={checked['issues']} task_issues={checked['task_issues']} "
+        f"unparseable={checked['unparseable_issues']} records={checked['records']} "
+        f"cursors={checked['cursors']}"
+    )
+    findings = payload["findings"]
+    if not findings:
+        print(f"  {payload['message']}")
+        return
+    print(f"  findings    {len(findings)}")
+    for finding in findings:
+        location = ""
+        if finding["issue_number"] is not None:
+            location = f" {payload['repository']}#{finding['issue_number']}"
+        elif finding["task_id"]:
+            location = f" {finding['task_id']}"
+        print(f"    [{finding['severity']}] {finding['kind']}{location}")
+        print(f"      {finding['message']}")
+        print(f"      fix: {finding['suggested_action']}")
+    print(f"  {payload['message']}")
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     config = load_config(args.config)
+    _reject_state_option(config, args.state)
+    ledger = _open_read_state(config, args.state)
+    try:
+        payload = report.status(config, ledger)
+    finally:
+        _close_ledger(ledger)
     if args.json:
-        _print_json(
-            {
-                "ok": True,
-                "command": "status",
-                "config": config.as_dict(),
-                "ledger": {
-                    "available": False,
-                    "mode": config.state_mode,
-                    "message": f"no local ledger yet: the ledger module is {_NOT_IN_THIS_MILESTONE}",
-                },
-                "task_count": 0,
-                "tasks": [],
-            }
-        )
+        _print_json(payload)
     else:
-        print(f"status  {config.config_path}")
-        print(f"  repository  {config.repository}")
-        print(f"  state_mode  {config.state_mode}")
-        print(f"  ledger      {_NOT_IN_THIS_MILESTONE}")
-        print("  tasks       nothing recorded")
+        _print_status(payload)
     return EXIT_OK
 
 
 def cmd_export(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    message = "no local ledger yet; nothing recorded"
+    _reject_state_option(config, args.state)
+    ledger = _open_read_state(config, args.state)
+    try:
+        result = report.export_tasks(config, ledger)
+    finally:
+        _close_ledger(ledger)
     if args.json or args.format == "json":
-        _print_json(
-            {
-                "ok": True,
-                "command": "export",
-                "config": config.as_dict(),
-                "format": args.format,
-                "ledger": _NOT_IN_THIS_MILESTONE,
-                "message": message,
-                "task_count": 0,
-                "tasks": [],
-            }
-        )
+        payload = result.as_dict()
+        payload["format"] = args.format
+        payload["config_path"] = None if config.config_path is None else str(config.config_path)
+        payload["state_mode"] = config.state_mode
+        _print_json(payload)
     else:
-        # An empty JSONL stream is the honest projection of an empty ledger:
-        # no record is ever fabricated, and stdout stays pipeable.
-        print(f"export: {message}", file=sys.stderr)
+        if not result.tasks:
+            # An empty JSONL stream is the honest projection of a recordless ledger:
+            # no record is ever fabricated, and stdout stays pipeable.
+            print("export: nothing recorded to export", file=sys.stderr)
+        for line in result.lines():
+            sys.stdout.write(line)
+        if result.skipped:
+            print(
+                f"export: {len(result.skipped)} recorded task(s) were not exported "
+                f"({', '.join(sorted({item['reason'] for item in result.skipped}))})",
+                file=sys.stderr,
+            )
     return EXIT_OK
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    message = "no ledger or issue index yet; nothing to reconcile"
+    _reject_state_option(config, args.state)
+    client = runtime.build_client() if config.state_mode == "remote" else None
+    ledger = _open_read_state(config, args.state, client)
+    try:
+        if ledger is not None and client is None:
+            client = runtime.build_client()
+        payload = report.reconcile(config, ledger, client)
+    finally:
+        _close_ledger(ledger)
     if args.json:
-        _print_json(
-            {
-                "ok": True,
-                "command": "reconcile",
-                "config": config.as_dict(),
-                "ledger_available": False,
-                "changes": [],
-                "message": message,
-            }
-        )
+        _print_json(payload)
     else:
-        print(f"reconcile  {config.config_path}")
-        print(f"  {message}")
-    return EXIT_OK
+        _print_reconcile(payload)
+    return int(payload["exit_code"])
 
 
 # --------------------------------------------------------------------------
@@ -455,35 +553,86 @@ def build_parser() -> argparse.ArgumentParser:
     scan_parser.set_defaults(func=cmd_scan)
 
     status_parser = sub.add_parser(
-        "status", help="report configured targets and recorded tasks (read-only; ledger not built yet)"
+        "status",
+        help=(
+            "report cursors, intents, records, blocked tasks and the ledger revision "
+            "(read-only; never writes, never fails on state)"
+        ),
+        description=(
+            "Read-only projection of the scan state: per upstream/stream cursor (sha, position, "
+            "event id), intents grouped by state (pending/creating/created/verified/abandoned), "
+            "record count, every BLOCKED task with its reason and a suggested next action, the "
+            "lease state and the ledger revision. A missing local ledger is reported as 'no state "
+            "yet' (exit 0), never invented."
+        ),
     )
     _add_config_argument(status_parser)
     status_parser.add_argument("--json", action="store_true", help="machine readable output")
+    status_parser.add_argument(
+        "--state",
+        default=None,
+        metavar="PATH",
+        help="override the local ledger path (state_mode = local only)",
+    )
     status_parser.set_defaults(func=cmd_status)
 
     export_parser = sub.add_parser(
-        "export", help="emit recorded contract tasks for local consumers (read-only; none recorded yet)"
+        "export",
+        help=(
+            "emit recorded contract tasks for a local consumer, one JSON object per line "
+            "(read-only; only verified intents with a disposition record)"
+        ),
+        description=(
+            "Read-only export of the recorded contract tasks of the target repository. Every "
+            "line is a task payload re-validated against task.schema.json and re-identified with "
+            "contracts.verify_task_identity; a payload that fails is an error (exit 3), never a "
+            "silent skip. Maintainer tasks are skipped in this milestone (they need a trusted "
+            "key) and are reported on stderr."
+        ),
     )
     _add_config_argument(export_parser)
     export_parser.add_argument(
         "--format",
         choices=("jsonl", "json"),
         default="jsonl",
-        help="output format (default: jsonl; an empty ledger produces zero JSONL lines)",
+        help="output format (default: jsonl; one contract task per line, empty ledger => zero lines)",
     )
     export_parser.add_argument(
         "--json",
         action="store_true",
         help="emit a JSON result envelope (including an empty task list) instead of JSONL",
     )
+    export_parser.add_argument(
+        "--state",
+        default=None,
+        metavar="PATH",
+        help="override the local ledger path (state_mode = local only)",
+    )
     export_parser.set_defaults(func=cmd_export)
 
     reconcile_parser = sub.add_parser(
         "reconcile",
-        help="compare recorded state with issues (read-only; ledger not built yet, nothing to reconcile)",
+        help=(
+            "compare recorded state with the target repository's issues and report drift "
+            "(read-only; exits 6 on drift and never repairs it)"
+        ),
+        description=(
+            "Read-only comparison of the ledger with every issue of the target repository (all "
+            "states, complete pagination). Reports issues the ledger has no record for, records "
+            "whose issue is missing or whose envelope no longer parses, records whose issue "
+            "number disagrees with the issue carrying the task id, and cursors whose event has no "
+            "disposition record. It never writes: drift is reported with a suggested action and "
+            "the process exits 6."
+        ),
     )
     _add_config_argument(reconcile_parser)
     reconcile_parser.add_argument("--json", action="store_true", help="machine readable output")
+    reconcile_parser.add_argument(
+        "--state",
+        default=None,
+        metavar="PATH",
+        help="override the local ledger path (state_mode = local only)",
+    )
     reconcile_parser.set_defaults(func=cmd_reconcile)
 
     return parser

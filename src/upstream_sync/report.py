@@ -1,0 +1,925 @@
+"""Read-only projections of the scan state: ``status``, ``export`` and ``reconcile``.
+
+The three commands this module backs are the whole integration surface of a **local
+consumer** (task U08), so they share one rule: they project, they never advance.  Nothing
+here writes a cursor, an intent, a record or a lease, nothing creates a file, and nothing
+calls anything but a ``GET`` on the GitHub client.  The CLI opens a local ledger with
+``read_only=True`` and treats a missing file as "no state", so a projection can never
+create the very state it is describing (``DESIGN.md`` §命令设计, ``SECURITY.md``: "本地 consumer
+默认仅 dry-run/只读").
+
+``status(config, ledger)``
+    Per configured upstream and per tracked stream: the recorded cursor (sha / position /
+    event id), the intents grouped by lifecycle state (``pending``, ``creating``,
+    ``created``, ``verified``, ``abandoned``), the number of disposition records, every
+    BLOCKED task with its machine reason and a suggested ``next_action``, the lease state,
+    the ledger's ``revision`` and the ledger backend.  ``ledger=None`` is "no state yet" and
+    is projected as such instead of being reported as an empty but healthy ledger.
+
+``export_tasks(config, ledger)`` / ``export_jsonl(config, ledger)``
+    The recorded contract tasks of the target repository, one canonical JSON object per
+    line, in ledger order (the order the dispositions were recorded).  "Recorded" is
+    deliberately narrow: a disposition record must exist **and** its intent must be
+    ``verified`` **and** the stored payload must still be the payload whose digest the
+    intent recorded.  Every emitted payload is re-validated against
+    ``contracts/issue-task/v1/task.schema.json`` and re-identified with
+    :func:`~upstream_sync.contracts.verify_task_identity`; a payload that fails either check
+    is a :class:`~upstream_sync.errors.ContractError`, never a silent skip.  Three kinds of
+    *record* are reported in ``skipped`` instead of being exported: a ``maintainer`` task
+    (this milestone has no trusted key for it, so it cannot be identity-verified), a task
+    for another target repository, and a record whose intent is not ``verified`` any more
+    (for example a ``content-changed`` block).  Skipping is reported, never silent.
+
+``reconcile(config, ledger, client)``
+    Compares the target repository's issues (**all** states, complete pagination, PRs
+    excluded, envelopes parsed with :func:`~upstream_sync.taskgen.parse_issue_body`) with the
+    ledger and reports drift without repairing it ("不擅自推进").  Finding kinds:
+
+    ``issue-without-record``
+        an issue carries a task id the ledger has no record (and no intent) for;
+    ``record-issue-missing``
+        a record points at an issue number the tracker does not return;
+    ``record-envelope-invalid``
+        the issue a record points at exists but no longer parses to that task id;
+    ``record-without-issue-reference``
+        a record carries neither ``issue_number`` nor ``issue_url`` evidence;
+    ``record-issue-mismatch``
+        the task id is carried by a different issue than the recorded one;
+    ``task-id-duplicated``
+        more than one issue carries the same task id;
+    ``cursor-without-record``
+        a cursor points at an event id no disposition record accounts for.
+
+    Each finding carries ``severity``, a human ``message`` and a ``suggested_action``; the
+    result's ``exit_code`` is ``6`` (state) when at least one finding exists, ``0``
+    otherwise.
+
+Design decisions worth knowing
+------------------------------
+* **Streams come from the configuration, refs may come from the ledger.**  The ledger
+  protocol has no "list all cursors" call, so a stream is enumerated from
+  ``[[upstream]].track`` and the ref from the configuration.  ``ref = "default"`` is only
+  resolved by a scan, so when the ledger holds any row for that upstream the ref is learned
+  from it; with no rows at all the cursor is reported as ``not-observable`` (never as "no
+  progress").
+* **The live writer lease is not observable**, and this module says so instead of guessing.
+  The ``Ledger`` protocol exposes no lease read, a read-only open must not take the writer
+  lock (that would make a concurrent ``scan --apply`` fail), and the lease rows live inside
+  ``ledger/**``.  ``status`` therefore reports the coordination facts it can prove
+  (``executor_mode``, the configured ``scan_owner``/``execution_owner``) and marks the lease
+  as ``not-observable``.  Readers that need a live-lease verdict must ask the writer (a
+  ``scan`` run reports its own ``took_over`` state).
+* **``export`` needs the local ledger.**  The remote ``upstream-state`` document stores
+  payload *digests* only (public metadata), so a recorded intent carries no payload there;
+  exporting from it fails closed with ``StateError`` (exit 6) instead of emitting tasks it
+  cannot re-verify.
+* **Maintainer tasks are out of scope for this milestone.**  Their identity can only be
+  verified against a trusted key this tool does not have yet; ``export`` reports them in
+  ``skipped`` and ``reconcile`` ignores their envelopes (they fail identity verification, so
+  they are not parsed as task issues).
+* **Issue bodies are hostile data.**  Reconcile only ever reads the one fenced envelope
+  through the authoritative parser; prose, labels, authors and links are never interpreted
+  as identity, instruction or permission.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from . import contracts, taskgen
+from .config import TRACK_VALUES, Config
+from .errors import (
+    EXIT_OK,
+    EXIT_STATE,
+    ConfigError,
+    ContractError,
+    StateError,
+)
+from .github.api import GitHubClient
+from .ledger import INTENT_STATES, Intent, Ledger, Record, StoreCorruptionError, payload_digest
+
+#: Report schema version shared by the three projections (the JSON shapes documented above).
+REPORT_VERSION = "1.0.0"
+
+#: The intent lifecycle states a projection counts, in the protocol's order.
+INTENT_STATE_ORDER: tuple[str, ...] = INTENT_STATES
+
+#: ``cursor_state`` values.
+CURSOR_RECORDED = "recorded"
+CURSOR_NONE = "none"
+CURSOR_NOT_OBSERVABLE = "not-observable"
+
+#: ``lease.state`` value: a read-only projection cannot read writer leases.
+LEASE_NOT_OBSERVABLE = "not-observable"
+
+#: ``export`` skip reasons.
+SKIP_MAINTAINER = "maintainer-source"
+SKIP_FOREIGN = "foreign-repository"
+SKIP_NOT_VERIFIED = "intent-not-verified"
+
+#: ``reconcile`` finding kinds.
+FINDING_ISSUE_WITHOUT_RECORD = "issue-without-record"
+FINDING_RECORD_ISSUE_MISSING = "record-issue-missing"
+FINDING_RECORD_ENVELOPE_INVALID = "record-envelope-invalid"
+FINDING_RECORD_WITHOUT_ISSUE = "record-without-issue-reference"
+FINDING_RECORD_ISSUE_MISMATCH = "record-issue-mismatch"
+FINDING_TASK_ID_DUPLICATED = "task-id-duplicated"
+FINDING_CURSOR_WITHOUT_RECORD = "cursor-without-record"
+
+FINDING_KINDS: tuple[str, ...] = (
+    FINDING_ISSUE_WITHOUT_RECORD,
+    FINDING_RECORD_ISSUE_MISSING,
+    FINDING_RECORD_ENVELOPE_INVALID,
+    FINDING_RECORD_WITHOUT_ISSUE,
+    FINDING_RECORD_ISSUE_MISMATCH,
+    FINDING_TASK_ID_DUPLICATED,
+    FINDING_CURSOR_WITHOUT_RECORD,
+)
+
+#: What an operator should do about one BLOCKED intent, per machine reason.
+_BLOCK_ACTIONS: Mapping[str, str] = {
+    "caller-blocked": "fix the condition named in the ledger detail, then resolve the block explicitly",
+    "claim-conflict": (
+        "inspect the ledger and the issue tracker; resolve the block explicitly once it is clear"
+    ),
+    "content-changed": (
+        "the payload changed after its identity was recorded: inspect the issue and resolve the "
+        "block explicitly; never re-create the issue"
+    ),
+    "create-body-mismatch": "read the issue back by hand; do not re-create it, resolve the block explicitly",
+    "create-failed": "the issue creation failed: check the tracker, then resolve the block explicitly",
+    "create-outcome-unknown": (
+        "a create request may have reached GitHub: search the tracker for the task id before deciding; "
+        "never re-run blindly"
+    ),
+    "issue-not-visible": "wait for the tracker/API to see the issue, then resolve the block explicitly",
+    "issue-number-unknown": "find the issue by its task id, then resolve the block with that number",
+    "marker-number-mismatch": (
+        "two issues may carry this task id: inspect both, then resolve the block explicitly"
+    ),
+    "verify-failed": "read the issue body by hand, then resolve the block explicitly",
+}
+#: Fallback for a block written by a store that predates a reason (or a future reason).
+_DEFAULT_BLOCK_ACTION = "resolve the BLOCKED intent explicitly (operator decision) before the next --apply"
+
+_ISSUE_URL_NUMBER_RE = re.compile(r"/issues/([0-9]+)$")
+
+
+# --------------------------------------------------------------------------
+# small value objects
+# --------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class StreamTarget:
+    """One ``(upstream, ref, stream)`` projection target.
+
+    ``ref`` is ``None`` when the configuration says ``ref = "default"`` and the ledger has no
+    row for that upstream yet, so the branch cannot be learned without a network call.
+    """
+
+    upstream_id: str
+    repository: str
+    ref: str | None
+    stream: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LedgerRows:
+    """The read-only slice of a ledger the projections need (one consistent collection pass)."""
+
+    intents: Mapping[str, Intent]
+    records: tuple[Record, ...]
+    triples: frozenset[tuple[str, str, str]]
+
+    @property
+    def record_ids(self) -> frozenset[str]:
+        return frozenset(record.task_id for record in self.records)
+
+    @property
+    def blocked(self) -> tuple[Intent, ...]:
+        return tuple(
+            sorted(
+                (intent for intent in self.intents.values() if intent.state == "abandoned"),
+                key=lambda intent: intent.task_id,
+            )
+        )
+
+
+def _collect(ledger: Ledger | None) -> _LedgerRows:
+    """Collect every row a projection may show, through the public ledger protocol only.
+
+    ``pending_intents`` covers ``pending``/``creating``/``created`` plus verified intents that
+    have no disposition yet; ``blocked_intents`` covers ``abandoned``; the remaining verified
+    intents are reached through their disposition records.  One pass, so a projection cannot
+    mix two different views of a live store.
+    """
+    if ledger is None:
+        return _LedgerRows(intents={}, records=(), triples=frozenset())
+    intents: dict[str, Intent] = {}
+    for intent in ledger.pending_intents():
+        intents[intent.task_id] = intent
+    for intent in ledger.blocked_intents():
+        intents[intent.task_id] = intent
+    records = tuple(ledger.list_records())
+    for record in records:
+        if record.task_id in intents:
+            continue
+        intent = ledger.get_intent(record.task_id)
+        if intent is not None:
+            intents[record.task_id] = intent
+    triples = {(intent.repo, intent.ref, intent.stream) for intent in intents.values()}
+    triples.update((record.repo, record.ref, record.stream) for record in records)
+    return _LedgerRows(intents=intents, records=records, triples=frozenset(triples))
+
+
+def _targets(
+    config: Config, triples: frozenset[tuple[str, str, str]]
+) -> tuple[list[StreamTarget], tuple[tuple[str, str, str], ...]]:
+    """Enumerate the projection targets and the ledger rows the configuration does not cover."""
+    targets: list[StreamTarget] = []
+    covered: set[tuple[str, str, str]] = set()
+    for upstream in config.upstreams:
+        if upstream.ref == "default":
+            learned = sorted({ref for (repo, ref, _stream) in triples if repo == upstream.repository})
+            refs: list[str | None] = list(learned) or [None]
+        else:
+            refs = [upstream.ref]
+        for ref in refs:
+            for stream in upstream.track:
+                if stream not in TRACK_VALUES:  # pragma: no cover - validated by config
+                    continue
+                targets.append(StreamTarget(upstream.id, upstream.repository, ref, stream))
+                if ref is not None:
+                    covered.add((upstream.repository, ref, stream))
+    unconfigured = tuple(sorted(triples - covered))
+    return targets, unconfigured
+
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+def status(config: Config, ledger: Ledger | None) -> dict[str, Any]:
+    """Project the recorded state of every configured upstream/stream (read-only).
+
+    ``ledger=None`` means "no state yet" (no local ledger file, or a dry-run caller with no
+    state): the configuration is still projected, every counter is zero, and the ledger
+    section says so.  The returned dict is the documented ``status --json`` shape.
+    """
+    if not isinstance(config, Config):
+        raise ConfigError("status requires a validated Config", detail=type(config).__name__)
+    rows = _collect(ledger)
+    targets, unconfigured = _targets(config, rows.triples)
+
+    intents_by_key: dict[tuple[str, str, str], list[Intent]] = {}
+    for intent in rows.intents.values():
+        intents_by_key.setdefault((intent.repo, intent.ref, intent.stream), []).append(intent)
+    record_ids_by_key: dict[tuple[str, str, str], set[str]] = {}
+    for record in rows.records:
+        record_ids_by_key.setdefault((record.repo, record.ref, record.stream), set()).add(record.task_id)
+
+    totals_intents = {state: 0 for state in INTENT_STATE_ORDER}
+    total_streams = 0
+    total_records = 0
+    total_blocked = 0
+    upstream_views: list[dict[str, Any]] = []
+    for upstream in config.upstreams:
+        stream_views: list[dict[str, Any]] = []
+        for target in targets:
+            if target.upstream_id != upstream.id:
+                continue
+            key = (target.repository, target.ref, target.stream)
+            stream_view = _stream_status(
+                ledger,
+                intents_by_key.get(key, []) if target.ref is not None else [],
+                record_ids_by_key.get(key, set()) if target.ref is not None else set(),
+                target,
+            )
+            stream_views.append(stream_view)
+            total_streams += 1
+            total_records += stream_view["records"]
+            total_blocked += len(stream_view["blocked"])
+            for state in INTENT_STATE_ORDER:
+                totals_intents[state] += stream_view["intents"][state]
+        upstream_views.append(
+            {
+                "id": upstream.id,
+                "repository": upstream.repository,
+                "ref": upstream.ref,
+                "ref_kind": upstream.ref_kind,
+                "streams": stream_views,
+            }
+        )
+
+    notes = _status_notes(config, unconfigured)
+    return {
+        "report_version": REPORT_VERSION,
+        "command": "status",
+        "ok": True,
+        "repository": config.repository,
+        "config_path": None if config.config_path is None else str(config.config_path),
+        "state_mode": config.state_mode,
+        "scan_owner": config.scan_owner,
+        "execution_owner": config.execution_owner,
+        "ledger": _ledger_view(config, ledger),
+        "lease": _lease_view(config, ledger),
+        "upstreams": upstream_views,
+        "unconfigured_state": [
+            {"repository": repository, "ref": ref, "stream": stream}
+            for repository, ref, stream in unconfigured
+        ],
+        "totals": {
+            "upstreams": len(upstream_views),
+            "streams": total_streams,
+            "intents": totals_intents,
+            "records": total_records,
+            "blocked": total_blocked,
+            "unconfigured_streams": len(unconfigured),
+        },
+        "notes": notes,
+    }
+
+
+def _stream_status(
+    ledger: Ledger | None,
+    intents: list[Intent],
+    recorded_ids: set[str],
+    target: StreamTarget,
+) -> dict[str, Any]:
+    """One stream's projection: cursor, intent counters, record count, blocks, next action."""
+    if ledger is None:
+        cursor = None
+        cursor_state = CURSOR_NONE
+    elif target.ref is None:
+        cursor = None
+        cursor_state = CURSOR_NOT_OBSERVABLE
+    else:
+        cursor = ledger.get_cursor(target.repository, target.ref, target.stream)
+        cursor_state = CURSOR_RECORDED if cursor is not None else CURSOR_NONE
+
+    counts = {state: 0 for state in INTENT_STATE_ORDER}
+    blocked: list[dict[str, Any]] = []
+    for intent in sorted(intents, key=lambda item: item.task_id):
+        counts[intent.state] = counts.get(intent.state, 0) + 1
+        if intent.state == "abandoned":
+            blocked.append(
+                {
+                    "task_id": intent.task_id,
+                    "event_id": intent.event_id,
+                    "reason": intent.reason or "blocked",
+                    "detail": intent.reason_detail,
+                    "next_action": _block_action(intent.reason),
+                }
+            )
+    unrecorded_verified = sum(
+        1 for intent in intents if intent.state == "verified" and intent.task_id not in recorded_ids
+    )
+    return {
+        "stream": target.stream,
+        "ref": target.ref,
+        "observed": cursor_state != CURSOR_NOT_OBSERVABLE,
+        "cursor": None if cursor is None else cursor.to_dict(),
+        "cursor_state": cursor_state,
+        "intents": counts,
+        "unrecorded_verified": unrecorded_verified,
+        "records": len(recorded_ids),
+        "blocked": blocked,
+        "next_action": _stream_next_action(counts, unrecorded_verified, blocked, cursor_state),
+    }
+
+
+def _block_action(reason: str | None) -> str:
+    """The operator action suggested for one BLOCKED reason."""
+    if reason is None:
+        return _DEFAULT_BLOCK_ACTION
+    return _BLOCK_ACTIONS.get(reason, _DEFAULT_BLOCK_ACTION)
+
+
+def _stream_next_action(
+    counts: Mapping[str, int],
+    unrecorded_verified: int,
+    blocked: list[dict[str, Any]],
+    cursor_state: str,
+) -> str | None:
+    """The single next action a local operator should take for one stream, or ``None``."""
+    if blocked:
+        return blocked[0]["next_action"]
+    outstanding = counts.get("pending", 0) + counts.get("creating", 0) + counts.get("created", 0)
+    if outstanding:
+        return "run `scan --apply` to finish the outstanding create/verify step(s)"
+    if unrecorded_verified:
+        return "run `scan --apply` to write the missing disposition record(s)"
+    if cursor_state == CURSOR_NOT_OBSERVABLE:
+        return "run `scan --dry-run` to observe this stream (the default branch ref is resolved by a scan)"
+    return None
+
+
+def _ledger_view(config: Config, ledger: Ledger | None) -> dict[str, Any]:
+    """The ledger backend projection (``available`` is ``False`` without a ledger)."""
+    if ledger is None:
+        path = "the local ledger file" if config.state_mode == "local" else "the upstream-state ref"
+        return {
+            "available": False,
+            "backend": None,
+            "executor_mode": None,
+            "revision": None,
+            "message": f"no state yet: {path} does not exist; run `scan --apply` to establish it",
+        }
+    return {
+        "available": True,
+        "backend": ledger.name,
+        "executor_mode": ledger.executor_mode,
+        "revision": ledger.revision,
+        "message": None,
+    }
+
+
+def _lease_view(config: Config, ledger: Ledger | None) -> dict[str, Any]:
+    """The writer-lease projection: honest about what a read-only view cannot see."""
+    return {
+        "observable": False,
+        "state": LEASE_NOT_OBSERVABLE,
+        "held": None,
+        "executor_mode": None if ledger is None else ledger.executor_mode,
+        "execution_owner": config.execution_owner,
+        "scan_owner": config.scan_owner,
+        "message": (
+            "writer leases are readable only by the writer that holds them (the ledger protocol "
+            "has no lease read), and a read-only projection must not take the writer lock; use a "
+            "`scan` run to observe live lease state"
+        ),
+    }
+
+
+def _status_notes(config: Config, unconfigured: tuple[tuple[str, str, str], ...]) -> list[str]:
+    """Operator-facing notes about the configuration/state combination."""
+    notes: list[str] = []
+    if "cloud" in (config.scan_owner, config.execution_owner):
+        notes.append(
+            "this queue is owned by the cloud executor ('cloud' owner configured): a local "
+            "machine may project state (`status`/`export`/`reconcile`) but must not claim tasks"
+        )
+    if config.state_mode == "remote":
+        notes.append(
+            "state_mode is 'remote': the upstream-state document stores payload digests only, so "
+            "`export` cannot emit tasks from it; use state_mode = 'local' for a local consumer"
+        )
+    if unconfigured:
+        notes.append(
+            f"{len(unconfigured)} recorded (repository, ref, stream) triple(s) are not covered by "
+            "the configuration; see `unconfigured_state`"
+        )
+    return notes
+
+
+# --------------------------------------------------------------------------
+# export
+# --------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class ExportResult:
+    """The recorded contract tasks plus an explicit account of what was not exported."""
+
+    repository: str
+    tasks: tuple[dict[str, Any], ...]
+    skipped: tuple[dict[str, Any], ...]
+    ledger_available: bool = True
+
+    def lines(self) -> Iterator[str]:
+        """One canonical JSON object (the validated task payload) per line."""
+        for task in self.tasks:
+            yield contracts.dumps_canonical(task)
+
+    def as_dict(self) -> dict[str, Any]:
+        """The documented ``export --format json`` shape."""
+        return {
+            "report_version": REPORT_VERSION,
+            "command": "export",
+            "ok": True,
+            "repository": self.repository,
+            "ledger_available": self.ledger_available,
+            "task_count": len(self.tasks),
+            "tasks": [dict(task) for task in self.tasks],
+            "skipped_count": len(self.skipped),
+            "skipped": [dict(item) for item in self.skipped],
+        }
+
+
+def export_tasks(config: Config, ledger: Ledger | None) -> ExportResult:
+    """Every recorded contract task of the target repository, in ledger order.
+
+    The payload comes from the intent the ledger recorded for the disposition record; it is
+    re-validated and re-identified here because a local consumer must never receive a task
+    this tool would not publish.
+    """
+    if not isinstance(config, Config):
+        raise ConfigError("export requires a validated Config", detail=type(config).__name__)
+    if ledger is None:
+        return ExportResult(config.repository, (), (), ledger_available=False)
+
+    tasks: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for record in ledger.list_records():
+        intent = ledger.get_intent(record.task_id)
+        if intent is None:
+            raise StoreCorruptionError(
+                "a disposition record has no intent",
+                detail=f"{record.task_id}: the record cannot be verified, so nothing is exported",
+            )
+        payload = intent.payload
+        if payload is None:
+            raise StateError(
+                "the recorded task payload is not available in this ledger",
+                detail=(
+                    f"{record.task_id}: only its digest is stored (a remote ledger keeps public "
+                    "metadata only), so `export` needs state_mode = 'local'"
+                ),
+            )
+        materialised = dict(payload)
+        source = materialised.get("source")
+        if source == taskgen.SOURCE_MAINTAINER:
+            skipped.append(
+                _skip(
+                    record.task_id,
+                    SKIP_MAINTAINER,
+                    "a maintainer task's id can only be verified with a trusted key this milestone "
+                    "does not have",
+                )
+            )
+            continue
+        if source != taskgen.SOURCE_UPSTREAM:
+            raise ContractError(
+                "the recorded task has an unknown source",
+                detail=f"{record.task_id}: {source!r} is not a contract source",
+            )
+        if materialised.get("repository") != config.repository:
+            skipped.append(
+                _skip(
+                    record.task_id,
+                    SKIP_FOREIGN,
+                    f"the task targets {materialised.get('repository')!r}, not {config.repository!r}",
+                )
+            )
+            continue
+        if intent.state != "verified":
+            skipped.append(
+                _skip(
+                    record.task_id,
+                    SKIP_NOT_VERIFIED,
+                    f"its intent is {intent.state!r}; only a verified intent's issue counts as recorded",
+                )
+            )
+            continue
+        stored_digest = payload_digest(materialised)
+        if stored_digest != intent.payload_digest:
+            raise ContractError(
+                "the stored payload no longer matches its recorded digest",
+                detail=(
+                    f"{record.task_id}: payload digest {stored_digest[:12]}… != recorded "
+                    f"{intent.payload_digest[:12]}…"
+                ),
+            )
+        contracts.validate(materialised, "task")
+        contracts.verify_task_identity(materialised)
+        if materialised["task_id"] != record.task_id:
+            raise ContractError(
+                "the stored payload identity does not match its record",
+                detail=f"{record.task_id}: payload says {materialised['task_id']}",
+            )
+        if record.task_id in seen:  # pragma: no cover - records are keyed by task id
+            raise ContractError("duplicate task_id in the ledger", detail=record.task_id)
+        seen.add(record.task_id)
+        tasks.append(materialised)
+    return ExportResult(config.repository, tuple(tasks), tuple(skipped))
+
+
+def export_jsonl(config: Config, ledger: Ledger | None) -> Iterator[str]:
+    """One contract task per line for every recorded task, in ledger order."""
+    return export_tasks(config, ledger).lines()
+
+
+def _skip(task_id: str, reason: str, detail: str) -> dict[str, Any]:
+    """One reported (never silent) export skip."""
+    return {"task_id": task_id, "reason": reason, "detail": detail}
+
+
+# --------------------------------------------------------------------------
+# reconcile
+# --------------------------------------------------------------------------
+def reconcile(
+    config: Config,
+    ledger: Ledger | None,
+    client: GitHubClient | None,
+) -> dict[str, Any]:
+    """Report drift between the ledger and the target repository's issues (never repairs it).
+
+    ``ledger=None`` is "no state yet": there is nothing to compare, so no finding is invented
+    and no network call is made.  With a ledger, every issue of the target repository is read
+    once (all states, complete pagination) and compared with the disposition records and
+    cursors.  The result's ``exit_code`` is ``6`` when at least one finding exists.
+    """
+    if not isinstance(config, Config):
+        raise ConfigError("reconcile requires a validated Config", detail=type(config).__name__)
+    checked: dict[str, int] = {
+        "issues": 0,
+        "task_issues": 0,
+        "unparseable_issues": 0,
+        "records": 0,
+        "cursors": 0,
+    }
+    ledger_view = _ledger_view(config, ledger)
+    if ledger is None:
+        return _reconcile_result(
+            config,
+            ledger_view,
+            findings=[],
+            checked=checked,
+            message="no ledger yet; nothing to reconcile",
+        )
+    if client is None:
+        raise ConfigError(
+            "reconcile requires a GitHub client",
+            detail="comparison needs the target repository's issues",
+        )
+
+    rows = _collect(ledger)
+    carriers: dict[str, list[int]] = {}
+    unparseable: set[int] = set()
+    parsed_numbers: set[int] = set()
+    for issue in client.iter_issues(config.repository, state="all"):
+        if issue.is_pull_request:
+            continue
+        checked["issues"] += 1
+        try:
+            payload = taskgen.parse_issue_body(issue.body or "", expected_repository=config.repository)
+        except ContractError:
+            # Hostile, edited or non-task body: it has no identity this tool may trust.
+            unparseable.add(issue.number)
+            continue
+        checked["task_issues"] += 1
+        parsed_numbers.add(issue.number)
+        carriers.setdefault(payload["task_id"], []).append(issue.number)
+    checked["unparseable_issues"] = len(unparseable)
+    checked["records"] = len(rows.records)
+    findings: list[dict[str, Any]] = []
+
+    for record in rows.records:
+        findings.extend(
+            _record_findings(
+                record,
+                carriers=carriers,
+                unparseable=unparseable,
+                known_issue_numbers=parsed_numbers | unparseable,
+            )
+        )
+
+    recorded_ids = rows.record_ids
+    for task_id in sorted(carriers):
+        numbers = sorted(carriers[task_id])
+        if len(numbers) > 1:
+            findings.append(
+                _finding(
+                    FINDING_TASK_ID_DUPLICATED,
+                    f"{len(numbers)} issues carry {task_id}: {numbers}",
+                    "keep one issue, close the duplicates by hand and record which one the ledger owns",
+                    task_id=task_id,
+                    issue_number=numbers[0],
+                )
+            )
+        if task_id in recorded_ids:
+            continue
+        intent = ledger.get_intent(task_id)
+        if intent is not None:
+            # The ledger knows this task; a missing record is unfinished work, which
+            # ``status`` reports as a next action rather than drift between two ledgers.
+            continue
+        findings.append(
+            _finding(
+                FINDING_ISSUE_WITHOUT_RECORD,
+                f"{config.repository}#{numbers[0]} carries {task_id} but the ledger has no record of it",
+                "inspect the issue: the ledger that filed it is missing, or it came from another "
+                "state directory; never delete it automatically",
+                task_id=task_id,
+                issue_number=numbers[0],
+            )
+        )
+
+    targets, _unconfigured = _targets(config, rows.triples)
+    for repository, ref, stream in sorted({(t.repository, t.ref, t.stream) for t in targets if t.ref}):
+        cursor = ledger.get_cursor(repository, ref, stream)
+        if cursor is None:
+            continue
+        checked["cursors"] += 1
+        if not cursor.event_id:
+            continue
+        accounted = any(
+            record.repo == repository
+            and record.ref == ref
+            and record.stream == stream
+            and record.event_id == cursor.event_id
+            for record in rows.records
+        )
+        if accounted:
+            continue
+        findings.append(
+            _finding(
+                FINDING_CURSOR_WITHOUT_RECORD,
+                (
+                    f"the {stream} cursor of {repository} {ref} points at {cursor.event_id} "
+                    "but no disposition record accounts for that event"
+                ),
+                "inspect the ledger: either the disposition write was lost or the cursor was "
+                "advanced by hand; re-run `scan --apply` only after the state is understood",
+                event_id=cursor.event_id,
+            )
+        )
+
+    findings.sort(
+        key=lambda item: (
+            item["kind"],
+            item["task_id"] or "",
+            item["issue_number"] if item["issue_number"] is not None else 0,
+        )
+    )
+    message = (
+        "no drift detected; nothing was written"
+        if not findings
+        else f"{len(findings)} drift finding(s); reconcile never repairs them"
+    )
+    return _reconcile_result(config, ledger_view, findings=findings, checked=checked, message=message)
+
+
+def _record_findings(
+    record: Record,
+    *,
+    carriers: Mapping[str, list[int]],
+    unparseable: set[int],
+    known_issue_numbers: set[int],
+) -> list[dict[str, Any]]:
+    """Drift findings for one disposition record."""
+    findings: list[dict[str, Any]] = []
+    numbers = carriers.get(record.task_id, [])
+    recorded_number = _recorded_issue_number(record)
+    if not numbers:
+        if recorded_number is None:
+            findings.append(
+                _finding(
+                    FINDING_RECORD_WITHOUT_ISSUE,
+                    f"the record of {record.task_id} carries no issue number or issue URL",
+                    "recover the issue number from the tracker and resolve it by hand; the record "
+                    "cannot be verified automatically",
+                    task_id=record.task_id,
+                    event_id=record.event_id,
+                )
+            )
+        elif recorded_number not in known_issue_numbers:
+            findings.append(
+                _finding(
+                    FINDING_RECORD_ISSUE_MISSING,
+                    f"the record of {record.task_id} points at issue #{recorded_number}, which the "
+                    "tracker does not return",
+                    "check whether the issue was deleted or transferred; do not re-create it blindly",
+                    task_id=record.task_id,
+                    recorded_issue_number=recorded_number,
+                    event_id=record.event_id,
+                )
+            )
+        elif recorded_number in unparseable:
+            findings.append(
+                _finding(
+                    FINDING_RECORD_ENVELOPE_INVALID,
+                    f"the issue #{recorded_number} recorded for {record.task_id} exists but its "
+                    "envelope no longer parses to that task id",
+                    "restore the machine envelope from the ledger's payload, or resolve the record "
+                    "by hand; nothing was changed",
+                    task_id=record.task_id,
+                    issue_number=recorded_number,
+                    recorded_issue_number=recorded_number,
+                    event_id=record.event_id,
+                )
+            )
+        else:
+            findings.append(
+                _finding(
+                    FINDING_RECORD_ENVELOPE_INVALID,
+                    f"the issue #{recorded_number} recorded for {record.task_id} does not carry "
+                    "that task id any more",
+                    "inspect the edit history of the issue; never re-create the task before the "
+                    "ledger and the tracker agree",
+                    task_id=record.task_id,
+                    issue_number=recorded_number,
+                    recorded_issue_number=recorded_number,
+                    event_id=record.event_id,
+                )
+            )
+    elif recorded_number is not None and recorded_number not in numbers:
+        findings.append(
+            _finding(
+                FINDING_RECORD_ISSUE_MISMATCH,
+                f"the record of {record.task_id} says issue #{recorded_number} but the id is "
+                f"carried by {sorted(numbers)}",
+                "decide which issue owns the task by hand; the ledger and the tracker disagree",
+                task_id=record.task_id,
+                issue_number=sorted(numbers)[0],
+                recorded_issue_number=recorded_number,
+                event_id=record.event_id,
+            )
+        )
+    return findings
+
+
+def _recorded_issue_number(record: Record) -> int | None:
+    """The issue number a record points at (``issue_number`` evidence, else the URL's number)."""
+    value = record.evidence.get("issue_number")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    url = record.evidence.get("issue_url")
+    if isinstance(url, str):
+        match = _ISSUE_URL_NUMBER_RE.search(url)
+        if match is not None:
+            return int(match.group(1))
+    return None
+
+
+def _finding(
+    kind: str,
+    message: str,
+    suggested_action: str,
+    *,
+    task_id: str | None = None,
+    issue_number: int | None = None,
+    recorded_issue_number: int | None = None,
+    event_id: str | None = None,
+    severity: str = "error",
+) -> dict[str, Any]:
+    """One stable finding shape (fixed keys, never a bare string)."""
+    return {
+        "kind": kind,
+        "severity": severity,
+        "task_id": task_id,
+        "issue_number": issue_number,
+        "recorded_issue_number": recorded_issue_number,
+        "event_id": event_id,
+        "message": message,
+        "suggested_action": suggested_action,
+    }
+
+
+def _reconcile_result(
+    config: Config,
+    ledger_view: Mapping[str, Any],
+    *,
+    findings: list[dict[str, Any]],
+    checked: Mapping[str, int],
+    message: str,
+) -> dict[str, Any]:
+    """The documented ``reconcile --json`` shape."""
+    by_kind = Counter(item["kind"] for item in findings)
+    by_severity = Counter(item["severity"] for item in findings)
+    return {
+        "report_version": REPORT_VERSION,
+        "command": "reconcile",
+        "ok": not findings,
+        "exit_code": EXIT_STATE if findings else EXIT_OK,
+        "repository": config.repository,
+        "config_path": None if config.config_path is None else str(config.config_path),
+        "state_mode": config.state_mode,
+        "ledger": dict(ledger_view),
+        "checked": dict(checked),
+        "findings": findings,
+        "summary": {
+            "findings": len(findings),
+            "by_kind": dict(sorted(by_kind.items())),
+            "by_severity": dict(sorted(by_severity.items())),
+        },
+        "message": message,
+    }
+
+
+__all__ = [
+    "CURSOR_NONE",
+    "CURSOR_NOT_OBSERVABLE",
+    "CURSOR_RECORDED",
+    "ExportResult",
+    "FINDING_CURSOR_WITHOUT_RECORD",
+    "FINDING_ISSUE_WITHOUT_RECORD",
+    "FINDING_KINDS",
+    "FINDING_RECORD_ENVELOPE_INVALID",
+    "FINDING_RECORD_ISSUE_MISMATCH",
+    "FINDING_RECORD_ISSUE_MISSING",
+    "FINDING_RECORD_WITHOUT_ISSUE",
+    "FINDING_TASK_ID_DUPLICATED",
+    "INTENT_STATE_ORDER",
+    "LEASE_NOT_OBSERVABLE",
+    "REPORT_VERSION",
+    "SKIP_FOREIGN",
+    "SKIP_MAINTAINER",
+    "SKIP_NOT_VERIFIED",
+    "StreamTarget",
+    "export_jsonl",
+    "export_tasks",
+    "reconcile",
+    "status",
+]
