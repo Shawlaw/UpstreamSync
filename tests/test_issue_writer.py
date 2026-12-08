@@ -1359,15 +1359,30 @@ def test_u06_own_task_id_in_display_text_is_accepted() -> None:
     assert writer.write(task, target=TARGET).adopted, "the payload still round-trips for dedup"
 
 
-def test_u06_foreign_task_id_in_display_text_is_neutralised_and_creates(ledgers: Any) -> None:
-    """Untrusted display text must not refuse the event, nor poison the other task."""
+def _neutralised_form(token: str) -> str:
+    """The neutralised spelling the writer must produce for a foreign token."""
+    return "task- " + token[len("task-") : -1]
+
+
+@pytest.mark.parametrize("field", ["title", "requirements", "acceptance"])
+def test_u06_foreign_task_id_in_display_text_is_neutralised_and_creates(ledgers: Any, field: str) -> None:
+    """Untrusted display text must not refuse the event, nor poison the other task.
+
+    Parametrized over every free-form display field the neutralisation claims to
+    cover, so a mutant that skips one field is caught (U06R3-F1).
+    """
     fake = _fake()
     other = _task(event_id="release:21", to_sha=None)
-    task = _task(
-        event_id="release:22",
-        to_sha=None,
-        title=f"See {other['task_id']} for context",
-    )
+    foreign = other["task_id"]
+    neutralised = _neutralised_form(foreign)
+    task = _task(event_id="release:22", to_sha=None, title="Plain display title")
+    if field == "title":
+        task["title"] = f"See {foreign} for context"
+    elif field == "requirements":
+        task["requirements"] = [f"Keep in sync with {foreign}", "second requirement"]
+    else:
+        task["acceptance"] = [f"Confirm against {foreign}", "second acceptance"]
+    expected_title = f"See {neutralised} for context" if field == "title" else task["title"]
     ledger = ledgers()
     writer = _writer(fake)
 
@@ -1375,17 +1390,53 @@ def test_u06_foreign_task_id_in_display_text_is_neutralised_and_creates(ledgers:
 
     assert outcome.created == (task["task_id"],), "the stream must proceed"
     assert _post_issue_count(fake) == 1
-    body = fake.repo(TARGET).issues[0]["body"]
-    assert other["task_id"] not in body, "a foreign id must not survive verbatim"
-    neutralised = "task- " + other["task_id"][len("task-") : -1]
-    assert neutralised in body, "it is neutralised, not dropped"
-    assert len(neutralised) == len(other["task_id"]), "the replacement keeps the length stable"
+    issue = fake.repo(TARGET).issues[0]
+    body = issue["body"]
+    assert foreign not in body, f"a foreign id in {field} must not survive verbatim"
+    assert neutralised in body, f"the {field} token is neutralised, not dropped"
+    assert len(neutralised) == len(foreign), "the replacement keeps the string length stable"
     assert set(TASK_ID_TOKEN_RE.findall(body)) == {task["task_id"]}
+    envelope = parse_issue_body(body)
+    if field == "title":
+        assert envelope["title"] == expected_title
+    elif field == "requirements":
+        assert envelope["requirements"][0] == f"Keep in sync with {neutralised}"
+    else:
+        assert envelope["acceptance"][0] == f"Confirm against {neutralised}"
+    assert issue["title"] == expected_title, "the GitHub issue title carries the neutralised text"
     cursor = ledger.get_cursor(TARGET, REF, "releases")
     assert cursor is not None and cursor.position == 1
     assert ledger.blocked_intents(TARGET) == []
     again = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
     assert again.skipped == (task["task_id"],), "and there is no permanent block"
+
+
+def test_u06_two_foreign_task_ids_in_one_title_are_both_neutralised(ledgers: Any) -> None:
+    """Every foreign token in a string is neutralised, not just the first one."""
+    fake = _fake()
+    first = _task(event_id="release:23", to_sha=None)["task_id"]
+    second = _task(event_id="release:24", to_sha=None)["task_id"]
+    neutralised_first = _neutralised_form(first)
+    neutralised_second = _neutralised_form(second)
+    task = _task(event_id="release:25", to_sha=None, title=f"Between {first} and {second}")
+    expected_title = f"Between {neutralised_first} and {neutralised_second}"
+    ledger = ledgers()
+    writer = _writer(fake)
+
+    outcome = _driver(ledger, writer).run(TARGET, REF, "releases", [_event(task)])
+
+    assert outcome.created == (task["task_id"],)
+    issue = fake.repo(TARGET).issues[0]
+    body = issue["body"]
+    assert first not in body and second not in body, "no foreign id survives verbatim"
+    assert neutralised_first in body and neutralised_second in body, "both are neutralised"
+    assert len(neutralised_first) == len(first) and len(neutralised_second) == len(second)
+    assert set(TASK_ID_TOKEN_RE.findall(body)) == {task["task_id"]}
+    assert parse_issue_body(body)["title"] == expected_title
+    assert issue["title"] == expected_title
+    cursor = ledger.get_cursor(TARGET, REF, "releases")
+    assert cursor is not None and cursor.position == 1
+    assert ledger.blocked_intents(TARGET) == []
 
 
 # --------------------------------------------------------------------------
