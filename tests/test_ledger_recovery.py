@@ -17,6 +17,7 @@ no duplicate issue, no cursor advance past an unconfirmed event, no silent skip,
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,8 @@ from upstream_sync.ledger import (
     LocalLedger,
     RemoteLedger,
     ScanDriver,
+    digest_value,
+    encode_document,
 )
 
 TOKEN = "{{SECRET_u05}}"
@@ -1612,7 +1615,6 @@ def test_u05_content_change_accept_never_fabricates_verified(
 
 
 def ledger_digest(payload: Any) -> str:
-    from upstream_sync.ledger import digest_value
 
     return digest_value(payload)
 
@@ -1866,3 +1868,77 @@ def test_u05_content_change_accept_refuses_an_unknown_origin() -> None:
         "verified",
         None,
     )
+
+
+# --------------------------------------------------------------------------
+# U05 review round 5 — a legacy block without a recorded origin fails closed
+# --------------------------------------------------------------------------
+def _strip_block_origin(space: Workspace, task_id: str) -> None:
+    """Simulate a block booked by a build that did not record its origin.
+
+    The remote document written by a pre-schema-4 build simply has no field; the local store
+    migrated v4 -> v5 leaves the new column NULL.  Both are reproduced here from a real block.
+    """
+    if space.backend == "local":
+        connection = sqlite3.connect(space.tmp_path / "state.sqlite")
+        try:
+            connection.execute("UPDATE intents SET blocked_from_state = NULL WHERE task_id = ?", (task_id,))
+            connection.commit()
+        finally:
+            connection.close()
+        return
+    assert space.fake is not None
+    repo = space.fake.repo(STATE_REPO)
+    content = repo.files[STATE_REF][STATE_LEDGER_PATH].content
+    document = json.loads(content.decode("utf-8"))
+    document["intents"][task_id].pop("blocked_from_state", None)
+    # A document written before origins were recorded: schema 3.  The loader upgrades it.
+    document["schema_version"] = "3"
+    repo.add_file(STATE_LEDGER_PATH, encode_document(document), branch=STATE_REF)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_legacy_content_change_without_origin_is_refused(workspace: Any, backend: str) -> None:
+    """The upgrade must not invent an origin: a legacy block is refused, never fabricated."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "pending")
+    assert len(tracker.issues) == 0
+    _strip_block_origin(space, TASK)
+
+    intent = space.open().get_intent(TASK)
+    assert intent.state == "abandoned"
+    assert intent.reason == "content-changed"
+    assert intent.blocked_from_state is None, "the origin was never recorded; it is not inferable"
+    assert intent.issue_number is None
+    assert intent.verified_at is None
+    assert intent.observed_digest == ledger_digest(NEW_PAYLOAD)
+    assert intent.payload_digest == ledger_digest(OLD_PAYLOAD)
+
+    with pytest.raises(StateError) as caught:
+        space.open().resolve_block(TASK, operator="ops-bot", note="legacy block", accept_content=True)
+    message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    assert "predates origin recording" in message
+    assert "reconcile" in message.casefold()
+    assert "never fabricated" in message.casefold()
+
+    # Nothing was fabricated, resolved, committed or recorded in the attempt.
+    ledger = space.open()
+    again = ledger.get_intent(TASK)
+    assert again.state == "abandoned"
+    assert again.verified_at is None
+    assert ledger.get_cursor("Owner/Upstream", REF, "releases") is None
+    assert ledger.find_task(TASK) is None
+    assert ledger.resolutions(TASK) == []
+
+    # ... and the next scan refuses the stream instead of creating or recording anything.
+    with pytest.raises(BlockedError):
+        _driver(space.open(), tracker).run("Owner/Upstream", REF, "releases", (_changed(),))
+    assert tracker.create_calls == 0
+    assert len(tracker.issues) == 0
+    ledger = space.open()
+    assert ledger.get_cursor("Owner/Upstream", REF, "releases") is None
+    assert ledger.find_task(TASK) is None
+    assert ledger.get_intent(TASK).state == "abandoned"

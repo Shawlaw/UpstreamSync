@@ -1264,40 +1264,85 @@ def test_u05_remote_reads_a_v1_document_and_writes_v4() -> None:
     assert parsed["intents"][TASK]["blocked_from_state"] == "verified"
 
 
-def _v3_document() -> dict[str, Any]:
+def _legacy_content_change_document() -> dict[str, Any]:
+    """A schema-3 document: a ``content-changed`` block booked from ``pending`` (no issue).
+
+    That is a real artifact of a pre-schema-4 build — those builds allowed the block from
+    ``pending``/``creating``/``created`` as well as ``verified`` — so its origin is *not*
+    inferable from the entry.
+    """
+    entry = {
+        "event_id": "release:9",
+        "repo": REPO,
+        "ref": REF,
+        "stream": "releases",
+        "payload_digest": digest_value({"title": "old"}),
+        "position": 1,
+        "state": "abandoned",
+        "attempts": 1,
+        "created_at": "2024-01-01T00:00:00.000000Z",
+        "updated_at": "2024-01-01T00:00:00.000000Z",
+        "expires_at": None,
+        "issue_number": None,
+        "issue_url": None,
+        "verified_at": None,
+        "body_digest": None,
+        "reason": "content-changed",
+        "observed_digest": digest_value({"title": "EDITED"}),
+    }
     document = _v1_document()
     document["schema_version"] = "3"
-    document["intents"][TASK]["state"] = "abandoned"
-    document["intents"][TASK]["reason"] = "content-changed"
-    document["intents"][TASK]["observed_digest"] = "e" * 64
-    document["resolutions"] = [
-        {
-            "task_id": TASK,
-            "operator": "ops-bot",
-            "issue": 1,
-            "reason": "content-changed",
-            "state": "verified",
-            "at": "2024-01-01T00:00:00.000000Z",
-        }
-    ]
+    document["intents"] = {TASK: entry}
+    document["resolutions"] = []
     return document
 
 
-def test_u05_remote_v3_upgrade_records_the_truthful_block_origin() -> None:
-    """Before schema 4 a content-changed block could only come from ``verified``."""
+def test_u05_remote_v3_upgrade_never_invents_a_block_origin() -> None:
+    """A legacy block's origin is unknowable: the upgrade must leave it ``None`` and fail closed."""
     fake, client = _fake()
     ledger = _ledger(client)
     _begin(ledger)
-    _write_document(fake, encode_document(_v3_document()))
+    _write_document(fake, encode_document(_legacy_content_change_document()))
+
     intent = ledger.get_intent(TASK)
     assert intent is not None
     assert intent.state == "abandoned"
-    assert intent.observed_digest == "e" * 64
-    assert intent.blocked_from_state == "verified", "the only origin that build could block from"
-    audit = ledger.resolutions(TASK)
-    assert audit[0]["payload_digest"] is None
-    accepted = ledger.resolve_block(TASK, operator="ops-bot", note="acknowledged", accept_content=True)
-    assert accepted.state == "verified"
-    assert accepted.payload_digest == digest_value({"title": "old"}), "recorded content kept"
-    assert accepted.blocked_from_state == "verified"
-    assert audit[0]["restored_state"] == "verified"
+    assert intent.reason == "content-changed"
+    assert intent.blocked_from_state is None, "a pre-schema-4 origin is not inferable"
+    assert intent.issue_number is None
+    assert intent.verified_at is None
+    # The upgrade keeps the digests it cannot re-derive, and still validates their shape.
+    assert intent.payload_digest == digest_value({"title": "old"})
+    assert intent.observed_digest == digest_value({"title": "EDITED"})
+
+    with pytest.raises(StateError) as caught:
+        ledger.resolve_block(TASK, operator="ops-bot", note="legacy", accept_content=True)
+    message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    assert "predates origin recording" in message
+    assert "reconcile" in message.casefold()
+    assert "never fabricated" in message.casefold()
+
+    # Nothing was fabricated, resolved, committed or recorded by the refusal.
+    after = ledger.get_intent(TASK)
+    assert after.state == "abandoned"
+    assert after.verified_at is None
+    assert ledger.get_cursor(REPO, REF, "releases") is None
+    assert ledger.find_task(TASK) is None
+    assert ledger.resolutions(TASK) == []
+    # A refused resolution writes nothing: the document is byte-for-byte as it was.
+    document = _document(fake)
+    assert document["schema_version"] == "3"
+    assert "blocked_from_state" not in document["intents"][TASK]
+    assert document["revision"] == 3
+
+
+def test_u05_remote_v3_upgrade_still_validates_the_digests() -> None:
+    """The upgrade adds fields; it does not launder a malformed digest."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    document = _legacy_content_change_document()
+    document["intents"][TASK]["observed_digest"] = "not-a-digest"
+    _write_document(fake, encode_document(document))
+    with pytest.raises(StoreCorruptionError):
+        ledger.get_intent(TASK)

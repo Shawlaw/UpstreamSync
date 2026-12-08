@@ -1212,10 +1212,14 @@ def decide_block_resolution(
         origin = existing.blocked_from_state
         if origin not in CONTENT_CHANGED_ORIGINS:
             raise IntentStateError(
-                "the block does not record which state it came from; refusing to guess",
+                "the block predates origin recording; it cannot be resolved automatically",
                 detail=(
                     f"{existing.task_id}: blocked_from_state={origin!r} is not one of "
-                    f"{sorted(CONTENT_CHANGED_ORIGINS)}; a verified state is never fabricated"
+                    f"{sorted(CONTENT_CHANGED_ORIGINS)}. The intent's pre-block state is not "
+                    "knowable from this record, and a verified state is never fabricated (that "
+                    "would mark the event handled with no issue in existence). Reconcile the "
+                    "task id against the issue tracker to rebuild the state, or delete the "
+                    "pre-release ledger state and let the next scan re-plan the event."
                 ),
             )
         if origin == "verified":

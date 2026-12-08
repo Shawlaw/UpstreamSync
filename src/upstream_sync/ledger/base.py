@@ -376,8 +376,11 @@ class Ledger(ABC):
         ======================  ===========================================================
 
         ``verified`` is never fabricated: restoring it is refused unless the block genuinely
-        came from ``verified`` (a block that cannot say where it came from is refused too,
-        because guessing would report an event as handled).  The recorded payload digest is
+        came from ``verified``.  A block that does not record its origin (a document or store
+        written before origins were recorded) therefore **cannot be resolved automatically** —
+        the ledger refuses rather than guessing, and the caller has to rebuild the state by
+        reconciling the task id against the issue tracker, or delete the pre-release ledger
+        state and let the next scan re-plan the event.  The recorded payload digest is
         never overwritten; the observed digest is added to the accepted set, so the caller may
         offer either content and a *third* version still conflicts.  Passing ``accept_content``
         for any other block, or omitting it for ``content-changed``, is refused.

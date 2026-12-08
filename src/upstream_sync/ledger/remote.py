@@ -91,7 +91,6 @@ from ..github.api import STATE_REF, LedgerRef
 from .base import DEFAULT_LEASE_SECONDS, Ledger, WriterLeaseHandle
 from .records import (
     BLOCKING_CURSOR_INTENT_STATES,
-    CONTENT_CHANGED_REASON,
     INTENT_STATES,
     MAX_DOCUMENT_BYTES,
     Claim,
@@ -484,15 +483,12 @@ class RemoteLedger(Ledger):
                 if isinstance(entry, dict):
                     entry.setdefault("claimed_by", None)
                     entry.setdefault("observed_digest", None)
-                    if "blocked_from_state" not in entry:
-                        # Before schema 4 a ``content-changed`` block could only be booked from
-                        # ``verified`` (``decide_abandon`` refused every other origin), so that
-                        # is the truthful origin; other reasons keep ``None`` (unknown).
-                        blocked_from_verified = (
-                            entry.get("state") == "abandoned"
-                            and entry.get("reason") == CONTENT_CHANGED_REASON
-                        )
-                        entry["blocked_from_state"] = "verified" if blocked_from_verified else None
+                    # A pre-schema-4 block did not record which state it came from, and it is
+                    # *not* inferable: those builds allowed ``content-changed`` from
+                    # ``pending``/``creating``/``created`` as well as ``verified``.  Leave it
+                    # ``None``; ``decide_block_resolution`` then refuses ``accept_content``
+                    # rather than fabricating a ``verified`` state for a phantom event.
+                    entry.setdefault("blocked_from_state", None)
         resolutions = document.setdefault("resolutions", [])
         if isinstance(resolutions, list):
             for entry in resolutions:
@@ -522,6 +518,14 @@ class RemoteLedger(Ledger):
         for key, entry in document["intents"].items():
             if not isinstance(entry, dict) or set(entry) != _INTENT_FIELDS:
                 raise StoreCorruptionError("malformed intent entry", detail=str(key))
+            # The digests are the identity: a malformed one is corruption, not data.
+            for field in ("payload_digest", "body_digest", "observed_digest"):
+                if entry[field] is None:
+                    continue
+                try:
+                    validate_digest(entry[field], label=f"intents.{field}")
+                except ContractError as exc:  # pragma: no cover - message only
+                    raise StoreCorruptionError("malformed intent digest", detail=f"{key}: {field}") from exc
             if entry["state"] not in INTENT_STATES:
                 raise StoreCorruptionError("malformed intent state", detail=str(key))
             self._intent_from_entry(str(key), entry)

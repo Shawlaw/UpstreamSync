@@ -1072,3 +1072,47 @@ def test_u05_local_resolution_audit_records_what_was_restored(tmp_path: Path) ->
         assert audit[-1]["evidence"] is None
         assert audit[-1]["reason"] == "issue-not-visible"
         assert audit[-1]["note"] == "GET #7 works again"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 5 — legacy rows without an origin fail closed (backend parity)
+# --------------------------------------------------------------------------
+def test_u05_local_legacy_content_change_without_origin_is_refused(tmp_path: Path) -> None:
+    """A row migrated from a pre-origin build keeps NULL; accepting it is refused, not guessed."""
+    path = tmp_path / "state.sqlite"
+    ledger = _open(path)
+    _begin(ledger)
+    ledger.abandon_intent(
+        TASK, "content-changed", detail="booked by an older build", observed_digest="e" * 64
+    )
+    ledger.close()
+
+    # Simulate the v4 -> v5 migration of a row written before the origin column existed.
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("UPDATE intents SET blocked_from_state = NULL WHERE task_id = ?", (TASK,))
+        connection.commit()
+    finally:
+        connection.close()
+
+    ledger = _open(path)
+    try:
+        intent = ledger.get_intent(TASK)
+        assert intent.state == "abandoned"
+        assert intent.reason == "content-changed"
+        assert intent.blocked_from_state is None, "the migration must not invent an origin"
+        assert intent.issue_number is None
+        assert intent.verified_at is None
+        with pytest.raises(IntentStateError) as caught:
+            ledger.resolve_block(TASK, operator="ops-bot", note="legacy", accept_content=True)
+        message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+        assert "predates origin recording" in message
+        assert "never fabricated" in message.casefold()
+        again = ledger.get_intent(TASK)
+        assert again.state == "abandoned"
+        assert again.verified_at is None
+        assert ledger.get_cursor(REPO, REF, STREAM) is None
+        assert ledger.find_task(TASK) is None
+        assert ledger.resolutions(TASK) == []
+    finally:
+        ledger.close()
