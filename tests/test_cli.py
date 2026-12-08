@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from support.fake_github import FakeGitHub, FakeTransport
+from support.gitgraph import make_client
 
 from upstream_sync import __version__
 from upstream_sync.cli import main
@@ -159,6 +161,19 @@ def _write_config(tmp_path: Path, text: str = _U01_CONFIG) -> Path:
     return path
 
 
+def _fake_client() -> tuple[FakeGitHub, object]:
+    """A fake GitHub with both the configured upstream and target repositories."""
+    fake = FakeGitHub()
+    fake.add_repo("Example/Upstream")
+    fake.add_repo("Example/Consumer")
+    return fake, make_client(FakeTransport(fake))
+
+
+def _patch_client(monkeypatch: pytest.MonkeyPatch, client: object) -> None:
+    """Make the CLI's scan use the fake client instead of opening a socket."""
+    monkeypatch.setattr("upstream_sync.runtime.build_client", lambda *args, **kwargs: client)
+
+
 def _snapshot(root: Path) -> list[str]:
     """Every path under ``root`` (files and directories), for before/after comparison."""
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
@@ -287,15 +302,19 @@ def test_u01_scan_dry_run_creates_no_files(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The dry run performs read-only API calls and writes no issue, cursor or file."""
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
     path = _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     before = _snapshot(tmp_path)
     assert main(["scan", "--config", str(path), "--dry-run"]) == 0
-    after = _snapshot(tmp_path)
-    assert after == before
+    assert _snapshot(tmp_path) == before
+    assert fake.repo("Example/Consumer").issues == []
     out = capsys.readouterr().out
-    assert "scan preflight (dry-run)" in out
-    assert "nothing recorded" in out
+    assert "scan dry-run" in out
+    assert "first-baseline" in out
+    assert "not-opened" in out
 
 
 def test_u01_scan_dry_run_json_creates_no_files(
@@ -303,6 +322,8 @@ def test_u01_scan_dry_run_json_creates_no_files(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
     path = _write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     before = _snapshot(tmp_path)
@@ -311,22 +332,29 @@ def test_u01_scan_dry_run_json_creates_no_files(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["mode"] == "dry-run"
-    assert payload["preflight_only"] is True
-    assert payload["recorded"] == 0
-    # No hardcoded "no network/no writes" counters: those claims are verified by
-    # the socket guard and the directory snapshots, not asserted by the payload.
+    assert payload["state_source"] == "not-opened"
+    assert payload["summary"]["created"] == 0
+    assert fake.repo("Example/Consumer").issues == []
+    # No hardcoded "no network/no writes" counters: the claims are verified by the
+    # request log and the directory snapshots, not asserted by the payload.
     assert "network_calls" not in payload
     assert "files_written" not in payload
 
 
-def test_u01_scan_apply_exits_7_with_explicit_message(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_u01_scan_apply_is_wired_and_writes_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    path = _write_config(tmp_path)
-    assert main(["scan", "--config", str(path), "--apply"]) == 7
-    err = capsys.readouterr().err
-    assert "not available in this milestone" in err
-    assert "write path" in err
+    """``--apply`` is no longer refused: it pins the baseline and creates the ledger."""
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path, _U01_CONFIG.replace('baseline = "explicit"', 'baseline = "head"'))
+    assert main(["scan", "--config", str(path), "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "scan apply" in out
+    assert fake.repo("Example/Consumer").issues == []
+    assert (tmp_path / ".upstream-sync" / "ledger.sqlite").is_file()
 
 
 def test_u01_scan_apply_validates_config_first(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -339,14 +367,49 @@ def test_u01_scan_apply_validates_config_first(tmp_path: Path, capsys: pytest.Ca
     assert "policy" not in err
 
 
-def test_u01_scan_apply_json_exits_7(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    path = _write_config(tmp_path)
-    assert main(["scan", "--config", str(path), "--apply", "--json"]) == 7
+def test_u01_scan_apply_json_reports_the_mode(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path, _U01_CONFIG.replace('baseline = "explicit"', 'baseline = "head"'))
+    assert main(["scan", "--config", str(path), "--apply", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is False
-    assert payload["kind"] == "policy"
-    assert payload["exit_code"] == "7"
-    assert "not available in this milestone" in payload["message"]
+    assert payload["ok"] is True
+    assert payload["mode"] == "apply"
+    assert payload["exit_code"] == 0
+    assert payload["summary"]["created"] == 0
+
+
+def test_u01_scan_apply_with_explicit_baseline_is_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path)
+    assert main(["scan", "--config", str(path), "--apply"]) == 7
+    out = capsys.readouterr().out
+    assert "refused" in out
+    assert "--baseline" in out
+    assert fake.repo("Example/Consumer").issues == []
+    assert not (tmp_path / ".upstream-sync" / "ledger.sqlite").exists()
+
+
+def test_u01_scan_malformed_baseline_exits_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path)
+    assert main(["scan", "--config", str(path), "--dry-run", "--baseline", "not-a-pair"]) == 2
+    assert "ID=SHA" in capsys.readouterr().err
+    assert fake.requests == []
 
 
 def test_u01_scan_requires_exactly_one_mode(tmp_path: Path) -> None:
@@ -360,35 +423,35 @@ def test_u01_scan_requires_exactly_one_mode(tmp_path: Path) -> None:
         assert excinfo.value.code == 2
 
 
-def test_u01_scan_help_documents_apply_is_unavailable(
+def test_u01_scan_help_documents_the_modes_and_baseline_flags(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit) as excinfo:
         main(["scan", "--help"])
     assert excinfo.value.code == 0
     # argparse wraps help text, so compare on normalised whitespace.
-    assert "not yet available in this milestone" in " ".join(capsys.readouterr().out.split())
+    help_text = " ".join(capsys.readouterr().out.split())
+    for flag in ("--dry-run", "--apply", "--baseline", "--pin-head", "--state", "--json"):
+        assert flag in help_text
 
 
-def test_u01_scan_dry_run_makes_no_network_calls(
+def test_u01_scan_dry_run_makes_no_write_calls(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verified by blocking the socket entry points, not by trusting a payload field."""
-    import socket
-
-    def _blocked(*args: object, **kwargs: object) -> None:
-        raise AssertionError("scan --dry-run attempted network access")
-
-    monkeypatch.setattr(socket, "socket", _blocked)
-    monkeypatch.setattr(socket, "create_connection", _blocked)
+    """A dry run now performs real reads, but every request is a GET and nothing is written."""
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
     monkeypatch.chdir(tmp_path)
     path = _write_config(tmp_path)
     before = _snapshot(tmp_path)
     assert main(["scan", "--config", str(path), "--dry-run", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["preflight_only"] is True
+    assert payload["ok"] is True
+    assert fake.requests, "the dry run must perform the real read-only API calls"
+    assert {request.method for request in fake.requests} == {"GET"}
+    assert fake.repo("Example/Consumer").issues == []
     assert _snapshot(tmp_path) == before
 
 
@@ -503,7 +566,6 @@ def test_u01_commands_survive_legacy_stdout_with_non_ascii_path(tmp_path: Path, 
         ["validate", "--config", str(config_path)],
         ["validate", "--config", str(config_path), "--json"],
         ["status", "--config", str(config_path), "--json"],
-        ["scan", "--config", str(config_path), "--dry-run", "--json"],
         ["export", "--config", str(config_path), "--json"],
         ["reconcile", "--config", str(config_path), "--json"],
     ]

@@ -12,10 +12,13 @@ Command surface (see ``docs/architecture.md`` for the module contract):
   overwrites an existing file).
 * ``upstream-sync validate`` — strictly load and validate a configuration and
   print its effective summary.
-* ``upstream-sync scan`` — local preflight in this milestone.  ``--dry-run``
-  performs no network calls and writes no files; ``--apply`` is deliberately
-  refused with exit code 7 until the write path (GitHub reads, ledger, issue
-  creation) lands in later milestones.
+* ``upstream-sync scan`` — the scanner.  ``--dry-run`` performs the same real
+  **read-only** API calls as ``--apply`` but writes nothing (no issue, no cursor, no
+  state document, no new file), so the plan it prints is the plan ``--apply`` would
+  execute.  ``--apply`` creates issues and advances the ledger through the ordered
+  ``intent -> create -> verify -> commit_cursor -> record`` protocol.  ``--baseline
+  ID=SHA`` and ``--pin-head`` are the two explicit first-baseline/re-baseline
+  decisions; ``--state PATH`` overrides the local ledger path.
 * ``upstream-sync status|export|reconcile`` — wired to the validated
   configuration.  The ledger does not exist yet in this milestone, so these
   commands honestly report an empty state (exit code 0) instead of inventing
@@ -30,11 +33,12 @@ import json
 import os
 import sys
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from . import CONTRACT_VERSION, __version__, contracts
 from .config import Config, load_config, write_example_config
-from .errors import EXIT_INTERNAL, EXIT_OK, PolicyError, UpstreamSyncError
+from .errors import EXIT_INTERNAL, EXIT_OK, UpstreamSyncError, UsageError
+from .scan import ScanReport, run_scan
 
 PROG = "upstream-sync"
 
@@ -169,42 +173,99 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _parse_baselines(values: Sequence[str] | None) -> dict[str, str] | None:
+    """Turn repeated ``--baseline ID=SHA`` values into a mapping (usage errors are exit 2)."""
+    if not values:
+        return None
+    baselines: dict[str, str] = {}
+    for value in values:
+        identifier, separator, sha = value.partition("=")
+        if not separator or not identifier or not sha:
+            raise UsageError(
+                "--baseline must be ID=SHA",
+                detail=f"got {value!r}; expected --baseline example=0123456789abcdef0123456789abcdef01234567",
+            )
+        if identifier in baselines:
+            raise UsageError(
+                "--baseline was given more than once for the same upstream",
+                detail=f"duplicate --baseline {identifier}=...",
+            )
+        baselines[identifier] = sha.strip()
+    return baselines
+
+
+def _cursor_text(cursor: Mapping[str, object] | None) -> str:
+    if not cursor:
+        return "-"
+    sha = cursor.get("sha")
+    event_id = cursor.get("event_id")
+    position = cursor.get("position")
+    if sha:
+        return f"{sha} (position {position})"
+    if event_id:
+        return f"{event_id} (position {position})"
+    return f"position {position}"
+
+
+def _print_scan_report(report: ScanReport) -> None:
+    mode = "apply" if report.apply else "dry-run"
+    print(f"scan {mode}  {report.repository}  state={report.state_mode} ({report.state_source})")
+    if report.state_source == "not-opened":
+        print(
+            "  ledger state  not read: a dry run creates no local ledger; every stream is "
+            "planned from scratch (run --apply to establish cursors)"
+        )
+    for upstream in report.upstreams:
+        head = upstream.head_sha or "-"
+        print(f"  {upstream.upstream_id}  {upstream.repository}  ref={upstream.ref} ({upstream.ref_kind})")
+        print(f"    head              {head}")
+        for stream in upstream.streams:
+            counts = (
+                f"created={len(stream.created)} adopted={len(stream.adopted)} "
+                f"skipped={len(stream.skipped)} blocked={len(stream.blocked)}"
+            )
+            before = stream.cursor_before.to_dict() if stream.cursor_before else None
+            after = stream.cursor_after.to_dict() if stream.cursor_after else None
+            print(
+                f"    {stream.stream:<9} {stream.status:<14} anomaly={stream.anomaly or '-':<14} "
+                f"{counts}  cursor={_cursor_text(before)} -> {_cursor_text(after)}"
+            )
+            for item in stream.blocked:
+                reason = "blocked" if item.task_id is None else f"{item.task_id} ({item.reason})"
+                print(f"      blocked: {reason}")
+            if stream.detail:
+                print(f"      {stream.detail}")
+            if stream.next_action:
+                print(f"      next: {stream.next_action}")
+        if upstream.detail and not any(stream.detail == upstream.detail for stream in upstream.streams):
+            print(f"    {upstream.detail}")
+        if upstream.next_action and not any(stream.next_action for stream in upstream.streams):
+            print(f"    next: {upstream.next_action}")
+    summary = report.as_dict()["summary"]
+    print(
+        f"  result: {summary['planned']} planned, {summary['created']} created, "
+        f"{summary['adopted']} adopted, {summary['blocked']} blocked, "
+        f"{summary['refused']} refused  (exit {report.exit_code})"
+    )
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     # Validate the configuration first: a broken configuration is a usage/config
-    # error (exit 2) and must not be masked by the "write path not built yet"
-    # refusal below.  Loading is read-only, so this is safe before the refusal.
+    # error (exit 2) and must be reported before any policy gate or network read.
     config = load_config(args.config)
-    if args.apply:
-        raise PolicyError(
-            "scan --apply is not available in this milestone",
-            detail=(
-                "the write path (GitHub reads, ledger, issue creation) lands in later tasks; "
-                "run `scan --dry-run` for the local preflight"
-            ),
-        )
+    baselines = _parse_baselines(getattr(args, "baseline", None))
+    report = run_scan(
+        config,
+        apply=args.apply,
+        baselines=baselines,
+        pin_head=args.pin_head,
+        state_path=args.state,
+    )
     if args.json:
-        _print_json(
-            {
-                "ok": True,
-                "command": "scan",
-                "mode": "dry-run",
-                "preflight_only": True,
-                "recorded": 0,
-                "ledger": _NOT_IN_THIS_MILESTONE,
-                "config": config.as_dict(),
-                "upstreams": [upstream.as_dict() for upstream in config.upstreams],
-            }
-        )
+        _print_json(report.as_dict())
     else:
-        print(
-            "scan preflight (dry-run): local configuration only; "
-            "no network or write path is implemented in this milestone"
-        )
-        _print_config_summary(config)
-        for upstream in config.upstreams:
-            print(f"  would scan {upstream.id}: {upstream.repository} at {upstream.ref}")
-        print("scan preflight complete: nothing recorded")
-    return EXIT_OK
+        _print_scan_report(report)
+    return report.exit_code
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -342,8 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan_parser = sub.add_parser(
         "scan",
         help=(
-            "validate the configuration and report the scan plan; only --dry-run is available "
-            "in this milestone (--apply is not yet available)"
+            "scan upstreams and turn new commits, releases and advisories into contract "
+            "issues (--dry-run plans with read-only calls; --apply writes)"
         ),
     )
     _add_config_argument(scan_parser)
@@ -351,14 +412,38 @@ def build_parser() -> argparse.ArgumentParser:
     scan_mode.add_argument(
         "--dry-run",
         action="store_true",
-        help="validate and report the plan with no network calls and no writes",
+        help=(
+            "perform the real read-only API calls and print the plan; no issue, cursor, "
+            "state document or file is written"
+        ),
     )
     scan_mode.add_argument(
         "--apply",
         action="store_true",
-        help="write issues and ledger state (not yet available in this milestone; exits 7)",
+        help="create issues and advance the ledger through the ordered scan protocol",
     )
     scan_parser.add_argument("--json", action="store_true", help="machine readable output")
+    scan_parser.add_argument(
+        "--baseline",
+        action="append",
+        default=None,
+        metavar="ID=SHA",
+        help=(
+            "explicit baseline for the upstream id (repeatable); on a stream that already has "
+            "a cursor this is an explicit re-baseline and never creates tasks for the skipped history"
+        ),
+    )
+    scan_parser.add_argument(
+        "--pin-head",
+        action="store_true",
+        help="pin the current head (commits) / newest release (releases) as the baseline",
+    )
+    scan_parser.add_argument(
+        "--state",
+        default=None,
+        metavar="PATH",
+        help="override the local ledger path (state_mode = local)",
+    )
     scan_parser.set_defaults(func=cmd_scan)
 
     status_parser = sub.add_parser(
