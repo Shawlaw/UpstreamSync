@@ -107,6 +107,7 @@ from .records import (
     WriterLease,
     accepts_digest,
     digest_text,
+    intent_evidence_problem,
     parse_timestamp,
     payload_digest,
     repo_scope,
@@ -1009,12 +1010,17 @@ class ScanDriver:
         try:
             claim = self._ledger.mark_intent_creating(event.task_id, fence=self._fence)
         except StaleFenceError as exc:
-            # Our lease was taken over: somebody else owns this repository now.  Do not POST.
-            snapshot = self.lookup(event, attempts=1)
-            if snapshot is not None:
-                self._ledger.mark_intent_created(event.task_id, snapshot.number, snapshot.url)
-                return snapshot
-            raise self._block(event, "claim-conflict", str(exc)) from exc
+            # Our lease was taken over: somebody else owns this repository now, and this writer
+            # must leave the ledger *untouched*.  Not a POST, and not a BLOCK either: a spurious
+            # durable block would force an operator to clean up after a writer that simply lost a
+            # race (U05R6-F3), while the new owner is still making progress.
+            raise StaleFenceError(
+                "this writer no longer owns the repository; leaving the ledger untouched",
+                detail=(
+                    f"{event.task_id}: {exc} — the new owner will finish or block the event; "
+                    "re-run the scan as the current owner"
+                ),
+            ) from exc
         if not claim.applied:
             # Somebody else's claim (or our own earlier one): a POST may already exist.
             snapshot = self.lookup(event, attempts=self._lookup_attempts)
@@ -1054,6 +1060,25 @@ class ScanDriver:
         )
 
     # -- step 5: verify --------------------------------------------------
+    def _require_evidence(self, event: PlannedEvent, intent: Intent) -> Intent:
+        """Refuse to act on an intent whose state is not backed by evidence.
+
+        ``created``/``verified`` imply an issue exists (and a verified body was read back); a
+        record that claims the state without the evidence is a fabricated state and trusting it
+        would mark the event handled with no issue in existence (U05R6-F1).  This is the driver
+        half of the guard: the store also refuses such a row/document on load, and both halves
+        are tested, because a state can also become inconsistent between two writes.
+        """
+        problem = intent_evidence_problem(intent)
+        if problem is None:
+            return intent
+        raise BlockedError(
+            "the intent's state is not backed by evidence; refusing to act on it",
+            task_id=event.task_id,
+            reason="issue-number-unknown",
+            detail=f"{event.event_id}: {problem}",
+        )
+
     def verify(self, event: PlannedEvent, snapshot: IssueSnapshot | None = None) -> Intent:
         """Prove the issue body carries the exact task id, with bounded read-back retries.
 
@@ -1061,7 +1086,7 @@ class ScanDriver:
         read is retried ``verify_attempts`` times.  When it still cannot be proved, the intent
         is abandoned (durable BLOCKED) — never re-created, never cursor-advanced.
         """
-        intent = self._require_intent(event)
+        intent = self._require_evidence(event, self._require_intent(event))
         if intent.state == "verified":
             # Already proven by an earlier run, and a verification never expires by itself:
             # re-reading would only give a lagging replica a chance to raise.  A body edited
@@ -1286,7 +1311,7 @@ class ScanDriver:
         recorded: list[str] = []
         for event in plan.events:
             self._keep_leases(lease)
-            intent = self.intent(event)
+            intent = self._require_evidence(event, self.intent(event))
             if intent.state == "verified":
                 # Recovered after a crash between verify and commit_cursor: the proof is
                 # already durable, so only the remaining steps are replayed.
@@ -1376,6 +1401,7 @@ class ScanDriver:
                 )
             return False, snapshot
         if intent.state == "verified":
+            self._require_evidence(event, intent)
             snapshot = self._read_known_issue(event, intent)
             if snapshot is None:
                 return False, IssueSnapshot(number=intent.issue_number or 0, body="")
@@ -1429,6 +1455,16 @@ class ScanDriver:
         ``reason`` is a closed machine code (published); ``detail`` is the human sentence and
         stays in the local store / the exception.
         """
+        current = self._ledger.get_intent(event.task_id)
+        if current is not None and current.state == "abandoned":
+            # The first block wins and there is nothing to write: report the recorded reason as a
+            # state failure (exit 6), not as a contract error about this call's arguments.
+            return BlockedError(
+                "scan event is BLOCKED; the recorded block stands",
+                task_id=event.task_id,
+                reason=current.reason or reason,
+                detail=f"{event.event_id}: {current.reason or reason}",
+            )
         try:
             abandoned = self._ledger.abandon_intent(event.task_id, reason, detail=detail)
         except IntentStateError:

@@ -801,6 +801,20 @@ class _Tracker:
         return IssueSnapshot(number=number, body=issue["body"], state="open", url=issue["url"])
 
 
+def _scan(ledger: Any, tracker: Any, *, owner: str) -> ScanDriver:
+    """A ScanDriver with no real waiting, like the other tests in this file."""
+    return ScanDriver(
+        ledger,
+        tracker,
+        owner=owner,
+        retry_delay=0.0,
+        verify_attempts=2,
+        lookup_attempts=2,
+        sleep=lambda _delay: None,
+        rand=lambda: 1.0,
+    )
+
+
 _EVENTS = (
     EventPlan(event_id="commit-range:range", task_id=TASK, payload={"title": "one"}, cursor_sha=SHA_1),
 )
@@ -988,7 +1002,7 @@ def test_u05_local_evidence_is_shaped_never_free_text(tmp_path: Path) -> None:
                 "issue_number": 7,
                 "issue_url": "https://github.com/Owner/Target/issues/7",
                 "pr_url": "https://github.com/Owner/Target/pull/8",
-                "references": ["https://github.com/Owner/Target/releases/tag/v1"],
+                "references": ["https://github.com/Owner/Target/pull/1"],
                 "verified_at": "2024-01-01T00:00:00.000000Z",
                 "recovered": True,
             },
@@ -1116,3 +1130,69 @@ def test_u05_local_legacy_content_change_without_origin_is_refused(tmp_path: Pat
         assert ledger.resolutions(TASK) == []
     finally:
         ledger.close()
+
+
+# --------------------------------------------------------------------------
+# U05 review round 6 — F1/F3 on the local backend
+# --------------------------------------------------------------------------
+def test_u05_local_poisoned_row_is_refused(tmp_path: Path) -> None:
+    """`verified` (or `created`) without an issue number is corruption, not data (U05R6-F1)."""
+    from upstream_sync.ledger import StoreCorruptionError
+
+    path = tmp_path / "state.sqlite"
+    ledger = _open(path)
+    _begin(ledger)
+    _verify(ledger)  # a sound verified row, then poison it the way the old build did
+    ledger.close()
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "UPDATE intents SET state = 'verified', issue_number = NULL, verified_at = NULL, "
+            "body_digest = NULL WHERE task_id = ?",
+            (TASK,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    ledger = _open(path)
+    try:
+        with pytest.raises(StoreCorruptionError) as caught:
+            ledger.get_intent(TASK)
+        message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+        assert "not backed by evidence" in message
+        assert "Reconcile" in message
+    finally:
+        ledger.close()
+
+
+def test_u05_local_stale_writer_leaves_the_ledger_untouched(tmp_path: Path) -> None:
+    """U05R6-F3: a writer whose lease was taken over must not write (no abandon, no mark)."""
+    from upstream_sync.ledger import StaleFenceError
+
+    clock = FakeClock()
+    ledger = _open(tmp_path / "state.sqlite", clock=clock)
+    tracker = _Tracker()
+    driver = _scan(ledger, tracker, owner="runner-a")
+    event = driver.plan(REPO, REF, STREAM, _EVENTS).events[0]
+    driver.intent(event)
+
+    lease_a = ledger.acquire_writer("repo:owner/upstream", "runner-a", lease_seconds=60)
+    driver._fence = LeaseFence.of(lease_a.lease)
+    clock.advance(120)  # A freezes past its TTL; B takes the repository over.
+    taken = ledger.acquire_writer("repo:owner/upstream", "runner-b", lease_seconds=60)
+    assert taken.took_over is True
+    revision = ledger.revision
+
+    with pytest.raises(StaleFenceError):
+        driver.create(event)
+    assert tracker.create_calls == 0
+    assert ledger.revision == revision, "a stale writer must not write"
+    intent = ledger.get_intent(TASK)
+    assert intent is not None and intent.state == "pending", "no spurious durable block"
+    # The legitimate owner still finishes the event (after handing its own lease back).
+    taken.release()
+    outcome = _scan(ledger, tracker, owner="runner-b").run(REPO, REF, STREAM, _EVENTS)
+    assert outcome.created == (TASK,)
+    assert tracker.create_calls == 1
+    lease_a.release()
+    ledger.close()

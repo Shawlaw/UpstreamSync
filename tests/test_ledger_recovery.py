@@ -1942,3 +1942,127 @@ def test_u05_legacy_content_change_without_origin_is_refused(workspace: Any, bac
     assert ledger.get_cursor("Owner/Upstream", REF, "releases") is None
     assert ledger.find_task(TASK) is None
     assert ledger.get_intent(TASK).state == "abandoned"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 6 — F1: every trusted-state site checks the evidence
+# --------------------------------------------------------------------------
+class _PoisonedLedger:
+    """Delegates to a real ledger but reports one intent as `verified` with no issue number."""
+
+    def __init__(self, inner: Any, poisoned: Intent) -> None:
+        self._inner = inner
+        self._poisoned = poisoned
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def get_intent(self, task_id: str) -> Intent | None:
+        return self._poisoned if task_id == self._poisoned.task_id else self._inner.get_intent(task_id)
+
+    def begin_intent(self, *args: Any, **kwargs: Any) -> Intent:
+        self._inner.begin_intent(*args, **kwargs)
+        return self._poisoned
+
+
+def _poisoned_intent(payload: Any) -> Intent:
+    return Intent(
+        task_id=TASK,
+        event_id="commit-range:range",
+        repo=REPO,
+        ref=REF,
+        stream=STREAM,
+        payload_digest=digest_value(payload),
+        payload=None,
+        position=1,
+        state="verified",
+        attempts=1,
+        created_at=UTC,
+        updated_at=UTC,
+        expires_at=None,
+        issue_number=None,
+        issue_url=None,
+        verified_at=UTC,
+        body_digest="b" * 64,
+        reason=None,
+        reason_detail=None,
+        claimed_by=None,
+        blocked_from_state=None,
+        observed_digest=None,
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_evidence_less_intent_is_never_trusted(workspace: Any, backend: str) -> None:
+    """U05R6-F1: `_execute`, `verify()` and the cursor confirmation all refuse a phantom state."""
+    from upstream_sync.ledger.records import decide_cursor_advance
+
+    space = workspace(backend)
+    tracker = FakeBackend()
+    real = space.open()
+    driver = _driver(real, tracker)
+    event = driver.plan(REPO, REF, STREAM, EVENTS).events[0]
+    healed = _PoisonedLedger(real, _poisoned_intent({"title": "one"}))
+
+    # (a) verify() must not "remember" a verified state it cannot back with an issue.
+    with pytest.raises(BlockedError) as caught:
+        _driver(healed, tracker).verify(event)
+    assert caught.value.reason == "issue-number-unknown"
+    assert tracker.create_calls == 0
+
+    # (b) run()'s verified shortcut must not replay the phantom event either.
+    with pytest.raises(BlockedError):
+        _driver(healed, tracker).run(REPO, REF, STREAM, EVENTS)
+    assert tracker.create_calls == 0
+    assert real.get_cursor(REPO, REF, STREAM) is None
+    assert real.find_task(TASK) is None
+
+    # (c) a cursor is never confirmed by such an intent.
+    cursor = Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1)
+    with pytest.raises(StateError):
+        decide_cursor_advance(None, cursor, via_intent=_poisoned_intent({"title": "one"}))
+    assert real.get_cursor(REPO, REF, STREAM) is None
+
+
+# --------------------------------------------------------------------------
+# U05 review round 6 — F2: the step API reports BLOCKED as BLOCKED (exit 6)
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_step_api_create_on_a_blocked_intent_raises_blocked(workspace: Any, backend: str) -> None:
+    space = workspace(backend)
+    tracker = FakeBackend()
+    ledger = space.open()
+    tracker.create_calls = 0
+    _book_content_change(ledger, _driver(ledger, tracker), tracker, "verified")
+    planned = _driver(space.open(), tracker).plan("Owner/Upstream", REF, "releases", (_changed(),))
+    assert [item.task_id for item in planned.events] == [TASK]
+
+    with pytest.raises(BlockedError) as caught:
+        _driver(space.open(), tracker).create(planned.events[0])
+    assert caught.value.reason == "content-changed"
+    assert tracker.create_calls == 0
+    blocked = space.open().get_intent(TASK)
+    assert blocked.state == "abandoned"
+    assert blocked.reason == "content-changed"
+
+
+def test_u05_decide_abandon_is_a_noop_for_an_already_blocked_intent() -> None:
+    """The policy layer of U05R6-F2: re-blocking a blocked intent is a no-op, not an error."""
+    from upstream_sync.ledger.records import decide_abandon
+
+    blocked = replace(
+        _poisoned_intent({"title": "one"}),
+        state="abandoned",
+        reason="content-changed",
+        issue_number=1,
+        verified_at=UTC,
+        body_digest="b" * 64,
+        observed_digest=digest_value({"title": "EDITED"}),
+        blocked_from_state="verified",
+    )
+    assert decide_abandon(blocked, reason="content-changed") == "noop"
+    assert decide_abandon(blocked, reason="create-failed") == "noop"
+    # A non-blocked intent still validates the digest it is asked to record.
+    pending = replace(blocked, state="pending")
+    with pytest.raises(ContractError):
+        decide_abandon(pending, reason="content-changed")

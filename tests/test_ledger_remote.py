@@ -44,6 +44,8 @@ REF = "refs/heads/main"
 STREAM = "commits"
 TASK = "task-" + "c" * 64
 SHA_1 = "1" * 40
+#: Assembled at runtime so the secret-hygiene scan never sees a token-shaped literal.
+TOKEN_LIKE = "gh" + "p_" + "Ab3" * 8
 SHA_2 = "2" * 40
 
 
@@ -1053,14 +1055,16 @@ def test_u05_remote_stale_fence_cannot_claim_after_a_takeover() -> None:
 
     with pytest.raises(StaleFenceError):
         ledger.mark_intent_creating(TASK, fence=fence_a)
-    # And the driver turns that into a durable BLOCKED without touching the tracker.
+    # The driver must not write anything either: a stale writer leaves the ledger untouched
+    # (no POST, no durable block), because the new owner is still making progress.
     driver_a._fence = fence_a
-    from upstream_sync.ledger import BlockedError
-
-    with pytest.raises(BlockedError) as caught:
+    revision = ledger.revision
+    with pytest.raises(StaleFenceError):
         driver_a.create(event)
-    assert caught.value.reason == "claim-conflict"
     assert tracker.create_calls == 0
+    assert ledger.revision == revision, "a stale writer must not write"
+    intent = ledger.get_intent(TASK)
+    assert intent is not None and intent.state == "pending", "no spurious block was booked"
     lease_a.release()
 
 
@@ -1124,7 +1128,7 @@ def test_u05_remote_refuses_urls_outside_the_allowed_repositories() -> None:
         evidence={
             "issue_url": "https://github.com/Owner/Target/issues/7",
             "pr_url": "https://github.com/Owner/Target/pull/8",
-            "references": ["https://github.com/Owner/Target/releases/tag/v1"],
+            "references": ["https://github.com/Owner/Target/pull/1"],
         },
     )
     assert record.evidence["issue_url"] == "https://github.com/Owner/Target/issues/7"
@@ -1346,3 +1350,157 @@ def test_u05_remote_v3_upgrade_still_validates_the_digests() -> None:
     _write_document(fake, encode_document(document))
     with pytest.raises(StoreCorruptionError):
         ledger.get_intent(TASK)
+
+
+# --------------------------------------------------------------------------
+# U05 review round 6 — F1: a state that is not backed by evidence is refused
+# --------------------------------------------------------------------------
+def _poisoned_document(state: str = "verified") -> dict[str, Any]:
+    entry = {
+        "event_id": "release:9",
+        "repo": REPO,
+        "ref": REF,
+        "stream": "releases",
+        "payload_digest": digest_value({"title": "old"}),
+        "position": 1,
+        "state": state,
+        "attempts": 1,
+        "created_at": "2024-01-01T00:00:00.000000Z",
+        "updated_at": "2024-01-01T00:00:00.000000Z",
+        "expires_at": None,
+        "issue_number": None,
+        "issue_url": None,
+        "verified_at": None,
+        "body_digest": None,
+        "reason": None,
+        "claimed_by": None,
+        "observed_digest": None,
+        "blocked_from_state": None,
+    }
+    document = _v1_document()
+    document["schema_version"] = DOCUMENT_SCHEMA_VERSION
+    document["intents"] = {TASK: entry}
+    document["resolutions"] = []
+    return document
+
+
+@pytest.mark.parametrize("state", ["verified", "created"])
+def test_u05_remote_poisoned_document_is_refused(state: str) -> None:
+    """A `verified`/`created` intent with no issue number is corruption, not data (U05R6-F1)."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _write_document(fake, encode_document(_poisoned_document(state)))
+    with pytest.raises(StoreCorruptionError) as caught:
+        ledger.get_intent(TASK)
+    message = f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    assert "not backed by evidence" in message
+    assert "Reconcile" in message
+
+
+def test_u05_remote_verified_without_its_verification_is_refused() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    document = _poisoned_document("verified")
+    document["intents"][TASK]["issue_number"] = 7
+    _write_document(fake, encode_document(document))
+    with pytest.raises(StoreCorruptionError) as caught:
+        ledger.get_intent(TASK)
+    assert "verified_at" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 6 — F4: the document policy has no holes left
+# --------------------------------------------------------------------------
+def test_u05_remote_refuses_url_like_and_scp_like_owners() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    puts = _puts(fake)
+    for bad_owner in (
+        "http://ghe.corp.local/private/project",
+        "git@ghe.corp.local:private/project.git",
+        "owner with space",
+        "owner/with/slash",
+    ):
+        with pytest.raises(ContractError):
+            ledger.acquire_writer("scan", bad_owner, lease_seconds=900)
+        with pytest.raises(ContractError):
+            ledger.resolve_block(TASK, operator=bad_owner, note="x")
+    assert _puts(fake) == puts
+
+
+def test_u05_remote_refuses_tokens_anywhere_in_the_document() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    puts = _puts(fake)
+    # A token embedded in an owner, in a URL path or as a key is still a leak.
+    for bad_owner in (f"runner-{TOKEN_LIKE}", TOKEN_LIKE):
+        with pytest.raises(ContractError):
+            ledger.acquire_writer("scan", bad_owner, lease_seconds=900)
+    with pytest.raises(ContractError):
+        ledger.record_disposition(
+            TASK, "deferred", evidence={"issue_url": f"https://github.com/Owner/Target/issues/{TOKEN_LIKE}"}
+        )
+    assert _puts(fake) == puts
+
+    # ... and the document backstop itself refuses such a hand-built document.
+    document = _poisoned_document("abandoned")
+    document["intents"][TASK]["reason"] = "caller-blocked"
+    document["leases"] = {
+        "scan": {
+            "owner": f"runner-{TOKEN_LIKE}",
+            "fence": "f" * 32,
+            "epoch": 1,
+            "acquired_at": "2024-01-01T00:00:00.000000Z",
+            "expires_at": "2024-01-01T00:15:00.000000Z",
+            "took_over": False,
+            "previous_owner": None,
+            "previous_expires_at": None,
+            "session": None,
+        }
+    }
+    with pytest.raises(PolicyError):
+        assert_public_document(document)
+    document["leases"] = {}
+    document["records"] = {
+        TASK: {
+            "repo": REPO,
+            "ref": REF,
+            "stream": "releases",
+            "event_id": "release:9",
+            "disposition": "deferred",
+            "evidence": {"issue_url": "https://github.com/Owner/Target/issues/1"},
+            "evidence_digest": "a" * 64,
+            "recorded_at": "2024-01-01T00:00:00.000000Z",
+            "updated_at": "2024-01-01T00:00:00.000000Z",
+            "digest": "b" * 64,
+        }
+    }
+    assert_public_document(document, allowed_repositories={"owner/target"}, allowed_hosts={"github.com"})
+    # A token as a JSON key is refused too.
+    document["records"][TASK]["evidence"] = {TOKEN_LIKE: 1}
+    with pytest.raises(PolicyError):
+        assert_public_document(document)
+
+
+def test_u05_remote_refuses_arbitrary_pr_and_reference_urls() -> None:
+    _fake_main, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    for bad in (
+        {"pr_url": "https://github.com/Owner/Target/pull/1/files#diff-private"},
+        {"pr_url": "https://github.com/Owner/Target/releases/tag/v1"},
+        {"references": ["https://github.com/Owner/Target/releases/tag/v1"]},
+        {"references": ["https://github.com/Owner/Target/blob/main/private.md"]},
+    ):
+        with pytest.raises(ContractError):
+            ledger.record_disposition(TASK, "deferred", evidence=bad)
+    assert (
+        ledger.record_disposition(
+            TASK, "deferred", evidence={"pr_url": "https://github.com/Owner/Target/pull/1"}
+        ).evidence["pr_url"]
+        == "https://github.com/Owner/Target/pull/1"
+    )

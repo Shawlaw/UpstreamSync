@@ -93,6 +93,7 @@ from .records import (
     decide_mark_verified,
     decide_record,
     digest_value,
+    intent_evidence_problem,
     new_lease_token,
     record_digest,
     utc_now,
@@ -676,7 +677,7 @@ class LocalLedger(Ledger):
                     "stored intent payload does not match its digest",
                     detail=str(row["task_id"]),
                 )
-        return Intent(
+        intent = Intent(
             task_id=str(row["task_id"]),
             event_id=str(row["event_id"]),
             repo=str(row["repo"]),
@@ -700,6 +701,21 @@ class LocalLedger(Ledger):
             observed_digest=row["observed_digest"],
             blocked_from_state=row["blocked_from_state"],
         )
+        problem = intent_evidence_problem(intent)
+        if problem is not None:
+            # A state without its evidence is a fabricated state; refuse the row (U05R6-F1).
+            raise StoreCorruptionError(
+                "intent state is not backed by evidence",
+                detail=f"{intent.task_id}: {problem}",
+            )
+        if intent.claimed_by is not None:
+            try:
+                validate_owner(intent.claimed_by)
+            except ContractError as exc:
+                raise StoreCorruptionError(
+                    "intent records an invalid claiming owner", detail=intent.task_id
+                ) from exc
+        return intent
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> Record:
@@ -735,6 +751,16 @@ class LocalLedger(Ledger):
 
     @staticmethod
     def _row_to_lease(row: sqlite3.Row) -> WriterLease:
+        for column in ("owner", "previous_owner"):
+            value = row[column]
+            if value is None:
+                continue
+            try:
+                validate_owner(str(value))
+            except ContractError as exc:
+                raise StoreCorruptionError(
+                    "lease records an invalid owner", detail=str(row["scope"])
+                ) from exc
         return WriterLease(
             scope=str(row["scope"]),
             owner=str(row["owner"]),

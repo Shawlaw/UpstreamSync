@@ -118,6 +118,7 @@ from .records import (
     decide_mark_verified,
     decide_record,
     digest_value,
+    intent_evidence_problem,
     new_lease_token,
     record_digest,
     utc_now,
@@ -518,6 +519,21 @@ class RemoteLedger(Ledger):
         for key, entry in document["intents"].items():
             if not isinstance(entry, dict) or set(entry) != _INTENT_FIELDS:
                 raise StoreCorruptionError("malformed intent entry", detail=str(key))
+            intent = self._intent_from_entry(str(key), entry)
+            problem = intent_evidence_problem(intent)
+            if problem is not None:
+                # A fabricated state must never be trusted: it would mark an event handled with
+                # no issue in existence (U05R6-F1).
+                raise StoreCorruptionError(
+                    "intent state is not backed by evidence", detail=f"{key}: {problem}"
+                )
+            if intent.claimed_by is not None:
+                try:
+                    validate_owner(intent.claimed_by)
+                except ContractError as exc:
+                    raise StoreCorruptionError(
+                        "intent records an invalid claiming owner", detail=str(key)
+                    ) from exc
             # The digests are the identity: a malformed one is corruption, not data.
             for field in ("payload_digest", "body_digest", "observed_digest"):
                 if entry[field] is None:
@@ -538,7 +554,24 @@ class RemoteLedger(Ledger):
         for key, entry in document["leases"].items():
             if not isinstance(entry, dict) or set(entry) != _LEASE_FIELDS:
                 raise StoreCorruptionError("malformed lease entry", detail=str(key))
-            self._lease_from_entry(str(key), entry)
+            lease = self._lease_from_entry(str(key), entry)
+            for field in ("owner", "previous_owner"):
+                value = getattr(lease, field)
+                if value is None:
+                    continue
+                try:
+                    validate_owner(value)
+                except ContractError as exc:
+                    raise StoreCorruptionError("lease records an invalid owner", detail=str(key)) from exc
+        for entry in document.get("resolutions", []):
+            if not isinstance(entry, dict):
+                continue
+            try:
+                validate_owner(entry.get("operator"))
+            except ContractError as exc:
+                raise StoreCorruptionError(
+                    "resolution records an invalid operator", detail=str(entry.get("task_id"))
+                ) from exc
 
     def _encode(self, document: Mapping[str, Any]) -> str:
         """Validate and deterministically encode the document as base64 for the contents API."""

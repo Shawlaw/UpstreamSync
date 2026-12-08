@@ -132,9 +132,9 @@ EVIDENCE_KINDS: dict[str, str] = {
     "issue_number": "count",
     "issue_url": "issue_url",
     "pr_number": "count",
-    "pr_url": "https_url",
+    "pr_url": "pr_url",
     "recovered": "bool",
-    "references": "https_urls",
+    "references": "pr_urls",
     "verified_at": "timestamp",
 }
 #: The closed key set of the evidence vocabulary (kept as a frozenset for callers/reports).
@@ -171,10 +171,13 @@ _REF_RE = re.compile(r"^refs/(?:heads|tags)/[A-Za-z0-9._/-]+$")
 #: only enforces "a safe opaque key" here instead of duplicating the id rule.
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
+#: A lease owner / resolution operator is an executor identity: no URL, no ``@``, no path.
+_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _FENCE_RE = re.compile(r"^[0-9a-f]{32}$")
 _ISSUE_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$")
+#: A pull-request URL is the same shape with ``pull``: no arbitrary path text may be published.
+_PR_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pull|issues)/[0-9]+$")
 #: ``https://<host>/<owner>/<repo>/...`` — used to confine URL evidence to allowed repositories.
 _REPO_URL_PARTS_RE = re.compile(r"^https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#].*)?$")
 #: Canonical event ids (PROTOCOL.md §幂等键, mirrored from ``taskgen``/``contracts``; the ledger
@@ -408,9 +411,21 @@ def validate_task_id(task_id: str) -> str:
 
 
 def validate_owner(owner: str) -> str:
-    """Validate a lease owner string (executor identity, never a credential)."""
+    """Validate a lease owner / resolution operator string (an executor identity).
+
+    Deliberately narrow: ``[A-Za-z0-9._-]``, starting with an alphanumeric, at most 64
+    characters.  An owner is never a URL (``http://ghe.corp.local/private/project``), never an
+    scp-style remote (``git@ghe.corp.local:private/project.git``) and never a token — those are
+    the shapes that leaked private material into the public document (U05R6-F4), so they are
+    refused at the boundary rather than filtered later.
+    """
     if not isinstance(owner, str) or _OWNER_RE.fullmatch(owner) is None:
-        raise ContractError("lease owner must be 1-192 characters of [A-Za-z0-9._:@/-]", detail=repr(owner))
+        raise ContractError(
+            "lease owner must be 1-64 characters of [A-Za-z0-9._-], starting with an alphanumeric",
+            detail="a URL, an scp-style remote or a token is never an owner",
+        )
+    if looks_like_token(owner):
+        raise ContractError("lease owner looks like a credential", detail="owners are identities")
     return owner
 
 
@@ -590,6 +605,8 @@ def _validate_evidence_value(key: str, kind: str, value: Any) -> Any:
         return value
     if kind == "issue_url":
         return validate_issue_url(value)
+    if kind == "pr_url":
+        return validate_pr_url(value)
     if kind == "https_url":
         if not isinstance(value, str) or _HTTPS_URL_RE.fullmatch(value) is None:
             raise ContractError(f"evidence {key} must be an https URL", detail=repr(value)[:80])
@@ -598,13 +615,23 @@ def _validate_evidence_value(key: str, kind: str, value: Any) -> Any:
         if not isinstance(value, str):
             raise ContractError(f"evidence {key} must be an ISO-8601 string", detail=repr(value))
         return validate_timestamp(value, key)
-    if kind == "https_urls":
+    if kind == "pr_urls":
         if isinstance(value, str) or not isinstance(value, (list, tuple)):
             raise ContractError(f"evidence {key} must be a list of https URLs")
         if len(value) > 16:
             raise ContractError(f"evidence {key} may hold at most 16 entries")
-        return [_validate_evidence_value(key, "https_url", item) for item in value]
+        return [_validate_evidence_value(key, "pr_url", item) for item in value]
     raise ContractError(f"unknown evidence shape {kind!r}", detail=key)
+
+
+def validate_pr_url(url: str) -> str:
+    """Validate an issue/pull-request URL: no arbitrary path text may be published."""
+    if not isinstance(url, str) or _PR_URL_RE.fullmatch(url) is None:
+        raise ContractError(
+            "a pull-request URL must look like https://<host>/<owner>/<repo>/(pull|issues)/<number>",
+            detail=repr(url)[:80],
+        )
+    return url
 
 
 def _require_full_sha(key: str, value: Any) -> str:
@@ -1102,6 +1129,33 @@ def decide_intent_transition(
     return "apply"
 
 
+def intent_evidence_problem(intent: Intent) -> str | None:
+    """Why a stored intent's state is *not* backed by evidence, or ``None`` if it is.
+
+    ``created`` means "an issue exists" and ``verified`` means "an issue exists and its body was
+    read back", so both require an issue number (and ``verified`` additionally a verification
+    timestamp and the body digest).  A state without its evidence is a fabricated state: trusting
+    it marks an event handled with no issue in existence (U05R6-F1).  The returned sentence names
+    the repair path, because this is a *state* problem, not a caller error.
+    """
+    repair = (
+        "Reconcile the task id against the issue tracker (create the issue and record it) or "
+        "delete the pre-release ledger state so the event is re-planned."
+    )
+    if intent.state in ("created", "verified") and intent.issue_number is None:
+        return (
+            f"the intent claims {intent.state!r} but records no issue number, so the state is not "
+            f"backed by evidence. {repair}"
+        )
+    if intent.state == "verified" and (intent.verified_at is None or intent.body_digest is None):
+        missing = "verified_at" if intent.verified_at is None else "body_digest"
+        return (
+            f"the intent claims 'verified' but records no {missing}, so the verification is not "
+            f"backed by evidence. {repair}"
+        )
+    return None
+
+
 def decide_abandon(
     existing: Intent, *, reason: str, observed_digest: str | None = None
 ) -> Literal["noop", "apply"]:
@@ -1117,6 +1171,11 @@ def decide_abandon(
     refused for any other reason.
     """
     validate_block_reason(reason)
+    # An intent that is already BLOCKED stays as it was: the first block wins, and a caller that
+    # re-encounters it (the step API on a blocked intent) must get BLOCKED, not a contract error
+    # about a digest the original block already recorded.
+    if existing.state == "abandoned":
+        return "noop"
     if observed_digest is not None:
         if reason != CONTENT_CHANGED_REASON:
             raise ContractError(
@@ -1129,8 +1188,6 @@ def decide_abandon(
             "a content-changed block must record the observed payload digest",
             detail=f"{existing.task_id}: the acknowledgement compares against it",
         )
-    if existing.state == "abandoned":
-        return "noop"
     if existing.state == "verified" and reason != CONTENT_CHANGED_REASON:
         raise IntentStateError(
             "a verified intent can only be retired by a content change",
@@ -1370,6 +1427,12 @@ def decide_cursor_advance(
                 "a cursor may only be confirmed by a verified intent",
                 detail=f"{via_intent.task_id} is {via_intent.state}",
             )
+        problem = intent_evidence_problem(via_intent)
+        if problem is not None:
+            raise IntentStateError(
+                "refusing to confirm a cursor with an intent that is not backed by evidence",
+                detail=f"{via_intent.task_id}: {problem}",
+            )
         if (via_intent.repo, via_intent.ref, via_intent.stream) != (new.repo, new.ref, new.stream):
             raise ContractError(
                 "the confirming intent belongs to a different stream",
@@ -1524,18 +1587,38 @@ def url_repository(value: str) -> str | None:
     return None if parts is None else f"{parts[1]}/{parts[2]}"
 
 
-def looks_like_credential(value: str) -> bool:
-    """Whether a string looks like a credential (prefix + high-entropy tail)."""
+def _token_tail_run(value: str, start: int) -> int:
+    """Length of the alphanumeric/``_-`` run after ``start``."""
+    run = 0
+    for character in value[start:]:
+        if not (character.isalnum() or character in "_-"):
+            break
+        run += 1
+    return run
+
+
+#: How long an alphanumeric tail after a credential prefix has to be to count as a secret.
+MIN_TOKEN_TAIL = 16
+
+
+def looks_like_token(value: str) -> bool:
+    """Whether a string *contains* a credential anywhere (prefix + high-entropy tail).
+
+    The search is deliberately not anchored: a token embedded in a longer value (an owner such
+    as ``runner-<token>``, a URL path, a JSON key) is just as much a leak as one that starts the
+    string, and the public document is a leak surface regardless of position.
+    """
     if not isinstance(value, str):
         return False
     for prefix in _CREDENTIAL_PREFIXES:
-        if value.startswith(prefix) and len(value) >= len(prefix) + 16:
-            tail = value[len(prefix) :]
-            if all(character.isalnum() or character in "_-" for character in tail):
+        start = value.find(prefix)
+        while start != -1:
+            if _token_tail_run(value, start + len(prefix)) >= MIN_TOKEN_TAIL:
                 return True
+            start = value.find(prefix, start + 1)
     if "-----BEGIN " in value and "PRIVATE KEY" in value:
         return True
-    return value.lower().startswith("bearer ") and len(value) > 16
+    return "bearer " in value.casefold()
 
 
 def _walk_document(
@@ -1557,6 +1640,8 @@ def _walk_document(
                 findings.append(f"{path}: key contains control characters")
             if key.casefold() in FORBIDDEN_DOCUMENT_KEYS:
                 findings.append(f"{path}.{key}: forbidden key")
+            if looks_like_token(key):
+                findings.append(f"{path}.{key}: credential-shaped key")
             _walk_document(
                 item,
                 path=f"{path}.{key}",
@@ -1576,7 +1661,7 @@ def _walk_document(
             )
         return
     if isinstance(value, str):
-        if looks_like_credential(value):
+        if looks_like_token(value):
             findings.append(f"{path}: credential-shaped value")
         if len(value) > MAX_PUBLIC_STRING_LENGTH:
             findings.append(
