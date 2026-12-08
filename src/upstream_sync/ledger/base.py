@@ -114,6 +114,7 @@ from .records import (
     utc_now,
     validate_disposition,
     validate_event_id,
+    validate_lease_seconds,
     validate_mode,
     validate_owner,
     validate_ref,
@@ -1534,10 +1535,9 @@ def _positive_int(value: Any, label: str) -> int:
     return value
 
 
-def _positive_seconds(value: Any) -> int | float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise ContractError("lease_seconds must be a positive number", detail=repr(value))
-    return value
+def _positive_seconds(value: Any) -> float:
+    """Lease duration in seconds; the bounds live in :func:`validate_lease_seconds`."""
+    return validate_lease_seconds(value)
 
 
 __all__ = [

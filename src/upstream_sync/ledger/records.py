@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -123,6 +124,15 @@ MAX_PUBLIC_KEY_LENGTH = 512
 MAX_REASON_DETAIL = 1024
 #: Longest canonical ``event_id`` (mirrors ``taskgen.MAX_EVENT_ID_LENGTH``).
 MAX_EVENT_ID_LENGTH = 256
+#: Longest writer lease the ledger accepts, in seconds (one day).  A lease is a *liveness*
+#: signal, not a durable setting: anything longer cannot be distinguished from a dead writer,
+#: and values that are not finite numbers (``NaN``, ``inf``, ``1e308``) have no meaningful
+#: expiry at all, so they are refused instead of reaching the platform clock.
+MAX_LEASE_SECONDS = 86_400
+#: Largest integer the ledger stores (SQLite's signed 64-bit INTEGER).  Positions, issue
+#: numbers and attempt counters beyond it would raise a raw ``OverflowError`` from the driver
+#: instead of the documented contract error, so they are refused at the boundary.
+MAX_COUNT = 2**63 - 1
 
 #: Shape of every disposition-evidence key.  There is deliberately no free-text shape.
 EVIDENCE_KINDS: dict[str, str] = {
@@ -830,7 +840,43 @@ class Cursor:
 def _validate_position(position: int) -> int:
     if isinstance(position, bool) or not isinstance(position, int) or position < 0:
         raise ContractError("cursor position must be a non-negative integer", detail=repr(position))
+    if position > MAX_COUNT:
+        raise ContractError(f"cursor position must be at most {MAX_COUNT}", detail=repr(position))
     return position
+
+
+def validate_count(value: Any, *, label: str, minimum: int = 1) -> int:
+    """Validate a stored counter (position, issue number, attempt) against the store's range.
+
+    The range is the SQLite signed 64-bit INTEGER: a larger value would surface as a raw
+    ``OverflowError`` from the driver, which is outside the documented error taxonomy.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContractError(f"{label} must be an integer", detail=repr(value))
+    if value < minimum:
+        raise ContractError(f"{label} must be an integer >= {minimum}", detail=repr(value))
+    if value > MAX_COUNT:
+        raise ContractError(f"{label} must be at most {MAX_COUNT}", detail=repr(value))
+    return value
+
+
+def validate_lease_seconds(value: Any) -> float:
+    """Validate a lease duration: a finite number of seconds in ``(0, MAX_LEASE_SECONDS]``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError("lease_seconds must be a number", detail=repr(value))
+    if not math.isfinite(value):
+        raise ContractError(
+            "lease_seconds must be finite",
+            detail=f"{value!r} has no meaningful expiry; use seconds",
+        )
+    if not value > 0:
+        raise ContractError("lease_seconds must be a positive number", detail=repr(value))
+    if value > MAX_LEASE_SECONDS:
+        raise ContractError(
+            f"lease_seconds must be at most {MAX_LEASE_SECONDS} (one day)",
+            detail=repr(value),
+        )
+    return float(value)
 
 
 def cursor_digest(cursor: Cursor) -> str:
@@ -1295,12 +1341,8 @@ def decide_block_resolution(
             "there is no content change to accept",
             detail=f"{existing.task_id} is blocked for {existing.reason!r}",
         )
-    if evidence_issue is not None and (
-        isinstance(evidence_issue, bool) or not isinstance(evidence_issue, int) or evidence_issue < 1
-    ):
-        raise ContractError(
-            "resolution evidence must be a positive issue number", detail=repr(evidence_issue)
-        )
+    if evidence_issue is not None:
+        validate_count(evidence_issue, label="resolution evidence")
     if (
         evidence_issue is not None
         and existing.issue_number is not None
@@ -1333,6 +1375,7 @@ def decide_mark_created(
     """
     if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number < 1:
         raise ContractError("issue_number must be a positive integer", detail=repr(issue_number))
+    validate_count(issue_number, label="issue_number")
     validate_issue_url(issue_url)
     if existing.state in ("created", "verified"):
         if existing.issue_number is not None and existing.issue_number != issue_number:

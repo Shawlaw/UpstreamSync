@@ -123,11 +123,13 @@ from .records import (
     record_digest,
     utc_now,
     validate_block_reason,
+    validate_count,
     validate_digest,
     validate_disposition,
     validate_event_id,
     validate_evidence,
     validate_lease_fence,
+    validate_lease_seconds,
     validate_mode,
     validate_operator_note,
     validate_owner,
@@ -842,6 +844,7 @@ class RemoteLedger(Ledger):
         stream = validate_stream(stream)
         if not isinstance(cursor, Cursor):
             raise ContractError("cursor must be a Cursor", detail=type(cursor).__name__)
+        validate_count(cursor.position, label="cursor position", minimum=0)
         if (cursor.repo, cursor.ref, cursor.stream) != (repo, ref, stream):
             raise ContractError(
                 "cursor does not belong to the requested stream",
@@ -925,6 +928,8 @@ class RemoteLedger(Ledger):
         stream = validate_stream(stream)
         materialised = validate_payload(payload)
         computed = payload_digest_of(materialised)
+        if position is not None:
+            validate_count(position, label="position", minimum=0)
         if payload_digest is not None:
             validate_digest(payload_digest, label="payload_digest")
             if materialised is not None and payload_digest != computed:
@@ -981,8 +986,7 @@ class RemoteLedger(Ledger):
         fence: LeaseFence | None = None,
     ) -> Claim:
         task_id = validate_task_id(task_id)
-        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
-            raise ContractError("attempt must be a positive integer", detail=repr(attempt))
+        validate_count(attempt, label="attempt")
         validate_lease_fence(fence)
 
         def apply(document: dict[str, Any]) -> tuple[str, Any]:
@@ -1330,12 +1334,7 @@ class RemoteLedger(Ledger):
     ) -> WriterLeaseHandle:
         scope = validate_scope(scope)
         owner = validate_owner(owner)
-        if (
-            isinstance(lease_seconds, bool)
-            or not isinstance(lease_seconds, (int, float))
-            or lease_seconds <= 0
-        ):
-            raise ContractError("lease_seconds must be a positive number", detail=repr(lease_seconds))
+        lease_seconds = validate_lease_seconds(lease_seconds)
 
         def apply(document: dict[str, Any]) -> tuple[str, Any]:
             entry = document["leases"].get(scope)
@@ -1420,12 +1419,7 @@ class RemoteLedger(Ledger):
     ) -> WriterLease:
         if not isinstance(handle, WriterLeaseHandle):
             raise ContractError("renew_writer expects a WriterLeaseHandle")
-        if (
-            isinstance(lease_seconds, bool)
-            or not isinstance(lease_seconds, (int, float))
-            or lease_seconds <= 0
-        ):
-            raise ContractError("lease_seconds must be a positive number", detail=repr(lease_seconds))
+        lease_seconds = validate_lease_seconds(lease_seconds)
 
         def apply(document: dict[str, Any]) -> tuple[str, Any]:
             entry = document["leases"].get(handle.scope)

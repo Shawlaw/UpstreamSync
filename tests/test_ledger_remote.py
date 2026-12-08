@@ -1587,3 +1587,29 @@ def test_u05_remote_load_refuses_a_token_shaped_lease_owner(field: str) -> None:
     with pytest.raises(StoreCorruptionError) as caught:
         ledger.acquire_writer("scan", "runner-b", lease_seconds=60)
     assert "invalid owner" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+
+
+# --------------------------------------------------------------------------
+# U05 review round 8 — F1: the resolution operator is validated on load
+# --------------------------------------------------------------------------
+def test_u05_remote_load_refuses_a_poisoned_resolution_operator() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    ledger.mark_intent_creating(TASK)
+    ledger.mark_intent_created(TASK, 7, "https://github.com/Owner/Target/issues/7")
+    ledger.mark_intent_verified(TASK, "2024-01-01T00:00:00.000000Z", "c" * 64)
+    ledger.abandon_intent(TASK, "content-changed", observed_digest="e" * 64)
+    resolved = ledger.resolve_block(TASK, operator="ops-bot", note="reviewed", accept_content=True)
+    assert resolved.state == "verified"
+    document = _document(fake)
+    assert document["resolutions"][0]["operator"] == "ops-bot"
+    puts = _puts(fake)
+
+    # Poison the audit entry in the stored document (a hand edit / foreign document).
+    document["resolutions"][0]["operator"] = "http://ghe.corp.local/private/project"
+    _write_document(fake, encode_document(document))
+    with pytest.raises(StoreCorruptionError) as caught:
+        ledger.get_intent(TASK)
+    assert "invalid operator" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
+    assert _puts(fake) == puts, "a refused read must never republish the document"

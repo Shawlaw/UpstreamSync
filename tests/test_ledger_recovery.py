@@ -2075,3 +2075,107 @@ def test_u05_decide_abandon_is_a_noop_for_an_already_blocked_intent() -> None:
     pending = replace(blocked, state="pending")
     with pytest.raises(ContractError):
         decide_abandon(pending, reason="content-changed")
+
+
+# --------------------------------------------------------------------------
+# U05 review round 8 — F2: the unfenced put_cursor treats honest verified rows as fine
+# --------------------------------------------------------------------------
+_THREE_TASKS = ("task-" + "1" * 64, "task-" + "2" * 64, "task-" + "3" * 64)
+_THREE_SHAS = ("1" * 40, "2" * 40, "3" * 40)
+
+
+def _three_honest_events() -> tuple[EventPlan, ...]:
+    return tuple(
+        EventPlan(
+            event_id="commit-range:range",
+            task_id=task_id,
+            payload={"title": f"event {index}"},
+            cursor_sha=sha,
+        )
+        for index, (task_id, sha) in enumerate(zip(_THREE_TASKS, _THREE_SHAS, strict=True))
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_unfenced_put_cursor_ignores_honest_verified_rows(workspace: Any, backend: str) -> None:
+    """A verified row is not a blocker: the explicit re-baseline must be able to move past it."""
+    space = workspace(backend)
+    tracker = FakeBackend()
+    outcome = _driver(space.open(), tracker).run(REPO, REF, STREAM, _three_honest_events())
+    assert outcome.created == _THREE_TASKS
+    ledger = space.open()
+    cursor = ledger.get_cursor(REPO, REF, STREAM)
+    assert cursor is not None and cursor.position == 3
+
+    # (a) a raw forward write on the unfenced path succeeds
+    forward = Cursor.design(REPO, REF, STREAM, sha="4" * 40, event_id="release:9", position=4)
+    assert space.open().put_cursor(REPO, REF, STREAM, forward).position == 4
+
+    # (b) a rewind to an ancestor position succeeds when it is explicitly allowed
+    rewind = Cursor.design(REPO, REF, STREAM, sha=_THREE_SHAS[0], event_id="commit-range:range", position=1)
+    assert space.open().put_cursor(REPO, REF, STREAM, rewind, allow_rewind=True).position == 1
+
+    # (c) a rewind to a sha that is not an ancestor succeeds too (same position, new content)
+    strange = Cursor.design(REPO, REF, STREAM, sha="9" * 40, event_id="commit-range:range", position=1)
+    assert space.open().put_cursor(REPO, REF, STREAM, strange, allow_rewind=True).position == 1
+    landed = space.open().get_cursor(REPO, REF, STREAM)
+    assert landed is not None and landed.sha == "9" * 40
+
+
+# --------------------------------------------------------------------------
+# U05 review round 8 — F3: numbers stay inside the store's range and the taxonomy
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_lease_seconds_must_be_finite_and_bounded(workspace: Any, backend: str) -> None:
+    from upstream_sync.ledger import MAX_LEASE_SECONDS
+
+    space = workspace(backend)
+    ledger = space.open()
+    for bad in (float("nan"), float("inf"), float("-inf"), 1e308, 0, -1, MAX_LEASE_SECONDS + 1, "900", True):
+        with pytest.raises(ContractError):
+            ledger.acquire_writer("scan", "runner-a", lease_seconds=bad)
+    assert ledger.acquire_writer("scan", "runner-a", lease_seconds=MAX_LEASE_SECONDS).epoch == 1
+    handle = ledger.acquire_writer("repo:owner/upstream", "runner-a", lease_seconds=60)
+    for bad in (float("nan"), float("inf"), 1e308, 0, -5, MAX_LEASE_SECONDS + 1):
+        with pytest.raises(ContractError):
+            handle.renew(bad)
+    assert handle.renew(60).expires_at > handle.lease.acquired_at
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_u05_counts_must_fit_the_store(workspace: Any, backend: str) -> None:
+    from upstream_sync.ledger import MAX_COUNT, Cursor
+
+    space = workspace(backend)
+    ledger = space.open()
+    huge = MAX_COUNT + 1
+    with pytest.raises(ContractError):
+        ledger.begin_intent(
+            TASK,
+            event_id="commit-range:range",
+            repo=REPO,
+            ref=REF,
+            stream=STREAM,
+            payload={"title": "one"},
+            position=huge,
+        )
+    event = _driver(ledger, FakeBackend()).plan(REPO, REF, STREAM, EVENTS).events[0]
+    driver = _driver(ledger, FakeBackend())
+    driver.intent(event)
+    with pytest.raises(ContractError):
+        ledger.mark_intent_creating(TASK, attempt=huge)
+    with pytest.raises(ContractError):
+        ledger.mark_intent_created(TASK, huge)
+    with pytest.raises(ContractError):
+        Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=huge)
+    raw = Cursor(
+        repo=REPO,
+        ref=REF,
+        stream=STREAM,
+        sha=SHA_1,
+        event_id="commit-range:range",
+        position=huge,
+    )
+    with pytest.raises(ContractError):
+        ledger.put_cursor(REPO, REF, STREAM, raw)
+    assert ledger.get_cursor(REPO, REF, STREAM) is None
