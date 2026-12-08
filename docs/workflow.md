@@ -42,16 +42,21 @@ how the sandbox self-test runs it.
 
 Secret: `state_token` (optional) — the dedicated ledger token described below.
 
-`tool_ref` and `mode` are the two inputs that select behaviour, so both are re-validated in
-the shell before they are used: `tool_ref` must match `^[0-9a-f]{40}$`, `mode` must be
-`dry-run` or `apply`. No `${{ ... }}` expression is ever interpolated into a `run:` block;
-inputs reach the shell through `env:` only.
+`tool_ref` and `mode` are the two inputs that select behaviour. A first job
+(`validate-inputs`, `permissions: {}`) rejects a malformed `tool_ref` and any `mode` that is
+not exactly `dry-run` or `apply`, and both scan jobs `needs:` it — so a typo in `mode` fails
+the run instead of skipping both scan jobs and leaving a green no-op. `tool_ref` must match
+`^[0-9a-f]{40}$` against the **whole** value (`[[ "$TOOL_REF" =~ … ]]`, so a multi-line value
+cannot smuggle a branch name); `mode` is re-validated in the scan job as well. No
+`${{ ... }}` expression is ever interpolated into a `run:` block; inputs reach the shell
+through `env:` only.
 
 ## Permissions model
 
 * Workflow level: `permissions: contents: read`. Nothing else, ever.
 * `permissions` are declared explicitly at both workflow and job level so a change in the
   repository default cannot widen them.
+* The `validate-inputs` job needs nothing: it declares `permissions: {}`.
 * The dry-run job keeps `contents: read`.
 * The apply job is the only one that adds `issues: write`, because it is the only one that can
   create an issue. It is a separate job for exactly that reason: a job-level `GITHUB_TOKEN`
@@ -64,6 +69,26 @@ inputs reach the shell through `env:` only.
   comment (`actions/checkout@11bd719… # v4.2.2`, `actions/setup-python@4237552… # v5.4.0`).
 * `actions/checkout` runs with `persist-credentials: false`, so the job token is not left in
   `.git/config` for later steps.
+
+## How the CLI gets its token
+
+The CLI never reads `secrets.*` (that only exists inside expressions); it resolves its token
+from `GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`
+(`src/upstream_sync/github/api.py`). GitHub Actions does **not** export `secrets.GITHUB_TOKEN`
+as an environment variable — an action may use it implicitly (`actions/checkout` does), but a
+plain `run:` step sees nothing. The scan step therefore hands it over explicitly:
+
+```yaml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+Only the two scan steps receive it; the job-level permissions are still the upper bound
+(`contents: read`, plus `issues: write` for apply), so the token cannot do more than the job
+was granted. Without it every scan is anonymous: a `state_mode = "remote"` dry run stops with
+exit 5 ("a GitHub token is required to read the state ledger"), `apply` cannot create issues,
+and private repositories are unreadable.
+
 
 ## The ledger token boundary
 
@@ -78,12 +103,15 @@ Instead the caller supplies a dedicated fine-grained personal access token as th
 secret `state_token`. The workflow hands it to exactly two steps — the fail-closed preflight
 and the scan — as the environment variable `UPSTREAM_SYNC_STATE_TOKEN`. The CLI uses that
 token for the ledger client alone (`src/upstream_sync/runtime.py`): repository/visibility
-reads and issue writes keep the normal job token. The value is never printed, never placed in
-a URL, never written to an artifact.
+reads and issue writes use the normal client, which carries the job token handed to the scan
+step as `GITHUB_TOKEN` (see "How the CLI gets its token"). The value is never printed, never
+placed in a URL, never written to an artifact.
 
 (A shell step cannot observe a secret it is not given, so the preflight needs the token as
-well; it only tests whether the variable is empty. A job-level `env:` would have exposed the
-PAT to `actions/checkout`, `actions/setup-python` and `pip install`, which is worse.)
+well; it only tests whether the variable is empty — after stripping whitespace, like the CLI
+does, so a blank secret fails closed before the scan instead of during it. A job-level `env:`
+would have exposed the PAT to `actions/checkout`, `actions/setup-python` and `pip install`,
+which is worse.)
 
 Create the token like this:
 
@@ -94,8 +122,11 @@ Create the token like this:
    else — no Issues permission (the issue write uses the job's `GITHUB_TOKEN`), no Actions,
    no Administration.
 4. Store it in the caller repository as the secret `state_token`
-   (Settings → Secrets and variables → Actions → New repository secret).
-5. Pass it from the caller job: `secrets: { state_token: ${{ secrets.state_token }} }`.
+   (Settings → Secrets and variables → Actions → New repository secret). The secret name is
+   your choice; the key passed to the reusable workflow must be `state_token`.
+5. Pass it from the caller job (the secret name below is the one step 4 suggests):
+   `secrets: { state_token: ${{ secrets.state_token }} }`. If you named the repository secret
+   differently, map it: `state_token: ${{ secrets.UPSTREAM_SYNC_STATE_TOKEN }}`.
 
 The fail-closed rule (`SECURITY.md`: 权限无法隔离则禁用 auto apply — if the permissions cannot
 be isolated, disable auto apply):
@@ -109,7 +140,7 @@ be isolated, disable auto apply):
   one-shot dry run or the sandbox self-test, never for a periodic apply.
 * `mode: dry-run` → no ledger write at all, so no state token is needed in either mode. An
   existing local ledger (if the caller commits one) is opened read-only; a remote ledger is
-  read with the job token.
+  read with the job token the scan step receives as `GITHUB_TOKEN`.
 
 ## One scan at a time
 
@@ -149,7 +180,13 @@ plus `workflow_dispatch`.
 | Issues | none | created (contract-checked, de-duplicated) |
 | Ledger | read only (local file opened read-only; nothing created) | intent → create → verify → cursor → record |
 | Permissions needed | `contents: read` | `contents: read`, `issues: write`, `state_token` for remote state |
-| Exit code | 0 ok, 4 network, 5 auth, 6 if a stream is BLOCKED/refused by policy | 0, 4, 5, 6, 7 |
+| Exit code | 0 ok, 2 usage/config, 3 contract, 4 network, 5 auth, 6 stream BLOCKED, 7 policy refusal | 0, 2, 3, 4, 5, 6, 7 |
+| Job token | handed to the scan as `GITHUB_TOKEN` | handed to the scan as `GITHUB_TOKEN` |
+
+A dry run is read-only, not exempt from the policy gates: `assert_safe_target` raises
+`PolicyError` (exit 7) for a private→public or unverifiable-visibility target before any
+write, and an unreadable configuration is exit 2 — so a dry run can fail the job with 2 or 7
+just like an apply. That is intentional: seeing the refusal in a dry run is the point.
 
 Run `dry-run` first: it prints the same plan `apply` would execute (`planned`, `created`,
 `skipped`, `blocked`, per-stream `next_action`), so a policy refusal or a `BLOCKED` stream is
@@ -214,8 +251,12 @@ Actions tab with a real merged commit SHA as `tool_ref`; a `dry-run` proves:
 
 * the tool installs from the pinned `tool_ref` and `contract verify` passes on the installed
   package (embedded contract hashes match),
-* `examples/self-test.toml` validates,
+* `examples/self-test.toml` validates (the summary is written to a file, not echoed: the log
+  names no upstream unless `verbose: true`),
 * the state-token preflight runs (local state → no token needed),
+* the scan step receives the job token as `GITHUB_TOKEN`, so the API calls are authenticated
+  (a remote-state dry run would otherwise stop with exit 5) and no longer depend on the
+  anonymous rate limit of a shared runner IP,
 * real read-only GitHub calls work (the target is `Shawlaw/UpstreamSync`, the upstream is the
   public `AlexxIT/go2rtc`, `baseline = "head"`, so the plan is a first baseline with
   `planned=0` and nothing to write),

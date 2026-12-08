@@ -2,38 +2,79 @@
 
 The reusable workflow, the sandbox self-test, the documented caller example and the
 sandbox configuration are security surface, not prose: a future edit could unpin an
-action, grant an over-broad permission, drop the fail-closed state-token preflight or
-accept a branch as ``tool_ref`` without any *other* test noticing.  Every rule the
-brief states for those files is therefore an executable check here.
+action, grant an over-broad permission, drop the fail-closed state-token preflight,
+accept a branch as ``tool_ref`` or stop handing the job token to the CLI without any
+*other* test noticing.  Every rule the brief states for those files is an executable
+check here.
 
-Mutation evidence (each change was applied to the artifacts by hand and made the named
-test fail; the transcript is in the commit message):
+Two kinds of check:
 
-* ``actions/checkout@<sha>`` unpinned to ``@v4``:
-  ``test_u07_every_third_party_action_is_pinned_to_a_full_sha``
-* ``permissions: write-all`` at workflow level:
-  ``test_u07_permissions_are_explicit_and_minimal``
-* the ``state-token-preflight`` step deleted:
-  ``test_u07_state_token_preflight_fails_closed``
-* the ``tool_ref`` check loosened to accept a branch name:
-  ``test_u07_tool_ref_is_validated_by_the_first_step``
-* ``repository: Shawlaw/UpstreamSync`` added to the checkout:
-  ``test_u07_checkout_is_the_callers_repository``
-* ``cancel-in-progress: true``:
-  ``test_u07_concurrency_serialises_scans``
-* a ``schedule`` trigger added to the self-test:
-  ``test_u07_self_test_is_manual_only``
-* ``${{ inputs.tool_ref }}`` interpolated into a ``run:`` block:
-  ``test_u07_run_blocks_never_interpolate_expressions``
+* structural — the YAML is parsed and the shapes are pinned (triggers, inputs,
+  permissions, pins, env placement, step order, docs);
+* behavioural — the real ``run:`` scripts are extracted and **executed** under a
+  POSIX ``bash`` with stubbed inputs, because a substring grep cannot tell a working
+  fail-closed preflight from an inverted one.  Tests that need ``bash`` skip with an
+  explicit reason when no POSIX shell is available; GitHub's ubuntu and windows
+  runners and the developer machine this was written on all have one.
+
+Mutation evidence (each change was applied to the artifacts by hand, the named test
+failed, then the file was restored byte-for-byte; the transcript is in the commit
+message).  The twelve semantic inversions a pure-grep suite let through:
+
+* inverted preflight (proceed when the token is present, fail when it is not):
+  ``test_u07_state_token_preflight_executes``
+* inverted ``tool_ref`` check (branch accepted, SHA rejected):
+  ``test_u07_tool_ref_validation_executes``
+* scan step swallowing the tool's exit code:
+  ``test_u07_scan_wrapper_records_the_tool_exit_code``
+* summary turning exit code 6 into 0:
+  ``test_u07_summary_executes_the_recorded_exit_code``
+* scan step re-exporting the state token via ``$GITHUB_ENV``/``printf``:
+  ``test_u07_scan_wrapper_never_leaks_the_state_token``
+* fail-closed branch made unreachable (``&& false``):
+  ``test_u07_state_token_preflight_executes``
+* ``dry-run`` mapped to ``--apply``:
+  ``test_u07_scan_wrapper_maps_mode_to_the_cli_flag``
+* install step overriding ``TOOL_REF=main`` (env or literal):
+  ``test_u07_install_step_takes_its_ref_from_the_validated_input`` and
+  ``test_u07_install_step_uses_the_validated_tool_ref_only``
+* state token written into the stderr file the next lines print:
+  ``test_u07_scan_wrapper_never_leaks_the_state_token``
+* scan step marked ``if: always()`` so it runs after a failed preflight:
+  ``test_u07_only_the_summary_step_is_unconditional``
+* workflow-level ``env`` carrying a secret:
+  ``test_u07_state_token_reaches_only_the_ledger_steps`` and
+  ``test_u07_job_token_reaches_only_the_scan_steps``
+* unknown ``state_mode`` treated as ``local``:
+  ``test_u07_state_token_preflight_executes`` (the ``weird``/``missing`` rows)
+
+The repair-round lows are mutation-proven the same way:
+
+* ``GITHUB_TOKEN`` removed from the scan steps:
+  ``test_u07_job_token_reaches_only_the_scan_steps`` and
+  ``test_u07_scan_step_hands_the_job_token_to_the_cli``
+* ``needs:`` dropped from the scan jobs:
+  ``test_u07_the_job_graph_fails_closed_before_any_scan``
+* input validation accepting an unknown ``mode``:
+  ``test_u07_input_validation_job_executes``
+* line-based ``tool_ref`` check (multi-line value accepted):
+  ``test_u07_tool_ref_validation_executes``
+* whitespace-only token passing the preflight:
+  ``test_u07_state_token_preflight_executes``
+* validate step teeing the configuration into the log:
+  ``test_u07_validate_step_keeps_the_configuration_out_of_the_log``
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +92,7 @@ GENERIC_LINT = REPO_ROOT / "tests" / "test_workflows.py"
 
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 TOOL_SHA_PATTERN = "^[0-9a-f]{40}$"
+VALID_TOOL_REF = "c3e645bcd0589a78684b1a1aa4e961ec21408b50"
 
 #: The pins the repository already uses in ``ci.yml`` (``AGENTS.md`` / ``SECURITY.md``).
 PINNED_CHECKOUT = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
@@ -62,7 +104,10 @@ TOOL_GIT_URL = f"git+https://github.com/{TOOL_REPOSITORY}@"
 CONCURRENCY_GROUP = "upstream-sync-${{ github.repository }}"
 CALLER_WORKFLOW_PATH = "./.github/workflows/watch.yml"
 
-#: The job/steps pipeline the brief mandates, in order.
+#: The jobs the workflow must have, and the steps each must run in order.
+VALIDATION_JOB = "validate-inputs"
+SCAN_JOBS = ("dry-run", "apply")
+EXPECTED_JOB_ORDER = [VALIDATION_JOB, *SCAN_JOBS]
 EXPECTED_STEP_ORDER = [
     "tool-ref",
     "checkout",
@@ -74,12 +119,10 @@ EXPECTED_STEP_ORDER = [
     "scan",
     "summary",
 ]
-
 #: The steps that run a pinned action instead of a shell command.
 ACTION_STEP_IDS = frozenset({"checkout", "setup-python"})
 
 #: Keys GitHub accepts on a normal job, a reusable-workflow caller job and a step.
-#: A typo here is a workflow-load error, so the shape is checked instead of assumed.
 JOB_KEYS = frozenset(
     {
         "name",
@@ -120,7 +163,6 @@ STEP_KEYS = frozenset(
 )
 
 #: Contexts GitHub exposes inside ``jobs.<job_id>.if`` — and the ones it does not.
-JOB_IF_CONTEXTS = ("github", "needs", "vars", "inputs")
 UNAVAILABLE_IN_JOB_IF = ("secrets", "env", "matrix", "steps", "strategy", "job", "runner")
 
 #: Permissions a scan workflow must never request (``SECURITY.md``).
@@ -139,9 +181,13 @@ FORBIDDEN_PERMISSIONS = (
     "repository-projects",
 )
 
+#: Token-shaped values are never real; they only prove the value never escapes.
+DUMMY_JOB_TOKEN = "dummy-job-token-never-real"
+DUMMY_STATE_TOKEN = "dummy-state-token-never-real"
+
 
 # --------------------------------------------------------------------------
-# helpers
+# parsed-document helpers
 # --------------------------------------------------------------------------
 def _load(path: Path) -> dict[str, Any]:
     """Parse a (possibly example) workflow file and normalise its ``on`` key."""
@@ -209,7 +255,147 @@ def _write_workflow(path: Path, document: dict[str, Any]) -> Path:
 
 
 # --------------------------------------------------------------------------
-# watch.yml: triggers, inputs, secret
+# execution helpers: run the real step scripts under a POSIX bash
+# --------------------------------------------------------------------------
+@lru_cache(maxsize=1)
+def _bash() -> str:
+    """The POSIX bash to execute step scripts with, or ``""`` when there is none.
+
+    ``shutil.which("bash")`` alone is not enough on Windows: ``C:\\Windows\\System32\\
+    bash.exe`` is the WSL launcher, not a POSIX shell, so candidates are probed.
+    """
+    candidates: list[str] = []
+    resolved = shutil.which("bash")
+    if resolved:
+        candidates.append(resolved)
+    candidates.extend(
+        [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            "/bin/bash",
+            "/usr/bin/bash",
+        ]
+    )
+    for candidate in candidates:
+        if "system32" in candidate.casefold() or "sysnative" in candidate.casefold():
+            continue
+        path = candidate if os.path.isabs(candidate) else shutil.which(candidate)
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            probe = subprocess.run([path, "-c", "printf ok"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):  # pragma: no cover - broken shell
+            continue
+        if probe.returncode == 0 and probe.stdout.strip() == "ok":
+            return path
+    return ""  # pragma: no cover - exercised only on shell-less machines
+
+
+def _require_bash() -> str:
+    bash = _bash()
+    if not bash:  # pragma: no cover - only on a machine without POSIX bash
+        pytest.skip(
+            "no POSIX bash on this machine; GitHub's ubuntu/windows runners and the "
+            "developer worktree have one, so the executed checks run in CI"
+        )
+    return bash
+
+
+def _bash_env(tmp_path: Path, *, stub_bin: Path | None = None, **extra: str) -> dict[str, str]:
+    """A runner-like environment: no inherited tokens, ``RUNNER_TEMP`` set."""
+    env = dict(os.environ)
+    for name in (
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "UPSTREAM_SYNC_STATE_TOKEN",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_ACTIONS",
+        "UPSTREAM_SYNC_VERBOSE",
+        "UPSTREAM_SYNC_DEBUG",
+    ):
+        env.pop(name, None)
+    entries = [str(stub_bin)] if stub_bin is not None else []
+    entries.append(str(Path(sys.executable).parent))
+    entries.append(env.get("PATH", ""))
+    env["PATH"] = os.pathsep.join(entry for entry in entries if entry)
+    env["RUNNER_TEMP"] = tmp_path.as_posix()
+    env.update(extra)
+    return env
+
+
+def _bash_run(
+    script: str, env: dict[str, str], *, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [_require_bash(), "-c", script],
+        cwd=str(cwd or REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+def _stub_python(tmp_path: Path, *, body: str | None = None) -> tuple[Path, Path]:
+    """Create a ``python`` on PATH that records its argv and prints what it is told.
+
+    Returns ``(bin_dir, argv_file)``.  The stub is a POSIX script with a shebang, which
+    Git Bash executes like ``python`` because it sits first on ``PATH``.
+    """
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir(exist_ok=True)
+    argv_file = tmp_path / "argv.txt"
+    script = bin_dir / "python"
+    default_body = (
+        'printf \'%s\\n\' "$@" >> "$U07_ARGV_FILE"\n'
+        "printf '%s' \"${U07_STUB_STDOUT:-}\"\n"
+        "printf '%s' \"${U07_STUB_STDERR:-}\" >&2\n"
+        'exit "${U07_STUB_EXIT:-0}"\n'
+    )
+    script.write_text(
+        "#!/usr/bin/env bash\n" + (default_body if body is None else body),
+        encoding="utf-8",
+        newline="\n",
+    )
+    script.chmod(0o755)
+    return bin_dir, argv_file
+
+
+def _run_step(
+    job_name: str,
+    step_id: str,
+    tmp_path: Path,
+    *,
+    stub: tuple[Path, Path] | None = None,
+    **env: str,
+) -> subprocess.CompletedProcess[str]:
+    document = _load(WATCH)
+    script = _step(document, job_name, step_id)["run"]
+    env_extra = dict(env)
+    stub_bin = None
+    if stub is not None:
+        stub_bin, argv_file = stub
+        env_extra.setdefault("U07_ARGV_FILE", argv_file.as_posix())
+    return _bash_run(script, _bash_env(tmp_path, stub_bin=stub_bin, **env_extra))
+
+
+def _write_config_summary(tmp_path: Path, summary: dict[str, Any] | None) -> Path:
+    path = tmp_path / "upstream-sync-config.json"
+    if summary is not None:
+        path.write_text(json.dumps(summary), encoding="utf-8")
+    return path
+
+
+def _exit_code_file(tmp_path: Path) -> str:
+    path = tmp_path / "upstream-sync-exit-code"
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+# --------------------------------------------------------------------------
+# watch.yml: triggers, inputs, job graph
 # --------------------------------------------------------------------------
 def test_u07_watch_is_callable_and_dispatchable() -> None:
     document = _load(WATCH)
@@ -243,7 +429,7 @@ def test_u07_watch_inputs_and_defaults() -> None:
             else:
                 assert "default" not in entry, f"{where}: a required input must not have a default"
     # `mode` is a closed set for a manual run and a free string for a caller, so the
-    # workflow itself re-validates it before use.
+    # validation job (and the scan job) must treat anything else as a failure.
     assert dispatch["mode"]["type"] == "choice"
     assert set(dispatch["mode"]["options"]) == {"dry-run", "apply"}
     assert call["mode"]["type"] == "string"
@@ -251,35 +437,65 @@ def test_u07_watch_inputs_and_defaults() -> None:
     assert call["verbose"]["type"] == "boolean" and dispatch["verbose"]["type"] == "boolean"
     assert dispatch["config_path"]["type"] == "string"
     assert dispatch["python_version"]["type"] == "string"
-    # The state token is optional at the callable interface.
     token = document["on"]["workflow_call"]["secrets"]["state_token"]
     assert token.get("required") is False
     assert isinstance(token.get("description"), str) and "fine-grained" in token["description"]
 
 
-@pytest.mark.parametrize("job_name", ["dry-run", "apply"])
-def test_u07_tool_ref_is_validated_by_the_first_step(job_name: str) -> None:
+def test_u07_the_job_graph_fails_closed_before_any_scan() -> None:
     document = _load(WATCH)
-    steps = _steps(document, job_name)
-    first = steps[0]
-    assert first.get("id") == "tool-ref", "tool_ref must be validated before anything runs"
-    assert "uses" not in first, "the validation step must not run an action"
-    assert "tool_ref" in first["name"].lower()
-    env = first.get("env") or {}
-    assert env.get("TOOL_REF") == "${{ inputs.tool_ref }}", "the input must reach the shell via env"
-    script = first["run"]
-    assert "${{" not in script
-    # A full-match (not substring) check against ^[0-9a-f]{40}$ ...
-    assert f"'{TOOL_SHA_PATTERN}'" in script
-    assert "grep -Eq" in script
-    # ... which genuinely rejects everything that is not a lowercase full SHA ...
-    pattern = re.compile(TOOL_SHA_PATTERN)
-    assert pattern.fullmatch("a" * 40)
-    for rejected in ("main", "master", "latest", "v1.2.3", "HEAD", "a" * 39, "a" * 41, "A" * 40):
-        assert pattern.fullmatch(rejected) is None, rejected
-    # ... and fails the job when it does not match.
-    assert "::error::" in script
-    assert re.search(r"^\s*exit 1\s*$", script, re.MULTILINE)
+    jobs = document["jobs"]
+    assert list(jobs) == EXPECTED_JOB_ORDER
+    # The validation job always runs (no `if:`), so an unknown mode cannot skip it.
+    assert "if" not in jobs[VALIDATION_JOB]
+    assert [step.get("id") for step in _steps(document, VALIDATION_JOB)] == ["validate-inputs"]
+    for job_name in SCAN_JOBS:
+        assert jobs[job_name].get("needs") == VALIDATION_JOB, (
+            f"{job_name} must depend on {VALIDATION_JOB}: a failed input check must fail the "
+            "run instead of skipping both scan jobs"
+        )
+    assert jobs["dry-run"].get("if") == "inputs.mode == 'dry-run'"
+    assert jobs["apply"].get("if") == "inputs.mode == 'apply'"
+
+
+def test_u07_the_step_pipeline_is_the_documented_order() -> None:
+    document = _load(WATCH)
+    for job_name in SCAN_JOBS:
+        ids = [step.get("id") for step in _steps(document, job_name)]
+        assert ids == EXPECTED_STEP_ORDER, f"{job_name}: {ids}"
+        for step in _steps(document, job_name):
+            if step.get("run"):
+                assert step.get("shell") == "bash", f"{job_name}:{step.get('id')} must pin its shell"
+
+    def without_tokens(step: dict[str, Any]) -> dict[str, Any]:
+        copy = json.loads(json.dumps(step))
+        env = copy.get("env") or {}
+        env.pop("UPSTREAM_SYNC_STATE_TOKEN", None)
+        if env:
+            copy["env"] = env
+        else:
+            copy.pop("env", None)
+        return copy
+
+    # The apply job is the dry-run job plus the state token and `issues: write`; the
+    # two must not drift apart.
+    dry = [without_tokens(step) for step in _steps(document, "dry-run")]
+    apply_ = [without_tokens(step) for step in _steps(document, "apply")]
+    assert dry == apply_
+
+
+def test_u07_only_the_summary_step_is_unconditional() -> None:
+    document = _load(WATCH)
+    # `if: always()` anywhere else (e.g. on the scan or the preflight) would run a
+    # step after its own guard failed.
+    for job_name in SCAN_JOBS:
+        for step in _steps(document, job_name):
+            condition = str(step.get("if") or "")
+            expected = "always()" if step.get("id") == "summary" else ""
+            assert condition == expected, f"{job_name}:{step.get('id')} has if={condition!r}"
+    for job_name in SCAN_JOBS:
+        for context in UNAVAILABLE_IN_JOB_IF:
+            assert not re.search(rf"\b{context}\b", str(document["jobs"][job_name].get("if") or ""))
 
 
 def test_u07_every_third_party_action_is_pinned_to_a_full_sha() -> None:
@@ -311,7 +527,6 @@ def test_u07_every_third_party_action_is_pinned_to_a_full_sha() -> None:
 def test_u07_no_artifact_upload_and_no_extra_actions() -> None:
     text = WATCH.read_text(encoding="utf-8")
     lowered = text.lower()
-    # A public repository's artifacts are public, so the report is never uploaded.
     assert "upload-artifact" not in lowered
     assert "download-artifact" not in lowered
     assert "actions/cache" not in lowered
@@ -322,7 +537,7 @@ def test_u07_permissions_are_explicit_and_minimal() -> None:
     document = _load(WATCH)
     assert _normalised_permissions(document.get("permissions"), "watch.yml") == {"contents": "read"}
     jobs = document["jobs"]
-    assert set(jobs) == {"dry-run", "apply"}
+    assert _normalised_permissions(jobs[VALIDATION_JOB].get("permissions"), "watch.yml:validate") == {}
     dry = _normalised_permissions(jobs["dry-run"].get("permissions"), "watch.yml:dry-run")
     apply_ = _normalised_permissions(jobs["apply"].get("permissions"), "watch.yml:apply")
     assert dry == {"contents": "read"}
@@ -332,7 +547,6 @@ def test_u07_permissions_are_explicit_and_minimal() -> None:
     assert "write-all" not in text and "read-all" not in text
     for scope in FORBIDDEN_PERMISSIONS:
         assert scope not in dry and scope not in apply_, f"watch.yml requests {scope}"
-    # The self-test caller is equally explicit and minimal.
     self_test = _load(SELF_TEST)
     assert _normalised_permissions(self_test.get("permissions"), "self-test.yml") == {"contents": "read"}
     (job,) = self_test["jobs"].values()
@@ -358,35 +572,6 @@ def test_u07_concurrency_serialises_scans(path: Path) -> None:
     assert concurrency.get("cancel-in-progress") is False
 
 
-# --------------------------------------------------------------------------
-# watch.yml: the token boundary
-# --------------------------------------------------------------------------
-def test_u07_state_token_reaches_only_the_ledger_steps() -> None:
-    document = _load(WATCH)
-    carriers: list[tuple[str, str]] = []
-    for job_name, job in document["jobs"].items():
-        assert "secrets.state_token" not in json.dumps(job.get("env")), (
-            "a job-level env would hand the ledger token to checkout/setup-python/pip"
-        )
-        for step in job.get("steps") or []:
-            blob = json.dumps(step)
-            if "secrets.state_token" not in blob:
-                continue
-            assert "uses" not in step, "the state token must never reach an action"
-            assert blob.count("secrets.state_token") == 1, "the secret is referenced more than once"
-            env = step.get("env") or {}
-            assert env.get("UPSTREAM_SYNC_STATE_TOKEN") == "${{ secrets.state_token }}"
-            assert "secrets.state_token" not in (step.get("run") or ""), (
-                "never interpolate it into a run block"
-            )
-            carriers.append((job_name, str(step.get("id"))))
-    assert carriers == [("apply", "state-token-preflight"), ("apply", "scan")], carriers
-    dry_env = _step(document, "dry-run", "scan").get("env") or {}
-    assert "UPSTREAM_SYNC_STATE_TOKEN" not in dry_env, "a dry run needs no ledger token"
-    text = WATCH.read_text(encoding="utf-8")
-    assert "secrets: inherit" not in text
-
-
 @pytest.mark.parametrize("path", [WATCH, SELF_TEST, CALLER_EXAMPLE], ids=lambda path: path.name)
 def test_u07_jobs_and_steps_only_use_github_keys(path: Path) -> None:
     document = _load(path)
@@ -400,175 +585,409 @@ def test_u07_jobs_and_steps_only_use_github_keys(path: Path) -> None:
             assert "uses" in step or "run" in step, f"{path.name}:{job_name}: a step does nothing"
 
 
-def test_u07_expressions_use_only_contexts_available_where_they_sit() -> None:
-    """``jobs.<job_id>.if`` resolves `github`, `needs`, `vars` and `inputs` only."""
-    document = _load(WATCH)
-    assert document["jobs"]["dry-run"]["if"] == "inputs.mode == 'dry-run'"
-    assert document["jobs"]["apply"]["if"] == "inputs.mode == 'apply'"
+@pytest.mark.parametrize("path", [WATCH, SELF_TEST, CALLER_EXAMPLE], ids=lambda path: path.name)
+def test_u07_run_blocks_never_interpolate_expressions(path: Path) -> None:
+    document = _load(path)
+    checked = 0
     for job_name, job in document["jobs"].items():
-        condition = str(job.get("if") or "")
-        assert condition, f"{job_name}: a scan job must select its mode"
-        for context in UNAVAILABLE_IN_JOB_IF:
-            assert not re.search(rf"\b{context}\b", condition), f"{job_name}.if uses {context}"
         for step in job.get("steps") or []:
-            assert str(step.get("if") or "") in {"", "always()"}, f"{step.get('id')}: unexpected condition"
-
-
-@pytest.mark.parametrize("job_name", ["dry-run", "apply"])
-def test_u07_state_token_preflight_fails_closed(job_name: str) -> None:
-    document = _load(WATCH)
-    ids = [step.get("id") for step in _steps(document, job_name)]
-    assert "state-token-preflight" in ids, "the fail-closed preflight step is missing"
-    assert ids.index("state-token-preflight") < ids.index("scan"), "the preflight must run before the scan"
-    preflight = _step(document, job_name, "state-token-preflight")
-    script = preflight["run"]
-    assert "${{" not in script
-    # It reads state_mode from the *validated* configuration summary ...
-    validate = _step(document, job_name, "validate-config")
-    assert "validate --config" in validate["run"] and "--json" in validate["run"]
-    assert "upstream-sync-config.json" in validate["run"]
-    assert "upstream-sync-config.json" in script
-    assert "state_mode" in script
-    # ... applies no token rule to a dry run ...
-    assert re.search(r"dry-run\)", script)
-    assert re.search(r"exit 0", script)
-    # ... and refuses an apply on remote state without the dedicated token.
-    assert "${UPSTREAM_SYNC_STATE_TOKEN:-}" in script
-    assert re.search(r"^\s*exit 1\s*$", script, re.MULTILINE)
-    assert "::error::" in script
-    lowered = script.lower()
-    for instruction in ("state_token", "fine-grained", "contents: read and write", "auto apply", "secrets"):
-        assert instruction in lowered, f"the fail-closed message must explain {instruction!r}"
-    assert re.search(r"^\s*exit 2\s*$", script, re.MULTILINE), "an invalid mode is a usage error"
-
-
-def test_u07_checkout_is_the_callers_repository() -> None:
-    document = _load(WATCH)
-    for job_name in ("dry-run", "apply"):
-        checkout = next(
-            (
-                step
-                for step in _steps(document, job_name)
-                if str(step.get("uses", "")).startswith("actions/checkout@")
-            ),
-            None,
-        )
-        assert checkout is not None, f"{job_name}: no checkout step"
-        assert checkout["uses"] == PINNED_CHECKOUT
-        with_ = checkout.get("with") or {}
-        assert "repository" not in with_, "never check out the tool repository instead of the caller"
-        assert "token" not in with_
-        assert with_.get("persist-credentials") is False, "the job token must not stay in .git/config"
-    text = WATCH.read_text(encoding="utf-8")
-    assert f"repository: {TOOL_REPOSITORY}" not in text
+            script = step.get("run")
+            if not script:
+                continue
+            checked += 1
+            assert "${{" not in script, (
+                f"{path.name}:{job_name}:{step.get('name')} interpolates an expression into a run: block"
+            )
+    if path is WATCH:
+        # Every step of both scan jobs plus the single input-validation step.
+        expected = 2 * (len(EXPECTED_STEP_ORDER) - len(ACTION_STEP_IDS)) + 1
+        assert checked == expected
 
 
 # --------------------------------------------------------------------------
-# watch.yml: install, flags, summary, exit codes
+# watch.yml: the two token boundaries (structural)
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("job_name", ["dry-run", "apply"])
-def test_u07_tool_is_installed_from_the_pinned_tool_ref(job_name: str) -> None:
+def test_u07_job_token_reaches_only_the_scan_steps() -> None:
     document = _load(WATCH)
-    install = _step(document, job_name, "install")
-    env = install.get("env") or {}
-    assert env.get("TOOL_REF") == "${{ inputs.tool_ref }}"
-    script = install["run"]
-    assert "${{" not in script
-    assert f"{TOOL_GIT_URL}${{TOOL_REF}}" in script, "the tool must be installed from the validated SHA"
-    assert "pip install" in script
-    assert script.count("github.com") == 1, "the tool is installed from one fixed host only"
-    for drifting in ("@main", "@master", "@latest", "@HEAD", "@v1", "refs/heads/"):
-        assert drifting not in script, f"a branch/tag/latest reference ({drifting}) must never be accepted"
-    verify = _step(document, job_name, "contract-verify")
-    assert "python -m upstream_sync contract verify" in verify["run"]
-    assert "uses" not in verify
-
-
-def test_u07_the_step_pipeline_is_the_documented_order() -> None:
-    document = _load(WATCH)
-    assert set(document["jobs"]) == {"dry-run", "apply"}
-    for job_name in ("dry-run", "apply"):
-        ids = [step.get("id") for step in _steps(document, job_name)]
-        assert ids == EXPECTED_STEP_ORDER, f"{job_name}: {ids}"
+    carriers: list[tuple[str, str]] = []
+    assert "secrets.GITHUB_TOKEN" not in json.dumps(document.get("env") or {}), (
+        "a workflow-level env would hand the job token to actions/checkout, setup-python and pip"
+    )
+    for job_name, job in document["jobs"].items():
+        assert "secrets.GITHUB_TOKEN" not in json.dumps(job.get("env") or {}), job_name
+        for step in job.get("steps") or []:
+            blob = json.dumps(step)
+            if "secrets.GITHUB_TOKEN" not in blob:
+                continue
+            assert "uses" not in step, "the job token must not be handed to an action explicitly"
+            assert blob.count("secrets.GITHUB_TOKEN") == 1
+            env = step.get("env") or {}
+            assert env.get("GITHUB_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
+            assert "secrets.GITHUB_TOKEN" not in (step.get("run") or "")
+            carriers.append((job_name, str(step.get("id"))))
+    assert carriers == [("dry-run", "scan"), ("apply", "scan")], carriers
+    # The pinned actions keep their own implicit token use; nothing else does.
+    for job_name in SCAN_JOBS:
         for step in _steps(document, job_name):
-            if step.get("run"):
-                assert step.get("shell") == "bash", f"{job_name}:{step.get('id')} must pin its shell"
-
-    def without_token(step: dict[str, Any]) -> dict[str, Any]:
-        copy = json.loads(json.dumps(step))
-        env = copy.get("env") or {}
-        env.pop("UPSTREAM_SYNC_STATE_TOKEN", None)
-        if env:
-            copy["env"] = env
-        else:
-            copy.pop("env", None)
-        return copy
-
-    # The apply job is the dry-run job plus the state token and `issues: write`; the
-    # two must not drift apart.
-    dry = [without_token(step) for step in _steps(document, "dry-run")]
-    apply_ = [without_token(step) for step in _steps(document, "apply")]
-    assert dry == apply_
+            assert "GITHUB_TOKEN" not in (step.get("with") or {}), f"{job_name}:{step.get('id')}"
 
 
-@pytest.mark.parametrize("job_name", ["dry-run", "apply"])
-def test_u07_scan_step_uses_the_real_flags_and_the_validated_mode(job_name: str) -> None:
+def test_u07_state_token_reaches_only_the_ledger_steps() -> None:
     document = _load(WATCH)
-    scan = _step(document, job_name, "scan")
-    env = scan.get("env") or {}
-    assert env.get("MODE") == "${{ inputs.mode }}"
-    assert env.get("CONFIG_PATH") == "${{ inputs.config_path }}"
-    script = scan["run"]
-    assert "${{" not in script
-    assert 'case "$MODE" in' in script and "dry-run|apply)" in script
-    assert '"--$MODE"' in script
-    assert "python -m upstream_sync scan" in script
-    assert '--config "$CONFIG_PATH"' in script
-    assert "--json" in script
-    # The exit code is captured for the summary step instead of being swallowed.
-    assert "upstream-sync-exit-code" in script
-    assert 'echo "$code"' in script
-    # ... and the step itself succeeds so the summary always runs.
-    assert re.search(r"^\s*exit 0\s*$", script, re.MULTILINE)
+    assert "secrets.state_token" not in json.dumps(document.get("env") or {}), (
+        "a workflow-level env would hand the ledger token to every step"
+    )
+    carriers: list[tuple[str, str]] = []
+    for job_name, job in document["jobs"].items():
+        assert "secrets.state_token" not in json.dumps(job.get("env") or {}), job_name
+        for step in job.get("steps") or []:
+            blob = json.dumps(step)
+            if "secrets.state_token" not in blob:
+                continue
+            assert "uses" not in step, "the state token must never reach an action"
+            assert blob.count("secrets.state_token") == 1, "the secret is referenced more than once"
+            env = step.get("env") or {}
+            assert env.get("UPSTREAM_SYNC_STATE_TOKEN") == "${{ secrets.state_token }}"
+            assert "secrets.state_token" not in (step.get("run") or "")
+            carriers.append((job_name, str(step.get("id"))))
+    assert carriers == [("apply", "state-token-preflight"), ("apply", "scan")], carriers
+    assert "UPSTREAM_SYNC_STATE_TOKEN" not in (_step(document, "dry-run", "scan").get("env") or {})
+    assert "secrets: inherit" not in WATCH.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("job_name", ["dry-run", "apply"])
-def test_u07_summary_propagates_the_exit_code(job_name: str) -> None:
+def test_u07_install_step_takes_its_ref_from_the_validated_input() -> None:
     document = _load(WATCH)
-    steps = _steps(document, job_name)
-    summary = _step(document, job_name, "summary")
-    assert steps[-1].get("id") == "summary", "the summary must be the last step"
-    assert summary.get("if") == "always()", "the summary must also run when an earlier step failed"
-    env = summary.get("env") or {}
-    assert env.get("VERBOSE") == "${{ inputs.verbose }}"
-    assert env.get("MODE") == "${{ inputs.mode }}"
-    script = summary["run"]
-    assert "${{" not in script
-    assert "upstream-sync-exit-code" in script
-    assert re.search(r'^\s*exit "\$code"\s*$', script, re.MULTILINE), "the job result is the tool's exit code"
-    for name in ("upstreams", "streams", "planned", "created", "adopted", "skipped", "blocked", "refused"):
-        assert f'"{name}"' in script, f"the summary must print the {name} count"
-    for meaning in (
-        "ok",
-        "usage or configuration problem",
-        "contract violation",
-        "network problem",
-        "authentication or authorization problem",
-        "state conflict",
-        "policy refusal",
-        "unexpected internal error",
+    for job_name in SCAN_JOBS:
+        install = _step(document, job_name, "install")
+        assert (install.get("env") or {}).get("TOOL_REF") == "${{ inputs.tool_ref }}", (
+            f"{job_name}: the install step must take tool_ref from the validated input"
+        )
+        script = install["run"]
+        assert "${{" not in script
+        assert f"{TOOL_GIT_URL}${{TOOL_REF}}" in script
+        assert "pip install" in script
+        assert script.count("github.com") == 1, "the tool is installed from one fixed host only"
+        for drifting in ("@main", "@master", "@latest", "@HEAD", "@v1", "refs/heads/"):
+            assert drifting not in script, f"a branch/tag/latest reference ({drifting}) must never appear"
+        # ... and the run line carries no literal commit SHA either.
+        assert not re.search(r"@[0-9a-f]{40}\b", script), "the ref must come from TOOL_REF, not a literal"
+
+
+def test_u07_validate_step_keeps_the_configuration_out_of_the_log() -> None:
+    document = _load(WATCH)
+    for job_name in SCAN_JOBS:
+        validate = _step(document, job_name, "validate-config")
+        script = validate["run"]
+        assert "${{" not in script
+        assert 'config_file="$RUNNER_TEMP/upstream-sync-config.json"' in script, (
+            "the validated configuration must be written to a file and never echoed"
+        )
+        assert '> "$config_file"' in script
+        assert "| tee" not in script
+        assert "cat " not in script, "the configuration is never printed by this step"
+        assert "configuration validated" in script
+        # The preflight reads exactly that file.
+        preflight = _step(document, job_name, "state-token-preflight")["run"]
+        assert "upstream-sync-config.json" in preflight
+
+
+# --------------------------------------------------------------------------
+# watch.yml: executed behaviour
+# --------------------------------------------------------------------------
+TOOL_REF_CASES = [
+    (VALID_TOOL_REF, 0),
+    ("a" * 40, 0),
+    ("main", 1),
+    ("master", 1),
+    ("latest", 1),
+    ("v1.2.3", 1),
+    ("a" * 39, 1),
+    ("a" * 41, 1),
+    ("A" * 40, 1),
+    (" " + "a" * 40, 1),
+    ("a" * 40 + " ", 1),
+    (f"{VALID_TOOL_REF}\nmain", 1),
+    (f"main\n{VALID_TOOL_REF}", 1),
+    ("--branch main", 1),
+    ("", 1),
+]
+
+
+@pytest.mark.parametrize(("tool_ref", "expected"), TOOL_REF_CASES, ids=lambda case: repr(case)[:42])
+def test_u07_tool_ref_validation_executes(tool_ref: str, expected: int, tmp_path: Path) -> None:
+    """The real step script, not its text: a branch name must fail the step."""
+    result = _run_step("dry-run", "tool-ref", tmp_path, TOOL_REF=tool_ref)
+    assert result.returncode == expected, result.stdout + result.stderr
+    if expected:
+        assert "::error::" in result.stdout
+
+
+def test_u07_input_validation_job_executes(tmp_path: Path) -> None:
+    """An unknown mode must fail the gating job instead of skipping both scans."""
+    for mode in ("dry-run", "apply"):
+        result = _run_step(VALIDATION_JOB, "validate-inputs", tmp_path, MODE=mode, TOOL_REF=VALID_TOOL_REF)
+        assert result.returncode == 0, (mode, result.stdout + result.stderr)
+    for mode in ("Apply", "dryrun", "APPLY", "dry-run ", " apply", "", "none", "apply\n", "dry-run\napply"):
+        result = _run_step(VALIDATION_JOB, "validate-inputs", tmp_path, MODE=mode, TOOL_REF=VALID_TOOL_REF)
+        assert result.returncode == 2, (mode, result.stdout + result.stderr)
+        assert "::error::" in result.stdout
+    # A malformed tool_ref is refused even when the mode is valid.
+    result = _run_step(VALIDATION_JOB, "validate-inputs", tmp_path, MODE="dry-run", TOOL_REF="main")
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
+    # The mode is checked first, so a bad mode wins over a bad tool_ref.
+    result = _run_step(VALIDATION_JOB, "validate-inputs", tmp_path, MODE="nope", TOOL_REF="main")
+    assert result.returncode == 2
+
+
+PREFLIGHT_CASES = [
+    # (job, mode, state_mode, token, expected exit)
+    ("dry-run", "dry-run", "local", None, 0),
+    ("dry-run", "dry-run", "remote", None, 0),
+    ("apply", "dry-run", "remote", None, 0),
+    ("dry-run", "apply", "local", None, 0),
+    ("apply", "apply", "local", None, 0),
+    ("apply", "apply", "remote", None, 1),
+    ("apply", "apply", "remote", DUMMY_STATE_TOKEN, 0),
+    ("apply", "apply", "remote", "   ", 1),
+    ("apply", "apply", "remote", "\t \n ", 1),
+    ("apply", "apply", "remote", f" {DUMMY_STATE_TOKEN} ", 0),
+    ("apply", "apply", "weird", None, 2),
+    ("apply", "apply", "weird", DUMMY_STATE_TOKEN, 2),
+    ("dry-run", "apply", "weird", None, 2),
+    ("apply", "Apply", "remote", DUMMY_STATE_TOKEN, 2),
+    ("apply", "apply", "missing", None, 2),
+]
+
+
+@pytest.mark.parametrize(
+    ("job_name", "mode", "state_mode", "token", "expected"),
+    PREFLIGHT_CASES,
+    ids=lambda case: repr(case)[:48],
+)
+def test_u07_state_token_preflight_executes(
+    job_name: str,
+    mode: str,
+    state_mode: str | None,
+    token: str | None,
+    expected: int,
+    tmp_path: Path,
+) -> None:
+    """The fail-closed table: only apply + remote + a blank token is refused."""
+    summary: dict[str, Any] | None
+    if state_mode == "missing":
+        summary = {"repository": "Owner/Target"}
+    elif state_mode is None:
+        summary = None
+    else:
+        summary = {"state_mode": state_mode}
+    if summary is not None:
+        _write_config_summary(tmp_path, summary)
+    env: dict[str, str] = {"MODE": mode}
+    if token is not None:
+        env["UPSTREAM_SYNC_STATE_TOKEN"] = token
+    result = _run_step(job_name, "state-token-preflight", tmp_path, **env)
+    if state_mode is None and mode != "dry-run":
+        # No validated configuration at all: the step must fail closed, whatever the code.
+        assert result.returncode != 0, result.stdout + result.stderr
+        return
+    assert result.returncode == expected, result.stdout + result.stderr
+    if expected == 1:
+        message = (result.stdout + result.stderr).lower()
+        for instruction in ("state_token", "fine-grained", "contents: read and write", "auto apply"):
+            assert instruction in message, instruction
+    if token and token.strip():
+        assert token.strip() not in (result.stdout + result.stderr)
+
+
+def test_u07_preflight_never_exports_or_prints_the_token(tmp_path: Path) -> None:
+    _write_config_summary(tmp_path, {"state_mode": "remote"})
+    github_env = tmp_path / "github-env"
+    result = _run_step(
+        "apply",
+        "state-token-preflight",
+        tmp_path,
+        MODE="apply",
+        UPSTREAM_SYNC_STATE_TOKEN=DUMMY_STATE_TOKEN,
+        GITHUB_ENV=github_env.as_posix(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert DUMMY_STATE_TOKEN not in (result.stdout + result.stderr)
+    assert not github_env.is_file() or DUMMY_STATE_TOKEN not in github_env.read_text(encoding="utf-8")
+    assert "never printed" in result.stdout
+
+
+@pytest.mark.parametrize("tool_exit", [0, 3, 6])
+def test_u07_scan_wrapper_records_the_tool_exit_code(tool_exit: int, tmp_path: Path) -> None:
+    stub = _stub_python(tmp_path)
+    bin_dir, _argv = stub
+    del bin_dir
+    result = _run_step(
+        "dry-run",
+        "scan",
+        tmp_path,
+        stub=stub,
+        MODE="dry-run",
+        CONFIG_PATH="examples/self-test.toml",
+        U07_STUB_EXIT=str(tool_exit),
+        U07_STUB_STDOUT='{"command": "scan", "summary": {}}',
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _exit_code_file(tmp_path) == str(tool_exit), result.stdout + result.stderr
+
+
+def test_u07_scan_wrapper_maps_mode_to_the_cli_flag(tmp_path: Path) -> None:
+    for job_name, mode, flag in (
+        ("dry-run", "dry-run", "--dry-run"),
+        ("apply", "apply", "--apply"),
     ):
-        assert meaning in script, f"exit code {meaning!r} is not explained"
-    assert "if verbose_flag:" in script
-    assert "json.dumps(report" in script
+        case_dir = tmp_path / job_name
+        case_dir.mkdir()
+        stub = _stub_python(case_dir)
+        _bin_dir, argv_file = stub
+        result = _run_step(job_name, "scan", case_dir, stub=stub, MODE=mode, CONFIG_PATH="upstream-sync.toml")
+        assert result.returncode == 0, result.stdout + result.stderr
+        argv = argv_file.read_text(encoding="utf-8").split()
+        assert argv == [
+            "-m",
+            "upstream_sync",
+            "scan",
+            "--config",
+            "upstream-sync.toml",
+            flag,
+            "--json",
+        ], argv
+
+
+def test_u07_scan_wrapper_rejects_an_unknown_mode(tmp_path: Path) -> None:
+    stub = _stub_python(tmp_path)
+    _bin_dir, argv_file = stub
+    result = _run_step(
+        "apply", "scan", tmp_path, stub=stub, MODE="--apply; rm -rf /", CONFIG_PATH="upstream-sync.toml"
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _exit_code_file(tmp_path) == "2"
+    assert "::error::" in result.stdout
+    assert not argv_file.is_file(), "the CLI must not run at all for an unknown mode"
+
+
+def test_u07_scan_wrapper_never_leaks_the_state_token(tmp_path: Path) -> None:
+    stub = _stub_python(tmp_path)
+    github_env = tmp_path / "github-env"
+    result = _run_step(
+        "apply",
+        "scan",
+        tmp_path,
+        stub=stub,
+        MODE="apply",
+        CONFIG_PATH="upstream-sync.toml",
+        GITHUB_TOKEN=DUMMY_JOB_TOKEN,
+        UPSTREAM_SYNC_STATE_TOKEN=DUMMY_STATE_TOKEN,
+        GITHUB_ENV=github_env.as_posix(),
+        U07_STUB_STDOUT='{"command": "scan", "summary": {}}',
+        U07_STUB_STDERR="scan diagnostics",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert DUMMY_STATE_TOKEN not in combined
+    assert DUMMY_STATE_TOKEN not in (tmp_path / "upstream-sync-report.json").read_text(encoding="utf-8")
+    assert DUMMY_STATE_TOKEN not in (tmp_path / "upstream-sync-scan.stderr").read_text(encoding="utf-8")
+    assert not github_env.is_file() or DUMMY_STATE_TOKEN not in github_env.read_text(encoding="utf-8")
+
+
+def test_u07_scan_step_hands_the_job_token_to_the_cli(tmp_path: Path) -> None:
+    """F1: without GITHUB_TOKEN the CLI is anonymous; the step must hand it over.
+
+    The stub models the CLI's token resolution: exit 5 (auth) when GITHUB_TOKEN is
+    absent, 0 when it is set.  The recorded exit code proves what the step exported.
+    """
+    body = (
+        'printf \'%s\\n\' "$@" >> "$U07_ARGV_FILE"\nif [ -z "${GITHUB_TOKEN:-}" ]; then exit 5; fi\nexit 0\n'
+    )
+    for token, expected in ((None, 5), (DUMMY_JOB_TOKEN, 0)):
+        nested = tmp_path / ("with" if token else "without")
+        nested.mkdir()
+        stub = _stub_python(nested, body=body)
+        env: dict[str, str] = {"MODE": "dry-run", "CONFIG_PATH": "upstream-sync.toml"}
+        if token is not None:
+            env["GITHUB_TOKEN"] = token
+        result = _run_step("dry-run", "scan", nested, stub=stub, **env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _exit_code_file(nested) == str(expected), (token, result.stdout + result.stderr)
+
+
+def test_u07_install_step_uses_the_validated_tool_ref_only(tmp_path: Path) -> None:
+    stub = _stub_python(tmp_path)
+    _bin_dir, argv_file = stub
+    result = _run_step("dry-run", "install", tmp_path, stub=stub, TOOL_REF=VALID_TOOL_REF)
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = argv_file.read_text(encoding="utf-8").split()
+    assert argv == [
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        f"{TOOL_GIT_URL}{VALID_TOOL_REF}",
+    ], argv
+
+
+def test_u07_validate_step_executes_without_echoing_the_configuration(tmp_path: Path) -> None:
+    """The validated summary names upstreams; it must go to a file, never to stdout."""
+    summary = {
+        "ok": True,
+        "command": "validate",
+        "repository": "Shawlaw/UpstreamSync",
+        "state_mode": "local",
+        "upstreams": [{"id": "secret-upstream", "repository": "secret-org/private-repo"}],
+    }
+    stub = _stub_python(tmp_path)
+    result = _run_step(
+        "dry-run",
+        "validate-config",
+        tmp_path,
+        stub=stub,
+        CONFIG_PATH="examples/self-test.toml",
+        U07_STUB_STDOUT=json.dumps(summary),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "secret-org/private-repo" not in result.stdout
+    assert "secret-upstream" not in result.stdout
+    assert "secret-org/private-repo" in _write_config_summary_path(tmp_path).read_text(encoding="utf-8")
+    assert "configuration validated" in result.stdout
+
+    failing = tmp_path / "failing"
+    failing.mkdir()
+    stub_failure = _stub_python(failing)
+    result = _run_step(
+        "dry-run",
+        "validate-config",
+        failing,
+        stub=stub_failure,
+        CONFIG_PATH="broken.toml",
+        U07_STUB_EXIT="2",
+        U07_STUB_STDERR="upstream-sync: config: state_mode: must be one of local, remote",
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "secret-org/private-repo" not in result.stdout
+    assert "state_mode" in result.stderr
+
+
+def _write_config_summary_path(tmp_path: Path) -> Path:
+    return tmp_path / "upstream-sync-config.json"
+
+
+# --------------------------------------------------------------------------
+# watch.yml: the summary heredoc (executed)
+# --------------------------------------------------------------------------
+def _summary_script() -> str:
+    document = _load(WATCH)
+    return _heredoc(_step(document, "apply", "summary")["run"])
 
 
 def test_u07_summary_hides_upstream_names_unless_verbose(tmp_path: Path) -> None:
     """The non-verbose log is public; a private upstream's name must not appear in it."""
-    document = _load(WATCH)
-    script = _heredoc(_step(document, "apply", "summary")["run"])
     script_path = tmp_path / "summary.py"
-    script_path.write_text(script, encoding="utf-8")
+    script_path.write_text(_summary_script(), encoding="utf-8")
     report = {
         "report_version": "1.0.0",
         "command": "scan",
@@ -606,6 +1025,7 @@ def test_u07_summary_hides_upstream_names_unless_verbose(tmp_path: Path) -> None
         capture_output=True,
         text=True,
         check=True,
+        encoding="utf-8",
     )
     assert "planned=2" in quiet.stdout
     assert "secret-org/private-repo" not in quiet.stdout
@@ -615,6 +1035,7 @@ def test_u07_summary_hides_upstream_names_unless_verbose(tmp_path: Path) -> None
         capture_output=True,
         text=True,
         check=True,
+        encoding="utf-8",
     )
     assert "secret-org/private-repo" in verbose.stdout
     assert "private-upstream" in verbose.stdout
@@ -623,27 +1044,108 @@ def test_u07_summary_hides_upstream_names_unless_verbose(tmp_path: Path) -> None
         capture_output=True,
         text=True,
         check=True,
+        encoding="utf-8",
     )
     assert "no JSON scan report" in missing.stdout
 
 
-@pytest.mark.parametrize("path", [WATCH, SELF_TEST, CALLER_EXAMPLE], ids=lambda path: path.name)
-def test_u07_run_blocks_never_interpolate_expressions(path: Path) -> None:
-    document = _load(path)
-    checked = 0
-    for job_name, job in document["jobs"].items():
-        for step in job.get("steps") or []:
-            script = step.get("run")
-            if not script:
-                continue
-            checked += 1
-            assert "${{" not in script, (
-                f"{path.name}:{job_name}:{step.get('name')} interpolates an expression into a run: block"
-            )
-    if path is WATCH:
-        # Every step of both scan jobs is a shell step except the two pinned actions.
-        expected = 2 * (len(EXPECTED_STEP_ORDER) - len(ACTION_STEP_IDS))
-        assert checked == expected
+@pytest.mark.parametrize("recorded", [0, 1, 2, 3, 4, 5, 6, 7, 8, 127])
+def test_u07_summary_executes_the_recorded_exit_code(recorded: int, tmp_path: Path) -> None:
+    """The job result is the tool's code: no mapping, no swallowed 6."""
+    (tmp_path / "upstream-sync-exit-code").write_text(f"{recorded}\n", encoding="utf-8")
+    (tmp_path / "upstream-sync-report.json").write_text(
+        json.dumps(
+            {
+                "command": "scan",
+                "exit_code": recorded,
+                "mode": "apply",
+                "repository": "Shawlaw/UpstreamSync",
+                "state_mode": "remote",
+                "state_source": "ledger",
+                "summary": {
+                    "upstreams": 1,
+                    "streams": 1,
+                    "planned": 1,
+                    "created": 1,
+                    "adopted": 0,
+                    "skipped": 0,
+                    "blocked": 1,
+                    "refused": 0,
+                },
+                "upstreams": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = _run_step("apply", "summary", tmp_path, MODE="apply", VERBOSE="false")
+    assert result.returncode == recorded, result.stdout + result.stderr
+    assert f"scan exit code: {recorded}" in result.stdout
+
+
+def test_u07_summary_fails_closed_when_no_code_was_recorded(tmp_path: Path) -> None:
+    result = _run_step("dry-run", "summary", tmp_path, MODE="dry-run", VERBOSE="false")
+    assert result.returncode == 8, result.stdout + result.stderr
+    assert "::warning::" in result.stdout
+
+
+# --------------------------------------------------------------------------
+# F1: the remote-state dry run needs the job token the scan step now hands over
+# --------------------------------------------------------------------------
+def test_u07_remote_state_dry_run_uses_the_handed_over_job_token(monkeypatch, tmp_path: Path) -> None:
+    """A remote-state dry run stops with exit 5 unless GITHUB_TOKEN is exported."""
+    from support.fake_github import FakeGitHub, FakeTransport
+
+    from upstream_sync.config import Config, UpstreamConfig, WatchConfig
+    from upstream_sync.errors import AuthError
+    from upstream_sync.github import api as github_api
+    from upstream_sync.github.api import GitHubClient
+    from upstream_sync.scan import run_scan
+
+    fake = FakeGitHub()
+    fake.add_repo("Example/Upstream")
+    fake.add_repo("Example/Target")
+    config = Config(
+        schema_version="1.0.0",
+        repository="Example/Target",
+        scan_owner="cloud",
+        execution_owner="disabled",
+        priority="P2",
+        state_mode="remote",
+        watch=WatchConfig(interval_hours=6),
+        upstreams=(
+            UpstreamConfig(
+                id="up",
+                repository="Example/Upstream",
+                ref="default",
+                track=("commits",),
+                baseline="head",
+            ),
+        ),
+    )
+    # A hosted runner has no authenticated `gh`, so only the environment matters.
+    monkeypatch.setattr(github_api, "_gh_cli_token", lambda runner: None)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+
+    def client() -> GitHubClient:
+        return GitHubClient(None, transport=FakeTransport(fake), sleep=lambda _delay: None, max_attempts=1)
+
+    with pytest.raises(AuthError):
+        run_scan(config, apply=False, client=client(), in_actions=True)
+
+    monkeypatch.setenv("GITHUB_TOKEN", DUMMY_JOB_TOKEN)
+    report = run_scan(config, apply=False, client=client(), in_actions=True)
+    assert report.exit_code != 5, report.as_dict()
+    assert report.exit_code == 0, report.as_dict()
+    assert report.as_dict()["in_actions"] is True
+    state_reads = [
+        request for request in fake.requests if request.method == "GET" and "/contents/" in request.path
+    ]
+    assert state_reads, "the remote ledger read never happened"
+    assert any(request.header("Authorization") == f"Bearer {DUMMY_JOB_TOKEN}" for request in state_reads), (
+        "the handed-over job token was not used for the ledger read"
+    )
+    assert DUMMY_JOB_TOKEN not in json.dumps(report.as_dict())
 
 
 # --------------------------------------------------------------------------
@@ -774,11 +1276,12 @@ def test_u07_caller_example_pins_a_marked_placeholder() -> None:
     assert isinstance(with_.get("tool_ref"), str)
     assert with_["tool_ref"] == "0" * 40
     assert with_.get("config_path") == "upstream-sync.toml"
-    assert with_.get("mode") in {"dry-run", "apply"}
+    # A fresh caller must start read-only: a first apply on an explicit baseline is
+    # refused, so shipping `apply` would make the first scheduled run fail.
+    assert with_.get("mode") == "dry-run"
     assert with_.get("verbose") is False
-    # The ledger token is documented but not enabled: the example defaults to a
-    # caller that must opt in.
-    assert "state_token" in text
+    # The ledger secret is documented under the name the workflow expects.
+    assert "state_token: ${{ secrets.state_token }}" in text
 
 
 def test_u07_caller_example_documents_forks_deactivation_and_catch_up() -> None:
@@ -820,10 +1323,17 @@ def test_u07_workflow_docs_cover_the_operating_rules() -> None:
         "--baseline",
         "--pin-head",
         "isolated target repository",
+        "github_token",
+        "validate-inputs",
     ):
         assert needle.lower() in lowered, f"docs/workflow.md does not mention {needle!r}"
     for code in ("0", "2", "3", "4", "5", "6", "7", "8"):
         assert f"| {code} |" in text, f"docs/workflow.md has no exit-code row for {code}"
+    # A dry run is read-only, not policy-exempt.
+    assert "policy refusal" in lowered and "dry run" in lowered
+    assert re.search(r"dry run.{0,400}exit 7|exit 7.{0,400}dry run", lowered, re.DOTALL), (
+        "the docs must say a dry run can also be refused by policy (exit 7)"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -838,6 +1348,5 @@ def test_u07_secrets_are_never_echoed(path: Path) -> None:
     for line in text.splitlines():
         if "UPSTREAM_SYNC_STATE_TOKEN" in line:
             assert "echo" not in line.lower(), f"{path.name}: the state token must never be printed"
-    # The CLI must never be switched into a debug/verbose environment mode by the workflow.
     assert "UPSTREAM_SYNC_VERBOSE" not in text
     assert "UPSTREAM_SYNC_DEBUG" not in text

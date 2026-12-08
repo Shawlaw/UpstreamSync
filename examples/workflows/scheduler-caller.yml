@@ -32,8 +32,12 @@
 #   fine-grained PAT (contents read/write on the target repository only) as the
 #   `state_token` secret; with `state_mode = "local"` the ledger lives on the
 #   runner and dies with it, which is only useful for a one-shot dry run.
-# * Start with `mode: dry-run` to read the plan without writing anything, then
-#   switch to `apply` once the plan looks right.
+# * The example ships `mode: dry-run`: a dry run reads and plans but writes
+#   nothing, so the first scheduled runs are silent and safe. Switch to
+#   `mode: apply` once the plan looks right (and remember the ledger token for
+#   `state_mode = "remote"`); a first apply on an `explicit`-baseline config is
+#   refused with exit 7 until the baseline is chosen, so apply is never the right
+#   starting point.
 name: upstream-sync
 
 on:
@@ -61,11 +65,11 @@ jobs:
     uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@0000000000000000000000000000000000000000  # PLACEHOLDER: replace with the full 40-character commit SHA you reviewed
     with:
       config_path: upstream-sync.toml
-      mode: apply
+      mode: dry-run
       tool_ref: "0000000000000000000000000000000000000000"  # PLACEHOLDER: same full 40-character commit SHA as the `uses:` pin above
       verbose: false
     # Only needed for `state_mode = "remote"`: a fine-grained PAT with contents
     # read/write on the target repository only, stored as a repository secret.
     # Never pass GITHUB_TOKEN here — a job token cannot be scoped to the ledger.
     # secrets:
-    #   state_token: ${{ secrets.UPSTREAM_SYNC_STATE_TOKEN }}
+    #   state_token: ${{ secrets.state_token }}
