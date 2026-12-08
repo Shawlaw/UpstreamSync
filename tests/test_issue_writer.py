@@ -565,22 +565,91 @@ def test_u06_write_requires_an_explicit_matching_target() -> None:
     assert fake.repo(TARGET).issues == []
 
 
-def test_u06_create_task_issue_refuses_a_foreign_planned_target(ledgers: Any) -> None:
-    """The backend path is not exempt from the explicit-target rule."""
+def test_u06_create_task_issue_writes_to_the_target_not_the_scanned_upstream(ledgers: Any) -> None:
+    """``PlannedEvent.repo`` is the ledger's upstream key, never a write destination."""
     fake = _fake()
     task = _task()
     writer = _writer(fake)
     driver = _driver(ledgers(), writer)
-    planned = driver.plan(TARGET, REF, STREAM, [_event(task)]).events[0]
-    foreign = dataclasses.replace(planned, repo="Example/Other")
-
-    with pytest.raises(PolicyError):
-        writer.create_task_issue(foreign)
-    assert _post_issue_count(fake) == 0, "a foreign target must be refused before creating"
+    planned = driver.plan(UPSTREAM, REF, STREAM, [_event(task)]).events[0]
+    assert planned.repo == UPSTREAM, "the ledger keys the event by the scanned upstream"
 
     created = writer.create_task_issue(planned)
+
+    assert created.number == 1
+    assert len(fake.repo(TARGET).issues) == 1, "the issue is created in the configured target"
+    assert fake.repo(UPSTREAM).issues == [], "the scanned upstream is never written to"
+    writes = [(request.method, request.path) for request in fake.requests if request.method != "GET"]
+    assert writes == [
+        ("POST", f"/repos/{TARGET}/labels"),
+        ("POST", f"/repos/{TARGET}/issues"),
+    ], "no write may be addressed to the scanned upstream"
+    # The read/dedup side is target-scoped for the same reason.
+    snapshot = writer.find_task_issue(task["task_id"])
+    assert snapshot is not None and snapshot.number == created.number
+    assert writer.read_issue(created.number) is not None
+
+
+def test_u06_driver_run_keyed_by_upstream_writes_into_the_target(ledgers: Any) -> None:
+    """End-to-end: the driver's upstream key must not leak into the write destination."""
+    fake = _fake()
+    task = _task()
+    ledger = ledgers()
+    writer = _writer(fake)
+    driver = _driver(ledger, writer)
+
+    outcome = driver.run(UPSTREAM, REF, STREAM, [_event(task)])
+
+    assert outcome.created == (task["task_id"],)
+    assert outcome.repo == UPSTREAM
+    assert len(fake.repo(TARGET).issues) == 1
+    assert fake.repo(UPSTREAM).issues == []
+    cursor = ledger.get_cursor(UPSTREAM, REF, STREAM)
+    assert cursor is not None and cursor.position == 1
+    assert ledger.get_cursor(TARGET, REF, STREAM) is None, "cursors stay keyed by the upstream"
+    intent = ledger.get_intent(task["task_id"])
+    assert intent is not None and intent.repo == UPSTREAM
+    again = _driver(ledger, writer).run(UPSTREAM, REF, STREAM, [_event(task)])
+    assert again.skipped == (task["task_id"],)
+    assert len(fake.repo(TARGET).issues) == 1
+
+
+@pytest.mark.parametrize("event_repo", [TARGET, UPSTREAM])
+def test_u06_create_task_issue_refuses_a_payload_for_another_target(ledgers: Any, event_repo: str) -> None:
+    """The payload's repository must equal the configured target, whatever event.repo says."""
+    fake = _fake()
+    other = _task(repository="Example/Other")
+    writer = _writer(fake)
+    driver = _driver(ledgers(), writer)
+    planned = driver.plan(event_repo, REF, STREAM, [_event(other)]).events[0]
+
+    with pytest.raises(PolicyError) as caught:
+        writer.create_task_issue(planned)
+
+    assert "payload and the write target must agree" in str(caught.value)
+    assert fake.requests == [], "the refusal happens before any client call"
+    assert fake.repo(TARGET).issues == []
+
+
+def test_u06_dedup_and_reads_are_scoped_to_the_target(ledgers: Any) -> None:
+    """An envelope in the scanned upstream repository is not the tracker issue."""
+    fake = _fake()
+    task = _task()
+    upstream_issue = fake.repo(UPSTREAM).add_issue(title="upstream copy", body=render_issue_body(task))
+    writer = _writer(fake)
+    driver = _driver(ledgers(), writer)
+
+    assert writer.find_task_issue(task["task_id"]) is None, "dedup searches the target only"
+    assert writer.read_issue(upstream_issue["number"]) is None, "reads are target-scoped"
+
+    planned = driver.plan(UPSTREAM, REF, STREAM, [_event(task)]).events[0]
+    created = writer.create_task_issue(planned)
+
     assert created.number == 1
     assert len(fake.repo(TARGET).issues) == 1
+    assert len(fake.repo(UPSTREAM).issues) == 1, "the upstream issue is left untouched"
+    found = writer.find_task_issue(task["task_id"])
+    assert found is not None and found.number == created.number
 
 
 def test_u06_create_task_issue_rejects_an_event_task_id_mismatch(ledgers: Any) -> None:

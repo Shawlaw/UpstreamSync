@@ -7,10 +7,13 @@ the next one is allowed to run.
 
 The pipeline (``write`` and its driver-facing twin ``create_task_issue``)
 -----------------------------------------------------------------------
-1. **Explicit target.**  Every write takes ``target`` and refuses unless it equals
-   ``config.repository`` (``PolicyError``, exit 7).  There is no ambient default and
-   no "current repository": a missing target is a ``TypeError`` (it is a required
-   keyword argument) and an explicit ``None`` is a ``ConfigError`` (exit 2).
+1. **Explicit target.**  The direct ``write(task, *, target, ...)`` API takes ``target``
+   explicitly and refuses unless it equals ``config.repository`` (``PolicyError``,
+   exit 7); there is no ambient default and no "current repository" (a missing target
+   is a ``TypeError``, an explicit ``None`` a ``ConfigError``).  The driver-facing
+   ``create_task_issue(event)`` takes the same target from ``config.repository``:
+   ``PlannedEvent.repo`` is the ledger's *scanned upstream* key, never a write
+   destination, so no adapter is needed to run a real upstream scan.
 2. **Payload re-validation.**  The payload is re-checked against the frozen contract
    with :func:`upstream_sync.contracts.validate` *and*
    :func:`upstream_sync.contracts.verify_task_identity` immediately before writing.
@@ -400,6 +403,14 @@ class IssueWriter:
     def create_task_issue(self, event: PlannedEvent) -> CreatedIssue:
         """Create the issue for one planned event (the only side effect in a scan).
 
+        ``PlannedEvent.repo`` is the **scanned upstream** repository - the ledger keys
+        cursors and intents by ``(upstream repo, ref, stream)`` and the driver is
+        invoked as ``ScanDriver.run(upstream_repo, ...)`` - so it is never a write
+        destination and is deliberately not consulted here.  The write target is always
+        ``config.repository``; the payload's own ``repository`` field, which the
+        contract identity binds, must agree with it (checked by :meth:`_prepare`), so a
+        real upstream scan needs no adapter.
+
         The create path re-runs the entire pipeline (target, contract, allowlist,
         identity hygiene, visibility, dedup, labels) rather than trusting that the
         driver validated anything.  The returned ``body`` is the body that was
@@ -413,7 +424,7 @@ class IssueWriter:
                 "the planned event carries no task payload",
                 detail=f"{event.task_id}: a create needs the contract task to render",
             )
-        prepared = self._prepare(event.payload, target=event.repo)
+        prepared = self._prepare(event.payload, target=self.target)
         if prepared.task_id != event.task_id:
             raise ContractError(
                 "the planned event's task id does not match its payload",
