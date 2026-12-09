@@ -40,8 +40,9 @@ Verified by this tree:
   and the release tooling;
 * `upstream-sync contract verify` on the bundled contract, and on a wheel installed with pip into a
   clean virtual environment (`python tools/release.py build`, `python tools/release.py verify`);
-* **the reusable workflow, run on GitHub four times** against commit
-  `4644b22b72593d83d9fcad9f705a9d13bc038111` of this repository, with `examples/self-test.toml`:
+* **the reusable workflow, run on GitHub four times** with `examples/self-test.toml` (the first run
+  at `e5a67bf166cba607f8eb280b684d4c5a7775bad6`, the other three at
+  `4644b22b72593d83d9fcad9f705a9d13bc038111`):
   * [48320315175](https://github.com/Shawlaw/UpstreamSync/actions/runs/48320315175) — dry run
     **failed**, and found a real defect: pip byte-compiles the embedded contract, which made the
     installed `contract verify` reject an unexpected `.pyc` file. That defect was fixed in #16
@@ -54,7 +55,7 @@ Verified by this tree:
   * [48331166553](https://github.com/Shawlaw/UpstreamSync/actions/runs/48331166553) — an `apply`
     run **failed by design**: the CLI refused with `scan exit code: 2` ("a cloud scanner needs
     shared remote state") before any read or write;
-  * two concurrent dispatches were serialised by the workflow's concurrency group;
+  * a second dispatch queued behind a running one and both completed;
 * read-only dry runs: the self-test configuration performs real, read-only GitHub API calls for a
   first baseline and writes nothing.
 
@@ -65,8 +66,9 @@ Verified by this tree:
   the remote `upstream-state` ledger CAS and duplicate suppression across real runs still need an
   isolated target repository, a `state_mode = "remote"` configuration and a dedicated
   `state_token` secret — plus the operator's explicit authorization.
-* nothing has been published or tagged; the Actions runs above were executed at commit
-  `4644b22...`, not at the artefact commit, and they are not a release;
+* nothing has been published or tagged; the Actions runs above were executed at `e5a67bf...`
+  (the first run) and `4644b22...` (the other three), not at the artefact commit, and they are
+  not a release;
 * macOS is untested (CI covers Linux and Windows);
 * release-candidate artefacts are not signed or attested; the SBOM is descriptive, not an
   attestation, and wheel/sdist/SBOM bytes depend on the build backend that produced them

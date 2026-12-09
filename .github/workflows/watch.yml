@@ -120,7 +120,7 @@ permissions:
 
 # One scan at a time per repository: a queued run waits instead of cancelling the
 # running one, because an interrupted apply could leave an unconfirmed issue write
-# behind (PROTOCOL.md §状态机 / §Claim 与证据).
+# behind (PROTOCOL.md §状态机, PROTOCOL.md §Claim 与证据).
 #
 # The group is hard-baked and the caller MUST NOT reuse it. GitHub cancels a run
 # that holds a concurrency group at workflow level and then calls a reusable

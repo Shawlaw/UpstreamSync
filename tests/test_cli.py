@@ -1060,7 +1060,7 @@ def test_u09_documented_exit_codes_match_the_cli(
     assert main(["scan", "--config", str(path), "--apply"]) == 7
     capsys.readouterr()
 
-    # exit 2: a configuration the scan cannot run (cloud scanner with local state, in Actions).
+    # exit 2 inside Actions: a cloud scanner configured with local state (no shared ledger).
     cloud = _write_config(
         tmp_path,
         _U01_CONFIG.replace('scan_owner = "local"', 'scan_owner = "cloud"'),
@@ -1069,6 +1069,11 @@ def test_u09_documented_exit_codes_match_the_cli(
     monkeypatch.setattr("upstream_sync.runtime.in_github_actions", lambda: True)
     assert main(["scan", "--config", str(cloud), "--apply"]) == 2
     capsys.readouterr()
+
+    # exit 7 outside Actions: the same cloud scan must run through the reusable workflow.
+    monkeypatch.setattr("upstream_sync.runtime.in_github_actions", lambda: False)
+    assert main(["scan", "--config", str(cloud), "--apply"]) == 7
+    assert "must run through the reusable workflow" in capsys.readouterr().err
 
     # exit 6: a missing upstream ref is caught inside scan and reported as ref-missing.
     missing_ref = _write_config(

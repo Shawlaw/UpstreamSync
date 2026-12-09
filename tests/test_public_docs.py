@@ -137,23 +137,72 @@ INTERNAL_LABEL_PATTERN = re.compile(
     r"|\breview (?:round \d|F\d)\b"
 )
 
-#: A public ``PROTOCOL.md §<section>`` citation; CJK inside this span is allowed outside tests.
-PROTOCOL_CITATION = re.compile(r"PROTOCOL\.md[\s`'\"]*§[^`\"'()\[\],;:]*")
+#: The frozen protocol whose section headings are the only valid ``§`` citation names.
+PROTOCOL_PATH = REPO_ROOT / "contracts" / "issue-task" / "v1" / "PROTOCOL.md"
+
+
+def protocol_sections() -> frozenset[str]:
+    """The ``## <name>`` headings of the frozen protocol, e.g. ``幂等键``/``Claim 与证据``."""
+    headings: list[str] = []
+    for line in PROTOCOL_PATH.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^##\s+(.+?)\s*$", line)
+        if match is not None:
+            headings.append(match.group(1))
+    if not headings:  # pragma: no cover - the frozen file always has them
+        raise AssertionError(f"no section headings found in {PROTOCOL_PATH}")
+    return frozenset(headings)
+
+
+def _protocol_known_pattern() -> re.Pattern[str]:
+    names = sorted(protocol_sections(), key=len, reverse=True)
+    return re.compile(rf"PROTOCOL\.md[\s`'\"]*§(?:{'|'.join(re.escape(name) for name in names)})")
+
+
+#: A public ``PROTOCOL.md §<section>`` citation (known headings only); CJK inside it is allowed.
+PROTOCOL_CITATION = _protocol_known_pattern()
+#: The citation introducer; the section name that follows is validated separately.
+PROTOCOL_REFERENCE = re.compile(r"PROTOCOL\.md[\s`'\"]*§")
 
 CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+")
 
-#: ``something.md`` mentioned in prose, not part of a URL (URLs are skipped by the lookbehind).
-MD_REFERENCE = re.compile(r"(?<![\w:/.-])((?:\.\./)*[A-Za-z0-9_][A-Za-z0-9_./-]*\.md)")
+#: A ``something.md`` reference in prose, including ``./x.md``, ``/x.md`` and ``FOO.MD`` forms.
+MD_REFERENCE = re.compile(
+    r"(?<![\w:.-])((?:\.{1,2}/)*/?[A-Za-z0-9_][A-Za-z0-9_./-]*\.md)",
+    re.IGNORECASE,
+)
+#: URLs are masked before reference matching so a URL path is never read as a repository path.
+URL = re.compile(r"https?://[^\s<>()\"']+")
 
 
 # --------------------------------------------------------------------------
 # text decoding (UTF-8 by default, UTF-16/32 when a BOM or NUL pattern says so)
 # --------------------------------------------------------------------------
+def _guess_wide_encoding(data: bytes) -> str | None:
+    """Guess a BOM-less UTF-32/UTF-16 byte order from the position of its NUL bytes."""
+    length = len(data)
+    if length >= 4 and length % 4 == 0:
+        groups = [data[index::4] for index in range(4)]
+        ratios = [chunk.count(0) / max(1, len(chunk)) for chunk in groups]
+        if ratios[1] > 0.8 and ratios[2] > 0.8 and ratios[3] > 0.8:
+            return "utf-32-le"
+        if ratios[0] > 0.8 and ratios[1] > 0.8 and ratios[2] > 0.8:
+            return "utf-32-be"
+    if length >= 2 and length % 2 == 0:
+        even = data[0::2].count(0) / (length / 2)
+        odd = data[1::2].count(0) / (length / 2)
+        if odd > 0.8 and even < 0.2:
+            return "utf-16-le"
+        if even > 0.8 and odd < 0.2:
+            return "utf-16-be"
+    return None
+
+
 def decode_text(data: bytes) -> str | None:
     """Decode a tracked file as text, or return ``None`` for binary content.
 
-    UTF-16 bodies are decoded rather than skipped: a file cannot evade the marker scan by being
-    saved in another encoding.
+    UTF-16/32 bodies are decoded whether or not they carry a BOM: a file cannot evade the marker
+    scan by being saved in another encoding.  BOM-less wide encodings are recognised by their
+    NUL-byte pattern (ASCII text in those encodings is mostly NULs at fixed positions).
     """
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig", errors="replace")
@@ -161,16 +210,26 @@ def decode_text(data: bytes) -> str | None:
         return data.decode("utf-32", errors="replace")
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16", errors="replace")
+    guessed = _guess_wide_encoding(data)
+    if guessed is not None:
+        try:
+            decoded = data.decode(guessed)
+        except UnicodeDecodeError:
+            decoded = None
+        if decoded is not None and "\x00" not in decoded:
+            return decoded
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
     if data.count(b"\x00") > max(1, len(data) // 8):
-        for encoding in ("utf-16-le", "utf-16-be"):
+        for encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
             try:
-                return data.decode(encoding)
+                decoded = data.decode(encoding)
             except UnicodeDecodeError:
                 continue
+            if "\x00" not in decoded:
+                return decoded
     return None
 
 
@@ -227,11 +286,82 @@ def scan_labels(text: str) -> list[tuple[int, str]]:
 
 
 def scan_cjk(text: str) -> list[tuple[int, str]]:
-    """Return ``(line_number, run)`` for CJK text that is not part of a PROTOCOL.md citation."""
+    """Return ``(line_number, run)`` for CJK text outside a **valid** PROTOCOL.md citation.
+
+    ``PROTOCOL_CITATION`` only masks real headings, so ``PROTOCOL.md §不存在的章节`` keeps its
+    CJK visible and is reported as a CJK finding as well as an invalid citation.
+    """
     findings: list[tuple[int, str]] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
         masked = PROTOCOL_CITATION.sub(lambda match: " " * len(match.group(0)), line)
         findings.extend((line_number, match.group(0)) for match in CJK.finditer(masked))
+    return findings
+
+
+def scan_protocol_citations(text: str) -> list[tuple[int, str]]:
+    """Return ``(line_number, section)`` for every PROTOCOL.md citation that is not a heading.
+
+    The section name is validated against the real ``##`` headings of the frozen protocol:
+    ``PROTOCOL.md §幂等键`` is valid, ``PROTOCOL.md §不存在的章节`` is not.
+    """
+    known = sorted(protocol_sections(), key=len, reverse=True)
+    findings: list[tuple[int, str]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for match in PROTOCOL_REFERENCE.finditer(line):
+            rest = line[match.end() :]
+            heading = next((name for name in known if rest.startswith(name)), None)
+            if heading is not None:
+                continue
+            token = re.match(r"[^\s`\"'()\[\],;:]+", rest)
+            findings.append((line_number, token.group(0) if token else rest[:20]))
+    return findings
+
+
+def _folded(tracked: set[str]) -> dict[str, str]:
+    return {name.casefold(): name for name in tracked}
+
+
+def _resolve_reference(token: str, source: str, tracked: set[str]) -> bool:
+    if token.startswith(("http://", "https://")):
+        return True
+    normalized = token.replace("\\", "/").lstrip("/")
+    normalized = re.sub(r"^(?:\./)+", "", normalized)
+    candidates = [normalized]
+    source_directory = Path(source).parent
+    if str(source_directory) not in ("", "."):
+        candidates.append((source_directory / normalized).as_posix())
+    folded = _folded(tracked)
+    for candidate in candidates:
+        # Normalise ``docs/../contracts/x.md`` without touching the filesystem.
+        parts: list[str] = []
+        for part in candidate.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if parts:
+                    parts.pop()
+                continue
+            parts.append(part)
+        joined = "/".join(parts)
+        if joined in tracked or joined.casefold() in folded:
+            return True
+    basename = Path(normalized).name
+    matches = [name for name in tracked if Path(name).name == basename]
+    if len(matches) == 1:
+        return True
+    case_matches = [name for name in tracked if Path(name).name.casefold() == basename.casefold()]
+    return len(case_matches) == 1
+
+
+def dangling_references(text: str, source: str, tracked: set[str]) -> list[tuple[int, str]]:
+    """Return ``(line_number, token)`` for every ``.md`` reference that is not a tracked file."""
+    findings: list[tuple[int, str]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        masked = URL.sub(lambda match: " " * len(match.group(0)), line)
+        for match in MD_REFERENCE.finditer(masked):
+            token = match.group(1)
+            if not _resolve_reference(token, source, tracked):
+                findings.append((line_number, token))
     return findings
 
 
@@ -249,43 +379,6 @@ def _tracked_set(root: Path) -> set[str]:
     if root == REPO_ROOT:
         return {path.relative_to(root).as_posix() for path in tracked_files()}
     return _tracked_under(root)
-
-
-def _resolve_reference(token: str, source: str, tracked: set[str]) -> bool:
-    if token.startswith(("http://", "https://")):
-        return True
-    normalized = Path(token).as_posix().lstrip("./")
-    candidates = [normalized]
-    source_directory = Path(source).parent
-    if str(source_directory) not in ("", "."):
-        candidates.append((source_directory / token).as_posix())
-    for candidate in candidates:
-        # Normalise ``docs/../contracts/x.md`` without touching the filesystem.
-        parts: list[str] = []
-        for part in candidate.split("/"):
-            if part in ("", "."):
-                continue
-            if part == "..":
-                if parts:
-                    parts.pop()
-                continue
-            parts.append(part)
-        if "/".join(parts) in tracked:
-            return True
-    basename = Path(token).name
-    matches = [name for name in tracked if Path(name).name == basename]
-    return len(matches) == 1
-
-
-def dangling_references(text: str, source: str, tracked: set[str]) -> list[tuple[int, str]]:
-    """Return ``(line_number, token)`` for every ``.md`` reference that is not a tracked file."""
-    findings: list[tuple[int, str]] = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
-        for match in MD_REFERENCE.finditer(line):
-            token = match.group(1)
-            if not _resolve_reference(token, source, tracked):
-                findings.append((line_number, token))
-    return findings
 
 
 # --------------------------------------------------------------------------
@@ -346,6 +439,11 @@ def scan_file(path: Path, *, root: Path | None = None, tracked: set[str] | None 
         for line_number, found in scan_labels(text):
             violations.append(f"{label}:{line_number}: forbidden internal label {found!r}")
     if not is_cjk_exempt(label):
+        for line_number, section in scan_protocol_citations(text):
+            violations.append(
+                f"{label}:{line_number}: PROTOCOL.md citation names a section that is "
+                f"not a heading: {section!r}"
+            )
         for line_number, run in scan_cjk(text):
             violations.append(f"{label}:{line_number}: CJK text outside a PROTOCOL.md citation: {run!r}")
     if not is_reference_exempt(label):
@@ -459,6 +557,16 @@ def test_utf16_body_is_decoded_and_scanned(tmp_path: Path) -> None:
     planted.write_bytes("harmless\nplanted codex marker\n".encode("utf-16"))
     violations = scan_file(planted, root=tmp_path)
     assert any("codex" in violation for violation in violations), violations
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_bomless_wide_encoding_is_decoded_and_scanned(tmp_path: Path, encoding: str) -> None:
+    """A file cannot evade the scan by being saved as BOM-less UTF-16 or UTF-32."""
+    planted = tmp_path / "docs" / f"wide-{encoding}.md"
+    planted.parent.mkdir()
+    planted.write_bytes("harmless\nplanted codex marker\n".encode(encoding))
+    violations = scan_file(planted, root=tmp_path)
+    assert any("codex" in violation for violation in violations), (encoding, violations)
 
 
 def test_line_exemptions_are_narrow(tmp_path: Path) -> None:
@@ -586,6 +694,24 @@ def test_cjk_rule_allows_protocol_section_names_only() -> None:
     assert findings and "内部样例文本" in findings[0][1]
 
 
+def test_protocol_citation_sections_must_be_real_headings() -> None:
+    sections = protocol_sections()
+    assert "幂等键" in sections and "Claim 与证据" in sections
+    assert scan_protocol_citations("see PROTOCOL.md §幂等键 and PROTOCOL.md §Claim 与证据") == []
+    findings = scan_protocol_citations("see PROTOCOL.md §不存在的章节")
+    assert findings and "不存在的章节" in findings[0][1]
+    # An invalid citation does not mask its CJK: the same text is a CJK finding too.
+    assert scan_cjk("see PROTOCOL.md §不存在的章节")
+
+
+def test_invalid_protocol_citation_in_a_public_file_is_reported(tmp_path: Path) -> None:
+    planted = tmp_path / "docs" / "citation.md"
+    planted.parent.mkdir()
+    planted.write_text("see PROTOCOL.md §不存在的章节\n", encoding="utf-8")
+    violations = scan_file(planted, root=tmp_path)
+    assert any("not a heading" in violation and "不存在的章节" in violation for violation in violations)
+
+
 def test_cjk_rule_is_enforced_on_public_files_and_exempt_for_tests(tmp_path: Path) -> None:
     public = tmp_path / "docs" / "quoted.md"
     public.parent.mkdir()
@@ -615,6 +741,17 @@ def test_dangling_rule_resolves_basename_unique_and_relative_paths() -> None:
     assert dangling_references("read PROTOCOL.md", "docs/design.md", tracked) == []
     assert dangling_references("read ../contracts/issue-task/v1/PROTOCOL.md", "docs/design.md", tracked) == []
     assert dangling_references("read docs/nope.md", "README.md", tracked) == [(1, "docs/nope.md")]
+
+
+def test_dangling_rule_sees_relative_absolute_and_uppercase_forms() -> None:
+    """``./x.md``, ``/x.md`` and ``FOO.MD`` are references too, so a dead one must be reported."""
+    tracked = {"docs/design.md"}
+    assert dangling_references("read ./docs/design.md", "README.md", tracked) == []
+    assert dangling_references("read /docs/design.md", "README.md", tracked) == []
+    assert dangling_references("read DOCS/DESIGN.md", "README.md", tracked) == []
+    assert dangling_references("read ./missing.md", "README.md", tracked) == [(1, "./missing.md")]
+    assert dangling_references("read /missing.md", "README.md", tracked) == [(1, "/missing.md")]
+    assert dangling_references("read MISSING.MD", "README.md", tracked) == [(1, "MISSING.MD")]
 
 
 def test_urls_are_not_treated_as_document_references() -> None:

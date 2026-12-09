@@ -9,12 +9,15 @@ Why this exists
     that claim, so "it builds" is a command a reviewer can re-run.
 
 Commands
-    python tools/release.py build --out DIR
+    python tools/release.py build --out DIR [--builder auto|build|stdlib]
         Refuses a dirty working tree (``git status --porcelain`` must be empty), then builds
-        the sdist and the wheel from the committed tree.  ``python -m build`` is used when it
-        is installed; otherwise a deterministic stdlib fallback writes a PEP 427 wheel and a
-        PEP 517-compatible sdist directly (no network, same bytes for the same tree).  Finally
-        writes ``DIR/SBOM.json`` (CycloneDX 1.5-style, stdlib only) and ``DIR/SHA256SUMS``.
+        the sdist and the wheel from the committed tree.  ``--builder`` selects the backend:
+        ``auto`` (default) uses ``python -m build`` when it is importable and the stdlib
+        fallback otherwise, ``build`` requires ``python -m build`` (and fails with exit 2 when
+        it is not installed), ``stdlib`` always uses the deterministic fallback.  The choice is
+        printed and recorded in the SBOM (``upstream-sync:build.builder``); artefact bytes
+        depend on it (see ``docs/PINS.md``).  Finally writes ``DIR/SBOM.json`` (CycloneDX
+        1.5-style, stdlib only) and ``DIR/SHA256SUMS``.
 
     python tools/release.py verify --dir DIR
         Creates a *fresh* temporary virtual environment, installs the wheel with **pip**

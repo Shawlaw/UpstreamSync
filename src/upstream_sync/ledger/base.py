@@ -1353,7 +1353,7 @@ class ScanDriver:
         """Renew the writer leases when less than a third of the TTL is left.
 
         A scan that outlives ``lease_seconds`` looks dead: another runner may take the
-        repository over (PROTOCOL.md §Claim), which is legal but wasteful.  Renewing between
+        repository over (PROTOCOL.md §Claim 与证据), which is legal but wasteful.  Renewing between
         events keeps a long scan *and* a recovered crash distinguishable; the write cost is one
         lease update per third of the TTL, not per event.
         """

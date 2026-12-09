@@ -87,7 +87,7 @@ from .transport import (
 PER_PAGE = 100
 #: Hard cap on pages followed for one logical list; a loop is an error, not an end.
 MAX_PAGINATION_PAGES = 1000
-#: Branch that stores the remote ledger document (PROTOCOL.md §状态与幂等).
+#: Branch that stores the remote ledger document (PROTOCOL.md §Claim 与证据).
 STATE_REF = "upstream-state"
 #: Path of the ledger document inside :data:`STATE_REF`.
 STATE_LEDGER_PATH = ".upstream-sync/state.json"

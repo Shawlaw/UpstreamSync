@@ -89,8 +89,9 @@ consumer surface, and the packaging/documentation needed to hand it to another r
 ### Verified
 
 - **The reusable workflow has been run on GitHub.** Four real runs of
-  `.github/workflows/self-test.yml` → `watch.yml` at commit
-  `4644b22b72593d83d9fcad9f705a9d13bc038111`, against `examples/self-test.toml`:
+  `.github/workflows/self-test.yml` → `watch.yml` with `examples/self-test.toml`: the first run at
+  `e5a67bf166cba607f8eb280b684d4c5a7775bad6` (the #15 merge), the other three at
+  `4644b22b72593d83d9fcad9f705a9d13bc038111`:
   [48320315175](https://github.com/Shawlaw/UpstreamSync/actions/runs/48320315175) dry run
   **failed** and exposed the pip byte-compilation defect fixed above;
   [48330813590](https://github.com/Shawlaw/UpstreamSync/actions/runs/48330813590) dry run
@@ -99,8 +100,7 @@ consumer surface, and the packaging/documentation needed to hand it to another r
   repeat dry run **succeeded** with identical results and wrote nothing;
   [48331166553](https://github.com/Shawlaw/UpstreamSync/actions/runs/48331166553) `apply` run
   **failed by design** (`scan exit code: 2`, "a cloud scanner needs shared remote state") before
-  any read or write. Two concurrent dispatches were serialised by the workflow's concurrency
-  group.
+  any read or write. A second dispatch queued behind a running one and both completed.
 - The fresh-install proof (`tools/release.py verify`) installs the wheel with pip into a clean
   virtual environment and passes: byte-compilation evidence, `--version`, embedded-contract
   verification, `--against` and every `--help`.

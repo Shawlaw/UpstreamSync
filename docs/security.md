@@ -106,7 +106,7 @@ should be writable only by that trusted control layer.
 
 If the permissions cannot be isolated this way, **disable automatic apply** rather than broadening
 the job token. The workflow enforces this: `mode: apply` with remote state and no `state_token`
-fails in the preflight step (exit `1`) before any read or write.
+fails in the preflight step (exit `1`) before the scan step reads the API or writes anything (checkout, dependency installation and configuration validation run before it).
 
 Tokens should be least-privilege per role: no `actions`, no pull-request, no release and no
 administration permission is needed by any step. A repository fork does not automatically receive

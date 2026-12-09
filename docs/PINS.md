@@ -128,11 +128,19 @@ The wheel, sdist and SBOM bytes depend on the **build backend**, not only on the
   PEP 517-compatible sdist assembled from the committed tree), and `--builder auto` picks
   `python -m build` when it is importable and the fallback otherwise.
 
-Both carry the same package files and the same metadata fields (name, version, summary, license
-expression/file, requires-python, classifiers, keywords, project URLs, the README as the long
-description, runtime dependencies), but their dist-info bytes differ (metadata version,
-`WHEEL` generator line, `RECORD` ordering), so **the artefact hashes differ**. `release.py build`
-prints the builder it used, records it in `SBOM.json`
+Both carry the same package files and the same core metadata (name, version, summary,
+requires-python, classifiers, keywords, project URLs, the README as the long description, runtime
+dependencies and the licence file). The dist-info bytes still differ, and so do the artefact
+hashes:
+
+* `python -m build`/hatchling emits `Metadata-Version: 2.5`, the **full licence text** from
+  `[project].license.file`, and the optional-dependencies **`dev` extra** (`Provides-Extra: dev`
+  plus its conditional `Requires-Dist` lines);
+* the stdlib fallback emits `Metadata-Version: 2.4` with `License-Expression: MIT` and
+  `License-File: LICENSE` (no full licence text) and does **not** list the `dev` extra;
+* the `WHEEL` generator line and the `RECORD` ordering differ as well.
+
+`release.py build` prints the builder it used, records it in `SBOM.json`
 (`upstream-sync:build.builder`), and `docs/PINS.md` (this section) is the authoritative statement
 that a release note must name the builder together with the commit. Within one builder the build
 is deterministic for a committed tree (the fallback wheel is byte-identical across rebuilds; the
