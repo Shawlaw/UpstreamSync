@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -915,3 +916,105 @@ def test_u08_export_jsonl_writes_one_task_per_line(
     assert len(out.splitlines()) == 2
     parsed = taskgen.parse_jsonl(out)  # the strict parser is what the consumer runs
     assert [task["task_id"] for task in parsed] == [first["task_id"], second["task_id"]]
+
+
+# --------------------------------------------------------------------------
+# U09: contract verify --against proves consumer compatibility (or names every difference)
+# --------------------------------------------------------------------------
+def _vendored_copy(tmp_path: Path) -> Path:
+    destination = tmp_path / "vendored" / "issue-task" / "v1"
+    shutil.copytree(CONTRACT, destination)
+    return destination
+
+
+def _rewrite_sums_for(copy: Path, name: str) -> None:
+    """Make the copy internally consistent after changing ``name`` (updated SHA256SUMS)."""
+    sums_path = copy / "SHA256SUMS"
+    digest = hashlib.sha256((copy / name).read_bytes()).hexdigest()
+    lines = sums_path.read_bytes().split(b"\n")
+    for index, line in enumerate(lines):
+        if line.endswith(b"  " + name.encode()):
+            lines[index] = digest.encode() + b"  " + name.encode()
+    sums_path.write_bytes(b"\n".join(lines))
+
+
+def test_u09_contract_verify_against_identical_copy_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    assert main(["contract", "verify", "--against", str(copy)]) == 0
+    out = capsys.readouterr().out
+    assert "contract OK" in out
+    assert "against OK" in out
+
+
+def test_u09_contract_verify_against_identical_copy_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    assert main(["contract", "verify", "--against", str(copy), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["against"]["identical"] is True
+    assert payload["against"]["file_count"] == payload["file_count"]
+    assert payload["against"]["contract_dir"] == str(copy)
+
+
+def test_u09_contract_verify_against_changed_byte_exits_three_and_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A changed byte with a stale SHA256SUMS must name the tampered file."""
+    copy = _vendored_copy(tmp_path)
+    protocol = copy / "PROTOCOL.md"
+    protocol.write_bytes(protocol.read_bytes() + b"\n")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    err = capsys.readouterr().err
+    assert "PROTOCOL.md" in err
+    assert "mismatch" in err
+
+
+def test_u09_contract_verify_against_consistent_but_different_copy_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A copy that verifies internally but differs from the authority must still be exit 3."""
+    copy = _vendored_copy(tmp_path)
+    protocol = copy / "PROTOCOL.md"
+    protocol.write_bytes(protocol.read_bytes() + b"\n")
+    _rewrite_sums_for(copy, "PROTOCOL.md")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    err = capsys.readouterr().err
+    assert "different content: PROTOCOL.md" in err
+
+
+def test_u09_contract_verify_against_missing_file_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    (copy / "PROTOCOL.md").unlink()
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "PROTOCOL.md" in capsys.readouterr().err
+
+
+def test_u09_contract_verify_against_extra_file_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    (copy / "UNEXPECTED.txt").write_text("planted\n", encoding="utf-8")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "UNEXPECTED.txt" in capsys.readouterr().err
+
+
+def test_u09_contract_verify_against_without_the_flag_still_works(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The compatibility flag is optional: the original command surface is unchanged."""
+    assert main(["contract", "verify"]) == 0
+    out = capsys.readouterr().out
+    assert "against OK" not in out
+
+
+def test_u09_contract_verify_help_documents_against(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["contract", "verify", "--help"])
+    assert excinfo.value.code == 0
+    assert "--against" in " ".join(capsys.readouterr().out.split())

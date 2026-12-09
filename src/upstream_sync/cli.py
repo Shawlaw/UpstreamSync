@@ -8,6 +8,9 @@ integer exit code from :mod:`upstream_sync.errors`; failures never raise out of
 Command surface (see ``docs/architecture.md`` for the module contract):
 
 * ``upstream-sync contract verify|show`` — inspect the frozen contract bundle.
+  ``contract verify --against DIR`` additionally proves that another vendored copy of the
+  contract is byte-identical to this build's authoritative bundle (the consumer compatibility
+  check).
 * ``upstream-sync init`` — write a commented example configuration (never
   overwrites an existing file).
 * ``upstream-sync validate`` — strictly load and validate a configuration and
@@ -42,7 +45,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from . import CONTRACT_VERSION, __version__, contracts, report, runtime
 from .config import Config, load_config, write_example_config
-from .errors import EXIT_INTERNAL, EXIT_OK, UpstreamSyncError, UsageError
+from .errors import EXIT_INTERNAL, EXIT_OK, ContractError, UpstreamSyncError, UsageError
 from .ledger import Ledger
 from .scan import ScanReport, run_scan
 
@@ -113,22 +116,70 @@ def _print_config_summary(config: Config) -> None:
 # --------------------------------------------------------------------------
 # contract commands
 # --------------------------------------------------------------------------
+def _contract_differences(
+    authoritative: contracts.ContractHashes, other: contracts.ContractHashes
+) -> list[str]:
+    """Describe every difference between two already-verified contract bundles.
+
+    ``contracts.verify`` has proven that each bundle is internally consistent, so anything
+    reported here is a real difference between the two trees: a file present in one but not
+    the other, or the same file with different bytes.  The list is sorted and deterministic so
+    the operator gets the same message for the same pair of trees.
+    """
+    differences: list[str] = []
+    authoritative_files = set(authoritative.files)
+    other_files = set(other.files)
+    differences.extend(f"missing file: {name}" for name in sorted(authoritative_files - other_files))
+    differences.extend(f"extra file: {name}" for name in sorted(other_files - authoritative_files))
+
+    authoritative_sums = dict(authoritative.sums)
+    other_sums = dict(other.sums)
+    for name in sorted(set(authoritative_sums) | set(other_sums)):
+        expected = authoritative_sums.get(name)
+        actual = other_sums.get(name)
+        if expected == actual:
+            continue
+        if expected is None:
+            differences.append(f"extra manifest entry: {name}")
+        elif actual is None:
+            differences.append(f"missing manifest entry: {name}")
+        else:
+            differences.append(f"different content: {name}")
+    return differences
+
+
 def cmd_contract_verify(args: argparse.Namespace) -> int:
     hashes = contracts.verify(args.path)
+    against = None
+    if args.against is not None:
+        against = contracts.verify(args.against)
+        differences = _contract_differences(hashes, against)
+        if differences:
+            raise ContractError(
+                "vendored contract is not identical to the authoritative bundle",
+                detail=f"{against.root}: " + "; ".join(differences),
+            )
     if args.json:
-        _print_json(
-            {
-                "ok": True,
-                "command": "contract verify",
-                "contract_version": hashes.version,
-                "contract_dir": str(hashes.root),
-                "file_count": len(hashes.files),
-                "sha256": dict(hashes.sums),
+        payload = {
+            "ok": True,
+            "command": "contract verify",
+            "contract_version": hashes.version,
+            "contract_dir": str(hashes.root),
+            "file_count": len(hashes.files),
+            "sha256": dict(hashes.sums),
+        }
+        if against is not None:
+            payload["against"] = {
+                "contract_dir": str(against.root),
+                "file_count": len(against.files),
+                "identical": True,
             }
-        )
+        _print_json(payload)
     else:
         print(f"contract OK  version={hashes.version}  files={len(hashes.files)}")
         print(f"directory    {hashes.root}")
+        if against is not None:
+            print(f"against OK   {against.root}  files={len(against.files)}")
         for name in sorted(hashes.sums):
             print(f"  {hashes.sums[name]}  {name}")
     return EXIT_OK
@@ -471,6 +522,16 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser = contract_sub.add_parser("verify", help="verify hashes, schemas, fixtures and task ids")
     verify_parser.add_argument(
         "--path", default=None, help="explicit contract directory (default: autodetect)"
+    )
+    verify_parser.add_argument(
+        "--against",
+        default=None,
+        metavar="DIR",
+        help=(
+            "verify that another vendored copy of the contract is byte-identical to this "
+            "build's authoritative bundle (same file set, same hashes); exits 3 and names "
+            "every difference otherwise"
+        ),
     )
     verify_parser.add_argument("--json", action="store_true", help="machine readable output")
     verify_parser.set_defaults(func=cmd_contract_verify)
