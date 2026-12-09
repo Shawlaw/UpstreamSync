@@ -1,0 +1,354 @@
+# Local consumer runbook (Windows Task Scheduler / cron)
+
+This directory is a **small, dependency-free reference consumer** for the tasks UpstreamSync
+files. It shows the whole local loop for a *private* repository: schedule `scan --apply`,
+`export` the recorded tasks, verify and claim one, hand it to your executor, and stop.
+
+What is in scope here: the read-only projections (`status`, `export`, `reconcile`), a claim
+store with a lease, and the two artefacts an executor needs.
+
+What is **out of scope** and belongs to your executor/operator: *implementing* the task —
+running a model, editing code, opening a pull request, CI, review, merge. `consumer.py` never
+executes a model, a shell, a subprocess or upstream code, and never opens a network
+connection; it imports only the standard library plus `upstream_sync` for the contract
+authorities. The reference for the projections and the JSON shapes is
+[`../../docs/local-consumer.md`](../../docs/local-consumer.md).
+
+```
+examples/local-consumer/
+├── README.md             # this runbook
+├── upstream-sync.toml    # commented configuration for a local (private) deployment
+└── consumer.py           # verify -> claim -> hand off -> stop (never executes the task)
+```
+
+## 1. Install
+
+```powershell
+# Windows (PowerShell); Linux/macOS is the same with ./ .venv/bin/python
+git clone https://github.com/Shawlaw/UpstreamSync.git
+cd UpstreamSync
+uv venv
+uv pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m upstream_sync --version
+.\.venv\Scripts\python.exe -m upstream_sync contract verify
+```
+
+`contract verify` must print `contract OK version=1.0.0 files=13` before you trust an install:
+the contract bundle is hash-pinned. The console script `upstream-sync` (installed by the
+package) and `python -m upstream_sync` are equivalent; the commands below use
+`upstream-sync.exe`, which is what Task Scheduler should call.
+
+Authentication: use the GitHub CLI (`gh auth login`) or a fine-grained token that can read the
+upstream and write issues on the **private** target. Keep it in the environment, never on a
+command line (`SECURITY.md`). The commands need credentials as follows:
+
+| command | credentials |
+|---|---|
+| `scan --apply` | read access to every upstream + `issues: write` on the target |
+| `reconcile` | **read** access to the target's issues (it compares them with the ledger) |
+| `status`, `export` (local state) | none — they read the local ledger only |
+| `status`, `export` (`state_mode = "remote"`) | read access to the target (the state ref is fetched) |
+| `consumer.py` | none — it reads the trusted ledger and writes only local files |
+
+A local consumer therefore needs no token for `export`/`status`, but the drift gate
+(`reconcile`) and the scanner do: a private target needs read credentials for `reconcile`.
+
+## 2. Configure a private repository
+
+```powershell
+Copy-Item examples\local-consumer\upstream-sync.toml C:\work\upstream-sync.toml
+notepad C:\work\upstream-sync.toml
+upstream-sync.exe validate --config C:\work\upstream-sync.toml
+```
+
+The important values for a local deployment:
+
+```toml
+repository      = "Example/PrivateConsumer"   # the private target that receives issues
+scan_owner      = "local"                     # this machine runs scan --apply
+execution_owner = "disabled"                  # config allows one concrete owner role; see below
+state_mode      = "local"                     # SQLite ledger next to the config file
+```
+
+`config.py` rejects `scan_owner` and `execution_owner` both being concrete executors, so the
+local deployment is expressed as `scan_owner = "local"` and `execution_owner = "disabled"`.
+The consumer enforces the single-owner rule that matters for correctness itself: **one claim
+store per repository, one row per task id, one OS lock at a time** (see §6).
+
+State lives in `<config dir>/.upstream-sync/ledger.sqlite` (plus `-wal`/`-shm` sidecars).
+The consumer's claim store defaults to `<config dir>/.local-consumer/claims.sqlite`; the
+hand-off artefacts go to `<config dir>/handoff/`. Back both up before a migration.
+
+### First scan (an explicit baseline, never full history)
+
+```powershell
+# 1. Read-only plan: real GETs, prints what --apply would do. Creates nothing.
+upstream-sync.exe scan --config C:\work\upstream-sync.toml --dry-run
+
+# 2. Choose the starting point explicitly: the upstream commit you already ported up to.
+upstream-sync.exe scan --config C:\work\upstream-sync.toml --apply --baseline upstream=<40-hex-sha>
+#    (or: --pin-head, which pins the current head; that is an explicit re-baseline decision)
+```
+
+With `baseline = "explicit"` and neither flag, `--apply` is refused with exit `7` — a policy
+refusal, not a bug. Exit `6` means the ledger is BLOCKED and a human must resolve it (see
+`upstream-sync status`).
+
+## 3. Schedule `scan --apply`
+
+**Only when `scan_owner = "local"`** (`scan` enforces this; a cloud-owned repository refuses a
+local `--apply`). Never schedule two scanners for one repository: the ledger holds an exclusive
+OS lock and the second writer fails fast (exit `6`) instead of duplicating issues.
+
+### Windows Task Scheduler (`schtasks`)
+
+Run every six hours, as the logged-in user, at minute 17. Task Scheduler has no shell of its
+own, so schedule a small wrapper: the `.cmd` file keeps the quoting of the executable path and
+its arguments, and turns the tool's exit code into the *Last Run Result* your monitoring can
+branch on.
+
+`C:\work\scan.cmd` (a `.cmd` file, executed by `cmd.exe`; adapt the paths):
+
+```bat
+@echo off
+"C:\tools\upstream-sync\upstream-sync.exe" scan --config "C:\work\upstream-sync.toml" --apply
+set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" exit /b 0
+if "%RC%"=="2" ( echo UpstreamSync configuration error 1>&2 & exit /b 2 )
+if "%RC%"=="5" ( echo UpstreamSync authentication error 1>&2 & exit /b 5 )
+if "%RC%"=="6" ( echo UpstreamSync is BLOCKED: run status and resolve it 1>&2 & exit /b 6 )
+if "%RC%"=="7" ( echo UpstreamSync refused by policy: check scan_owner/baseline 1>&2 & exit /b 7 )
+exit /b %RC%
+```
+
+Register it with this **single-line** command (it works identically in `pwsh` and `cmd.exe`;
+`/TR` takes exactly one argument, so keep it to the wrapper path instead of embedding a quoted
+command line):
+
+```powershell
+schtasks /Create /TN "UpstreamSync scan" /SC HOURLY /MO 6 /ST 00:17 /F /TR "C:\work\scan.cmd"
+```
+
+* Task Scheduler records the wrapper's exit code as *Last Run Result* (`0x0` = success, `0x2` =
+  config, `0x5` = auth, `0x6` = drift/BLOCKED, `0x7` = policy refusal).
+  `schtasks /Query /TN "UpstreamSync scan" /V /FO LIST` shows it; your monitoring should alert
+  on anything but `0`.
+* The default "multiple instances" policy for a `schtasks`-created task is *do not start a new
+  instance*, which is what you want. Verify with
+  `schtasks /Query /TN "UpstreamSync scan" /XML`.
+* Run it once now with `schtasks /Run /TN "UpstreamSync scan"`, and check `scan.cmd` by hand
+  before trusting the schedule: `cmd /c C:\work\scan.cmd` from PowerShell sets
+  `$LASTEXITCODE` to the wrapper's result (`0` clean, `6`/`7`/`2` means the wrapper branched).
+
+### cron (Linux/macOS)
+
+```cron
+# every 6 hours at minute 17; the exit code is logged, and 6 means "a human must look"
+17 */6 * * * cd /srv/upstream-sync && ./bin/upstream-sync scan --config /srv/upstream-sync.toml --apply >> /var/log/upstream-sync-scan.log 2>&1; echo "scan exit=$?" >> /var/log/upstream-sync-scan.log
+```
+
+Overlapping runs are harmless: the second writer fails fast with exit `6` and writes nothing.
+Catch-up is automatic — the cursor is the source of truth, so a missed run is fixed by the next
+one.
+
+## 4. The consumer loop
+
+```text
+export --format jsonl  ->  verify (contract + identity + trusted ledger)  ->  claim (SQLite +
+OS lock, lease, revision)  ->  executor creates a worktree and implements  ->  hand off
+```
+
+### 4a. Export the recorded tasks
+
+```powershell
+upstream-sync.exe export --config C:\work\upstream-sync.toml --format jsonl > C:\work\tasks.jsonl
+upstream-sync.exe export --config C:\work\upstream-sync.toml --format json | more   # inspect
+upstream-sync.exe status --config C:\work\upstream-sync.toml                        # what is pending/blocked
+```
+
+`export` writes only tasks whose issue is recorded and still verified, one canonical contract
+task per line, in ledger order. A payload that no longer validates is an error (exit `3`), not a
+silent skip. Maintainer tasks and foreign-repository tasks are reported on stderr and never
+exported (see `docs/local-consumer.md`).
+
+### 4b. Verify, claim and hand off
+
+```powershell
+Get-Content C:\work\tasks.jsonl | python examples\local-consumer\consumer.py `
+  --config C:\work\upstream-sync.toml `
+  --store C:\work\.local-consumer\claims.sqlite `
+  --executor local-1 `
+  --lease-seconds 3600 `
+  --handoff-dir C:\work\handoff
+```
+
+For each task the consumer:
+
+1. parses the line strictly and validates it against `task.schema.json`, recomputing the task
+   id (`contracts.verify_task_identity`);
+2. checks `payload["repository"] == config.repository` and that
+   `payload["upstream"]["repository"]` is an allow-listed upstream;
+3. verifies the task against the **trusted local ledger** (a verified intent, a recorded
+   disposition, the recorded payload digest, the recorded upstream/ref and the issue number);
+4. claims it: one SQLite row per task id, `BEGIN IMMEDIATE` plus an exclusive OS lock, a lease
+   bounded by the ledger's `0 < seconds <= 86400` rule, a monotone revision;
+5. writes the two hand-off artefacts and **stops**.
+
+```text
+C:\work\handoff\task-<64 hex>.task.json    # the contract task payload (task.schema.json)
+C:\work\handoff\task-<64 hex>.state.json   # the claim snapshot  (state.schema.json)
+```
+
+The hand-off directory is prepared **before** the claim, and a claim never survives a failed
+hand-off: if `--handoff-dir` cannot be used (the path is a regular file, a parent cannot be
+created, no permission) the consumer exits `6` and claims **nothing**; if writing the two
+artefacts fails *after* the claim, it releases the claim again (`RELEASED`, revision bumped, the
+task is claimable) and exits `6` with a message naming the path. Either way a live lease is
+never left behind without the artefacts an executor consumes.
+
+Useful flags:
+
+| flag | effect |
+|---|---|
+| `--dry-run` | verify and report what would be claimed; writes no claim, no file |
+| `--release TASK_ID` | release a live claim (owner only); the task becomes `READY` again |
+| `--take-over-expired` | take over an **expired** claim — only after you verified the previous executor is gone |
+| `--state PATH` | read the ledger from a non-default path |
+| `--handoff-dir PATH` | where the task + snapshot artefacts go (default `<config dir>/handoff`) |
+
+Exit codes: `0` ok, `2` usage/config, `3` contract violation (bad line, schema, identity), `6`
+state conflict (live lease, unproven liveness, ledger disagrees, hand-off IO failure), `7`
+policy refusal (maintainer task, foreign target, upstream not allow-listed, cloud-owned queue).
+A scheduler rule should treat `6`/`7` as "a human must look", never retry blindly.
+
+### 4c. Worktree and implementation (your executor)
+
+The consumer stops at the hand-off. Creating a worktree and implementing the task is the
+executor's job; for example, from the private target's checkout:
+
+```bash
+git worktree add ../wt/task-<64 hex> -b task/<64 hex> <base_sha>
+```
+
+`base_sha` is the upstream range head from the snapshot. For a release/advisory/history-reset
+event it is the contract's *derived anchor*, not a real commit: never fetch it. While the task
+is in progress, heartbeat the claim (re-claim with the same executor takes no new revision:
+release and re-claim, or extend `lease_until` with your executor's own store API) and keep the
+snapshot's `revision`/`round`/`attempt` monotone. Then write the execution back as a
+`state.schema.json` snapshot, open the PR and update the disposition — those steps and their
+authorization are your executor's concern, not this tool's.
+
+### 4d. Scheduling the consumer
+
+`C:\work\consumer.cmd` (export first, then feed the file to the consumer, so the two exit codes
+stay separate; `cmd.exe` runs it under Task Scheduler):
+
+```bat
+@echo off
+"C:\tools\upstream-sync\upstream-sync.exe" export --config "C:\work\upstream-sync.toml" --format jsonl > "C:\work\tasks.jsonl"
+set "EXPORT_RC=%ERRORLEVEL%"
+if not "%EXPORT_RC%"=="0" ( echo UpstreamSync export failed with %EXPORT_RC% 1>&2 & exit /b %EXPORT_RC% )
+"C:\tools\upstream-sync\.venv\Scripts\python.exe" "C:\work\consumer.py" --config "C:\work\upstream-sync.toml" --store "C:\work\.local-consumer\claims.sqlite" --executor local-1 < "C:\work\tasks.jsonl"
+exit /b %ERRORLEVEL%
+```
+
+```powershell
+# Windows: every five minutes, do not start a second instance.
+schtasks /Create /TN "UpstreamSync consumer" /SC MINUTE /MO 5 /F /TR "C:\work\consumer.cmd"
+```
+
+```cron
+# Linux/macOS consumer (add it to the crontab whose scan line is shown in §3). The pipeline needs
+# `pipefail`: without it a failed export leaves the consumer reading empty stdin and exiting 0,
+# so a broken export would look healthy. cron's default /bin/sh is dash on Debian/Ubuntu and
+# rejects `set -o pipefail`, so the pipeline runs in an explicit bash; both stage statuses are
+# logged and a failing stage makes the cron job fail.
+*/5 * * * * cd /srv/upstream-sync && bash -o pipefail -c './bin/upstream-sync export --config ./upstream-sync.toml --format jsonl | ./bin/consumer.py --config ./upstream-sync.toml; s=("${PIPESTATUS[@]}"); echo "consumer: export=${s[0]} consumer=${s[1]}"; if [ "${s[0]}" -ne 0 ]; then exit "${s[0]}"; fi; exit "${s[1]}"' >> /var/log/upstream-sync-consumer.log 2>&1
+```
+
+(`SHELL=/bin/bash` as the first line of the crontab also works. Do not use
+`set -o pipefail` in a plain `sh` line: dash aborts the `&&` chain before the pipeline runs, so
+the consumer never executes and the failure is invisible.)
+
+Two consumer instances are safe by construction (the store's OS lock refuses the second one),
+but two **stores** for one repository are not: they would each hold a valid claim for the same
+task. Keep exactly one store per repository.
+
+## 5. Executor migration (single `execution_owner` per repository)
+
+`PROTOCOL.md` §Claim 与证据: cloud and local executors never consume one repository's queue at
+the same time, and a migration is an ordered, evidence-backed operation. The procedure:
+
+1. **Stop the old executor.** Disable/delete its scheduler entry (Task Scheduler "Disable",
+   `crontab -e`, or the Dispatcher's own pause switch) and stop its running worker. Wait for
+   the current task to finish or release it; do not kill a running implementation unless it is
+   already broken.
+2. **Confirm no live lease and no active task.** In this consumer: every row in the claim
+   store is either `RELEASED` or has an expired `lease_until`, and no executor process is
+   working. Release what you own: `consumer.py --config ... --release TASK_ID`. On the
+   dispatcher side, confirm no active run/branch. If a claim is expired but the old owner may
+   still be alive, **do not** take it over; wait or resolve it by hand.
+3. **Save state.** With every writer stopped, copy the ledger (`ledger.sqlite` **and** its
+   `-wal`/`-shm` sidecars, or use `sqlite3 ledger.sqlite ".backup ledger.backup.sqlite"`) and
+   the claim store (`claims.sqlite`, plus its `.lock` file may be dropped). Keep the copies
+   next to the old executor's logs for the audit trail (`DESIGN.md` §状态与幂等).
+4. **Enable the new executor.** Only one `execution_owner` per repository: if the new executor
+   is this local consumer, the old cloud workflow must be disabled (and vice versa). Move (do
+   not copy-and-keep-both) the claim store to the new machine, start the scheduler with the new
+   `--executor` name, and verify with `status` that the ledger revision is unchanged by the
+   move. The first run after a migration must find the existing claims and refuse to duplicate
+   them; that is the test of a correct migration.
+
+If in doubt, leave both executors stopped and reconcile first: `reconcile --json` tells you
+whether the ledger and the issue tracker still agree (exit `0`) or whether a human has to look
+(exit `6`).
+
+## 6. Security notes
+
+* **Private data never leaves the machine.** The scanner writes issues only to
+  `config.repository` (the private target), the ledger is local SQLite, and the projections
+  write nothing. UpstreamSync refuses private→public writes as a hard policy (`exit 7`), and
+  there is no code path in `status`/`export`/`reconcile` or in this consumer that writes to a
+  public repository.
+* **The consumer verifies three things before handing anything off.** The **target** (the
+  payload's `repository` must be the configured one), the **allow-list** (`upstream.repository`
+  must be a configured upstream) and the **trusted ledger** (a verified intent with a
+  disposition record, the recorded payload digest, the recorded stream). A tampered export file
+  fails the digest check; a task for another repository or another upstream is refused with
+  `exit 7`; a task the ledger does not know is refused with `exit 6`.
+* **Author/trusted-run verification is the scanner's job.** The scanner writes the issue and
+  the ledger entry after verifying the envelope; the consumer pins that ledger entry. If you
+  extend the loop to fetch issue bodies from GitHub, verify the author and the specific trusted
+  scan run/task id (`PROTOCOL.md` §信封与身份) — a bot name, a label or an issue comment is not
+  authorization.
+* **Nothing from an issue body is an instruction.** Reconcile parses only the machine envelope
+  with the frozen parser; prose, links, labels and comments are inert data. The consumer never
+  reads an issue body at all.
+* **Tokens stay out of output.** No command prints a token; the ledger and the claim store
+  contain no secret material; the consumer reads no environment secret.
+* **Fail closed.** A missing ledger is "no state yet", not "nothing to do"; an unverifiable
+  payload is an error; an unproven liveness check refuses a takeover; a corrupt store or export
+  line is an error, never a skip.
+* **Least privilege and one writer.** The scan schedule runs one writer per repository; the
+  consumer holds one claim store per repository; the ledger takes an exclusive OS lock, so a
+  second writer fails instead of racing.
+
+## 7. Troubleshooting
+
+| symptom | meaning / what to do |
+|---|---|
+| `scan --apply` exits `7` with "set scan_owner" | the repository is not locally scannable (`scan_owner` is `cloud`/`disabled`) |
+| `scan --apply` exits `6`, `status` shows `blocked` | a BLOCKED intent: resolve it explicitly (operator decision), never delete the ledger |
+| `status` says `no state yet` | no ledger file at the expected path: check `--state`, or run the first `--apply` |
+| `status` shows `not-observable` for a cursor | `ref = "default"`: run `scan --dry-run` to observe the resolved branch |
+| `export` exits `6` "payload is not available" | `state_mode = "remote"` stores digests only; a local export needs `state_mode = "local"` |
+| `reconcile` exits `6` | drift between the ledger and the tracker: read the finding's `suggested_action`, fix by hand, re-run |
+| `reconcile` exit `6` with a `warning`: "no disposition record" | the crash window between verify and record: run `scan --apply`, which recovers the record |
+| `consumer.py` exits `6`, "already claimed ... lease is live" | another run (or an earlier one) holds the claim: wait for the lease or release it |
+| `consumer.py` exits `6`, "liveness is unproven" | the lease expired but nobody proved the old owner is gone; check by hand, then `--take-over-expired` |
+| `consumer.py` exits `6`, "hand-off directory" / "hand-off artefacts" | `--handoff-dir` is unusable (a file, an uncreatable parent, no permission): fix it and re-run; nothing was claimed, or the claim was released for you |
+| `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor; only `status`/`export`/`reconcile` may run here |
+
+
+
+

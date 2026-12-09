@@ -535,8 +535,9 @@ def test_u01_status_reports_empty_ledger_honestly(tmp_path: Path, capsys: pytest
     path = _write_config(tmp_path)
     assert main(["status", "--config", str(path)]) == 0
     out = capsys.readouterr().out
-    assert "nothing recorded" in out
-    assert "not implemented in this milestone" in out
+    assert "no state yet" in out
+    assert "nothing recorded" not in out
+    assert "not-observable" in out  # a read-only projection never guesses the live lease
 
 
 def test_u01_status_json_reports_empty_ledger(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -544,9 +545,10 @@ def test_u01_status_json_reports_empty_ledger(tmp_path: Path, capsys: pytest.Cap
     assert main(["status", "--config", str(path), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["task_count"] == 0
-    assert payload["tasks"] == []
     assert payload["ledger"]["available"] is False
+    assert payload["ledger"]["revision"] is None
+    assert payload["lease"]["observable"] is False
+    assert payload["upstreams"][0]["streams"][0]["records"] == 0
 
 
 def test_u01_status_invalid_config_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -605,8 +607,9 @@ def test_u01_reconcile_json_reports_no_changes(tmp_path: Path, capsys: pytest.Ca
     assert main(["reconcile", "--config", str(path), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["ledger_available"] is False
-    assert payload["changes"] == []
+    assert payload["exit_code"] == 0
+    assert payload["ledger"]["available"] is False
+    assert payload["findings"] == []
 
 
 # --------------------------------------------------------------------------
@@ -679,3 +682,236 @@ def test_u01_init_non_ascii_path_survives_legacy_stdout(tmp_path: Path, legacy_e
     validate = _run_cli(["validate", "--config", str(destination), "--json"], env_overrides=env)
     assert validate.returncode == 0, validate.stderr.decode("utf-8", "replace")
     assert json.loads(validate.stdout.decode("utf-8"))["repository"] == "Owner/Name"
+
+
+# --------------------------------------------------------------------------
+# U08: status / export / reconcile are read-only projections of real state
+# --------------------------------------------------------------------------
+_U08_CONFIG = """\
+schema_version = "1.0.0"
+repository = "Example/Consumer"
+scan_owner = "local"
+execution_owner = "disabled"
+priority = "P2"
+state_mode = "local"
+
+[watch]
+interval_hours = 6
+
+[[upstream]]
+id = "example"
+repository = "Example/Upstream"
+ref = "refs/heads/main"
+track = ["commits", "releases", "security"]
+baseline = "explicit"
+"""
+
+
+def _u08_config(tmp_path: Path) -> Path:
+    path = tmp_path / "u08.toml"
+    path.write_text(_U08_CONFIG, encoding="utf-8")
+    return path
+
+
+def _u08_task(*, to_sha: str = "b" * 40, from_sha: str | None = "a" * 40, title: str = "U08 range"):
+    from upstream_sync import taskgen
+
+    return taskgen.build_task(
+        source="upstream-sync",
+        target_repo="Example/Consumer",
+        type="upstream.port",
+        priority_hint="P2",
+        title=title,
+        requirements=["Port the applicable behaviour"],
+        acceptance=["Record the disposition and the tests"],
+        upstream=taskgen.UpstreamEvent(
+            repository="Example/Upstream",
+            ref="refs/heads/main",
+            event_id="commit-range:range",
+            to_sha=to_sha,
+            from_sha=from_sha,
+            commits=(to_sha,),
+        ),
+    )
+
+
+def _u08_seed(state_path: Path, payload, *, issue_number: int = 11) -> None:
+    from upstream_sync.ledger import LocalLedger
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    task_id = payload["task_id"]
+    with LocalLedger(state_path) as ledger:
+        ledger.begin_intent(
+            task_id,
+            event_id=payload["upstream"]["event_id"],
+            repo=payload["upstream"]["repository"],
+            ref=payload["upstream"]["ref"],
+            stream="commits",
+            payload=payload,
+        )
+        ledger.mark_intent_creating(task_id)
+        ledger.mark_intent_created(
+            task_id, issue_number, f"https://github.com/Example/Consumer/issues/{issue_number}"
+        )
+        ledger.mark_intent_verified(task_id, "2024-01-01T00:00:00Z", "c" * 64)
+        ledger.record_disposition(
+            task_id,
+            "deferred",
+            evidence={
+                "event_id": payload["upstream"]["event_id"],
+                "issue_number": issue_number,
+                "issue_url": f"https://github.com/Example/Consumer/issues/{issue_number}",
+            },
+        )
+
+
+def test_u08_status_reports_real_state_from_the_local_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _u08_config(tmp_path)
+    task = _u08_task()
+    _u08_seed(tmp_path / ".upstream-sync" / "ledger.sqlite", task)
+    assert main(["status", "--config", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ledger"]["available"] is True
+    assert payload["ledger"]["backend"] == "local-sqlite"
+    assert isinstance(payload["ledger"]["revision"], int)
+    commits = payload["upstreams"][0]["streams"][0]
+    assert commits["stream"] == "commits"
+    assert commits["intents"]["verified"] == 1
+    assert commits["records"] == 1
+    assert main(["status", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "revision=" in out
+    assert "verified 1" in out
+
+
+def test_u08_status_state_option_reads_another_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _u08_config(tmp_path)
+    other = tmp_path / "elsewhere" / "ledger.sqlite"
+    _u08_seed(other, _u08_task())
+    assert main(["status", "--config", str(path), "--state", str(other), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ledger"]["available"] is True
+    assert not (tmp_path / ".upstream-sync").exists()
+
+
+def test_u08_export_cli_emits_the_recorded_task(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from upstream_sync import taskgen
+
+    path = _u08_config(tmp_path)
+    task = _u08_task()
+    _u08_seed(tmp_path / ".upstream-sync" / "ledger.sqlite", task)
+    assert main(["export", "--config", str(path), "--format", "jsonl"]) == 0
+    out = capsys.readouterr().out
+    assert taskgen.parse_jsonl(out) == [task]
+    assert main(["export", "--config", str(path), "--format", "json"]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert (envelope["task_count"], envelope["tasks"][0]["task_id"]) == (1, task["task_id"])
+    assert main(["export", "--config", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["task_count"] == 1
+
+
+def test_u08_projections_create_no_file_and_make_no_request(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no ledger the three commands are silent, exit 0 and touch nothing."""
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _u08_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    before = _snapshot(tmp_path)
+    assert main(["status", "--config", str(path), "--json"]) == 0
+    assert main(["export", "--config", str(path), "--format", "jsonl"]) == 0
+    assert main(["reconcile", "--config", str(path), "--json"]) == 0
+    capsys.readouterr()
+    assert _snapshot(tmp_path) == before
+    assert fake.requests == []
+
+
+def test_u08_reconcile_exits_6_on_drift_and_repairs_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from upstream_sync import taskgen
+
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    from support.fake_github import FakeGitHub
+
+    fake = FakeGitHub()
+    fake.add_repo("Example/Upstream")
+    fake.add_repo("Example/Consumer")
+    _patch_client(monkeypatch, make_client(FakeTransport(fake)))
+    path = _u08_config(tmp_path)
+    recorded = _u08_task()
+    orphan = _u08_task(to_sha="d" * 40, from_sha="c" * 40, title="Unrecorded range")
+    state_path = tmp_path / ".upstream-sync" / "ledger.sqlite"
+    _u08_seed(state_path, recorded)
+    fake.repo("Example/Consumer").add_issue(number=11, body=taskgen.render_issue_body(recorded))
+    fake.repo("Example/Consumer").add_issue(number=12, body=taskgen.render_issue_body(orphan))
+    before = _snapshot(tmp_path)
+    assert main(["reconcile", "--config", str(path), "--json"]) == 6
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert [item["kind"] for item in payload["findings"]] == ["issue-without-record"]
+    assert [request.method for request in fake.requests] and {
+        request.method for request in fake.requests
+    } == {"GET"}
+    assert [issue["number"] for issue in fake.repo("Example/Consumer").issues] == [11, 12]
+    assert _snapshot(tmp_path) == before
+    # The human rendering names the finding and the suggested action.
+    assert main(["reconcile", "--config", str(path)]) == 6
+    out = capsys.readouterr().out
+    assert "issue-without-record" in out
+    assert "fix:" in out
+
+
+@pytest.mark.parametrize("command", ["status", "export", "reconcile"])
+def test_u08_projections_reject_state_with_remote_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    text = _U08_CONFIG.replace('scan_owner = "local"', 'scan_owner = "cloud"').replace(
+        'state_mode = "local"', 'state_mode = "remote"'
+    )
+    path = tmp_path / "remote.toml"
+    path.write_text(text, encoding="utf-8")
+    assert main([command, "--config", str(path), "--state", str(tmp_path / "x.sqlite")]) == 2
+    assert "--state" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["status", "export", "reconcile"])
+def test_u08_read_only_commands_document_the_state_option(
+    command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main([command, "--help"])
+    assert excinfo.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--state" in help_text
+    assert "read-only" in help_text.lower()
+
+
+def test_u08_export_jsonl_writes_one_task_per_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression (U08-R1-F1): two recorded tasks must produce two parseable JSONL lines."""
+    from upstream_sync import taskgen
+
+    path = _u08_config(tmp_path)
+    first = _u08_task()
+    second = _u08_task(to_sha="d" * 40, from_sha="c" * 40, title="Second U08 range")
+    state_path = tmp_path / ".upstream-sync" / "ledger.sqlite"
+    _u08_seed(state_path, first, issue_number=11)
+    _u08_seed(state_path, second, issue_number=12)
+    assert main(["export", "--config", str(path), "--format", "jsonl"]) == 0
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    assert len(out.splitlines()) == 2
+    parsed = taskgen.parse_jsonl(out)  # the strict parser is what the consumer runs
+    assert [task["task_id"] for task in parsed] == [first["task_id"], second["task_id"]]

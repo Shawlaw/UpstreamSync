@@ -1,0 +1,346 @@
+# Local consumer integration (`status`, `export`, `reconcile`)
+
+This document is the reference for the three **read-only** commands a local consumer uses to
+pick up the tasks UpstreamSync filed, plus the compatibility contract with any local executor.
+The step-by-step runbook (installation, private-repository configuration, Windows Task
+Scheduler / cron, the consumer loop, executor migration) lives next to the example:
+[`examples/local-consumer/README.md`](../examples/local-consumer/README.md).
+
+UpstreamSync itself never executes a task: it scans upstream repositories, files
+contract-checked issues and records durable state. Whoever implements the task — a human, a
+local agent loop, an existing Dispatcher — consumes the two artefacts described below. The
+model/execution step is explicitly **out of scope** for this tool.
+
+## The three commands
+
+| command | purpose | writes | exit codes |
+|---|---|---|---|
+| `upstream-sync status --config PATH [--json] [--state PATH]` | project the recorded state (cursors, intents, records, blocks, revision) | nothing | `0`; `2` bad config/usage; `4`/`5` network/auth while reading the remote state ref (`state_mode = "remote"`); `6` unreadable/corrupt ledger |
+| `upstream-sync export --config PATH --format jsonl\|json [--state PATH]` | emit the recorded contract tasks for a consumer | nothing | `0`; `2` bad config/format; `3` a recorded payload fails the contract; `4`/`5` network/auth while reading the remote state ref; `6` a recorded payload is unavailable (remote state) or the ledger is unreadable/corrupt |
+| `upstream-sync reconcile --config PATH [--json] [--state PATH]` | compare the target repository's issues with the ledger, report drift | nothing | `0` no drift; `2` bad config/usage; `4`/`5` network/auth; `6` drift found, or an unreadable/corrupt ledger |
+
+Exit codes are the `upstream_sync.errors` taxonomy: `0` ok, `2` usage/config, `3` contract,
+`4` network, `5` auth, `6` state/BLOCKED, `7` policy, `8` internal.
+
+Credentials, per command:
+
+| command | what it needs |
+|---|---|
+| `status`, `export` (`state_mode = "local"`) | nothing — they read the local SQLite ledger |
+| `status`, `export` (`state_mode = "remote"`) | read access to the target (the state ref is fetched) |
+| `reconcile` | **read** access to the target's issues (all states, paginated) |
+| `scan --apply` | read access to every upstream + `issues: write` on the target |
+
+A local consumer therefore needs no token for `status`/`export`, but the drift gate and the
+scanner do: a private target needs read credentials for `reconcile`.
+
+All three:
+
+* open the local ledger with `read_only=True` and treat a missing file as **"no state yet"**
+  (exit `0`, nothing created) — they never create a ledger, a cursor, an issue or a lock;
+* make no GitHub write at all; `reconcile` only performs `GET`s (one fully paginated
+  `GET /repos/<target>/issues?state=all`);
+* print machine-readable JSON with `--json` (or `--format json`) and a short human summary
+  otherwise. Human output goes to stdout; diagnostics and export skip notices go to stderr, so
+  `export --format jsonl` stays pipeable;
+* accept `--state PATH` to read a local ledger outside `<config dir>/.upstream-sync/`. In
+  `state_mode = "remote"` that option is a usage error (`2`): the state ref has one location.
+
+`reconcile` reports drift and **never repairs it** ("不擅自推进"). It is the command a cron
+job should gate on: a non-zero exit (specifically `6`) means a human has to look.
+
+## `status --json` shape (report version 1.0.0)
+
+```json
+{
+  "report_version": "1.0.0",
+  "command": "status",
+  "ok": true,
+  "repository": "Owner/Target",
+  "config_path": "C:\\work\\upstream-sync.toml",
+  "state_mode": "local",
+  "scan_owner": "local",
+  "execution_owner": "disabled",
+  "ledger": {
+    "available": true,
+    "backend": "local-sqlite",
+    "executor_mode": "local",
+    "revision": 12,
+    "message": null
+  },
+  "lease": {
+    "observable": false,
+    "state": "not-observable",
+    "held": null,
+    "executor_mode": "local",
+    "execution_owner": "disabled",
+    "scan_owner": "local",
+    "message": "..."
+  },
+  "upstreams": [
+    {
+      "id": "example",
+      "repository": "Owner/Upstream",
+      "ref": "refs/heads/main",
+      "ref_kind": "branch",
+      "streams": [
+        {
+          "stream": "commits",
+          "ref": "refs/heads/main",
+          "observed": true,
+          "cursor": {"repo": "...", "ref": "...", "stream": "commits", "sha": "<40-hex>",
+                     "event_id": "commit-range:range", "position": 3,
+                     "updated_at": "...", "digest": "<64-hex>"},
+          "cursor_state": "recorded",
+          "intents": {"pending": 0, "creating": 0, "created": 0, "verified": 2, "abandoned": 1},
+          "unrecorded_verified": 0,
+          "records": 2,
+          "blocked": [
+            {"task_id": "task-...", "event_id": "commit-range:range", "reason": "content-changed",
+             "detail": "local-only human detail", "next_action": "..."}
+          ],
+          "next_action": "..."
+        }
+      ]
+    }
+  ],
+  "unconfigured_state": [{"repository": "...", "ref": "...", "stream": "..."}],
+  "totals": {
+    "upstreams": 1, "streams": 3,
+    "intents": {"pending": 0, "creating": 0, "created": 0, "verified": 2, "abandoned": 1},
+    "records": 2, "blocked": 1, "unconfigured_streams": 0
+  },
+  "notes": ["..."]
+}
+```
+
+Field notes:
+
+* `ledger.revision` is the store's monotone mutation counter — the cheapest way to tell whether
+  a scan changed anything.
+* `cursor_state` is `recorded`, `none` (we could ask, there is no cursor) or `not-observable`.
+  The last one only occurs for `ref = "default"`: the branch name is resolved by a scan, so a
+  ledger that has rows for the upstream teaches the projection the real ref, and one that does
+  not cannot be queried. It is reported as unobservable rather than as "no progress".
+* `lease.state` is always `not-observable` in this milestone. Writer leases are only readable
+  by the writer holding them (the ledger protocol has no lease read), and a read-only
+  projection must not take the writer lock — doing so could make a concurrent `scan --apply`
+  fail. The projection therefore reports the coordination facts it can prove (`executor_mode`,
+  the configured owners) and never guesses liveness. A `scan` run reports live lease state
+  (`took_over`) itself.
+* `blocked[].detail` is the local-only human explanation of a BLOCKED intent. The remote
+  `upstream-state` document never contains it, and `next_action` is the machine-readable
+  suggestion derived from the block reason.
+* `unconfigured_state` lists `(repository, ref, stream)` triples the ledger holds that the
+  configuration no longer covers — usually an upstream that was removed from the config. It is
+  informational, not drift (nothing in the issue tracker changed).
+
+## `export` shape
+
+`--format jsonl` (default) writes **one canonical JSON object per line** — the exact contract
+task payload, in ledger order. `--format json` / `--json` writes an envelope:
+
+```json
+{
+  "report_version": "1.0.0",
+  "command": "export",
+  "ok": true,
+  "repository": "Owner/Target",
+  "format": "json",
+  "config_path": "...",
+  "state_mode": "local",
+  "ledger_available": true,
+  "task_count": 1,
+  "tasks": [{"schema_version": "1.0.0", "task_id": "task-...", "...": "..."}],
+  "skipped_count": 0,
+  "skipped": []
+}
+```
+
+What "recorded" means here — deliberately narrow:
+
+1. a **disposition record** exists for the task id (the scan wrote it after the issue was
+   created and verified), **and**
+2. the intent it belongs to is still `verified`, **and**
+3. the payload stored in the ledger still hashes to the digest the intent recorded.
+
+Only then is the payload re-validated against
+`contracts/issue-task/v1/task.schema.json` and re-identified with
+`contracts.verify_task_identity` (the id is recomputed from the payload, never trusted from the
+store), and emitted. A payload that fails either check is an error (exit `3`), never a silent
+skip.
+
+Two (well, three) recorded tasks are reported in `skipped` instead of exported:
+
+| skip reason | meaning |
+|---|---|
+| `maintainer-source` | a manually filed task: its identity needs a trusted key this milestone does not have. The limitation is documented, not hidden. |
+| `foreign-repository` | the payload targets another repository than `config.repository`; handing it to this consumer would cross a repository boundary. |
+| `intent-not-verified` | the record's intent is no longer `verified` (for example a `content-changed` block). Handing it off would bypass the block. |
+
+`export` needs a **local** ledger: the remote `upstream-state` document stores payload
+*digests* only (public metadata), so a recorded intent carries no payload there. In
+`state_mode = "remote"` export fails closed with exit `6` instead of emitting tasks it cannot
+re-verify.
+
+## `reconcile` shape
+
+```json
+{
+  "report_version": "1.0.0",
+  "command": "reconcile",
+  "ok": false,
+  "exit_code": 6,
+  "repository": "Owner/Target",
+  "config_path": "...",
+  "state_mode": "local",
+  "ledger": {"available": true, "backend": "local-sqlite", "executor_mode": "local",
+             "revision": 12, "message": null},
+  "checked": {"issues": 4, "task_issues": 3, "unparseable_issues": 1, "records": 3, "cursors": 1},
+  "findings": [
+    {
+      "kind": "issue-without-record",
+      "severity": "error",
+      "task_id": "task-...",
+      "issue_number": 7,
+      "recorded_issue_number": null,
+      "event_id": null,
+      "message": "Owner/Target#7 carries task-... but the ledger has no record of it",
+      "suggested_action": "inspect the issue: ..."
+    }
+  ],
+  "summary": {"findings": 1, "by_kind": {"issue-without-record": 1}, "by_severity": {"error": 1}},
+  "message": "1 drift finding(s); reconcile never repairs them"
+}
+```
+
+Finding kinds (each finding has `severity` `error` or `warning`; any finding exits `6`):
+
+| kind | severity | what it means |
+|---|---|---|
+| `issue-without-record` | `warning` when the ledger has an intent for the task id (crash window between verify and record — `scan --apply` recovers it), `error` when the task id is unknown to the ledger | an issue carries a task id the ledger has no **disposition record** for |
+| `record-issue-missing` | error | a record points at an issue number the tracker does not return |
+| `record-envelope-invalid` | error | the issue a record points at exists but no longer parses to that task id (edited/plain body) |
+| `record-without-issue-reference` | error | a record carries neither `issue_number` nor `issue_url` evidence (reported even when some issue carries the task id: the record itself is unverifiable) |
+| `record-issue-mismatch` | error | the task id is carried by a different issue than the one the record points at |
+| `task-id-duplicated` | error | more than one issue carries the same task id |
+| `cursor-without-record` | error | a cursor at position `>= 1` points at an event id no disposition record accounts for |
+
+Enumeration details:
+
+* every issue of `config.repository` is read in **all** states (closed ones included) with
+  complete pagination; pull requests are ignored (the REST issues list includes them, but a PR
+  is never a task issue);
+* issue bodies are parsed only through the authoritative
+  `taskgen.parse_issue_body` (one fenced envelope inside one marker pair, 64 KiB limit,
+  duplicate keys and unknown versions rejected), and only for the configured target
+  repository. Anything that does not parse is inert: it can never become identity,
+  instruction or permission;
+* a maintainer task's envelope cannot be identity-verified without a trusted key, so it is
+  treated as an unparseable body and is only reported when a ledger record points at it;
+* a cursor at **position 0** is a baseline marker (`scan --apply --pin-head` pins a first
+  baseline or the releases floor there with no disposition record), so it is never drift; real
+  event cursors are numbered from `cursor.position + 1` and are `>= 1`;
+* a verified intent without its disposition record is a real gap (the crash window between
+  `verify` and `record`): it is reported as an `issue-without-record` **warning** whose
+  suggested action is "run `scan --apply`; it recovers the lost disposition record" — the drift
+  gate stays red (`6`) rather than hiding it.
+
+## Compatibility with a local executor (including an existing Dispatcher)
+
+The consumer hands off exactly **two public artefacts**, and nothing else:
+
+1. the contract task payload — `task.schema.json`, identical to what `export --format jsonl`
+   produced and re-validated by the consumer;
+2. a **hand-off snapshot** that validates against `state.schema.json`
+   (`contracts/issue-task/v1/state.schema.json`):
+
+```json
+{
+  "schema_version": "1.0.0",
+  "task_id": "task-...",
+  "repository": "Owner/Target",
+  "issue_number": 7,
+  "state": "CLAIMED",
+  "revision": 1,
+  "executor": "local",
+  "lease_owner": "local-1",
+  "lease_until": "2026-12-08T12:00:00Z",
+  "base_sha": "<the upstream to_sha of the range>",
+  "head_sha": null,
+  "round": 0,
+  "attempt": 1,
+  "next_eligible_at": "2026-12-08T12:00:00Z",
+  "reason": "",
+  "pr_number": null
+}
+```
+
+`base_sha` is the range head for a commit-range task. For a point event (release, security
+advisory, history reset) the contract's `upstream.to_sha` is a *derived anchor*
+(`taskgen.point_event_anchor`) — the executor must never fetch or resolve it as a real commit.
+`executor` is always `local` for this consumer; `lease_owner` is the operator's `--executor`
+name. The snapshot is not a permission ticket: the consumer's claim store is the authority on
+who may work, and the plan/review/CI/approval state machine belongs to the executor.
+
+Any executor that reads those two files and writes `state.schema.json` snapshots back is
+compatible. The reference example is
+[`examples/local-consumer/consumer.py`](../examples/local-consumer/consumer.py): standard
+library only, imports `upstream_sync` for the contract authorities, no `subprocess`, no
+network.
+
+## Claiming, leases and the single-owner rule
+
+`PROTOCOL.md` §Claim 与证据 requires one `execution_owner` per repository, a lease and a
+monotone revision. The example consumer implements the local half:
+
+* its claim store is one SQLite file with `claims(task_id PRIMARY KEY, state, executor,
+  lease_until, revision, snapshot)`, i.e. **one row per task id** — switching `--executor`
+  therefore cannot produce a second claim;
+* a claim is taken inside `BEGIN IMMEDIATE` **and** under an exclusive OS lock on the store
+  file (`<store>.lock`), so a second consumer process fails fast instead of waiting, and a
+  killed consumer releases the lock through the OS;
+* a second claim of the same task id is refused while `lease_until` is in the future; an
+  expired lease is taken over only when a **liveness check hook** says the previous owner is
+  gone, and the takeover bumps `revision` (never resets it);
+* `--release TASK_ID` returns a live claim to `READY` (owner only) and bumps `revision`;
+* a claim never outlives a failed hand-off: the hand-off directory is prepared **before** the
+  claim, so an unusable `--handoff-dir` (a regular file, an uncreatable parent, no permission)
+  fails with exit `6` and claims nothing; a write failure *after* the claim releases it again
+  (`RELEASED`, revision bumped) and exits `6`, with a message naming the path and no payload
+  echoed. A live lease without the artefacts an executor consumes is never left behind;
+* the lease bound is the ledger's own rule, `0 < seconds <= 86400`
+  (`upstream_sync.ledger.validate_lease_seconds`), so the two halves of the tool cannot drift.
+
+Moving the claim store is part of executor migration (see the example README): a *new* store
+on a *new* machine knows nothing about the tasks claimed on the old one, so the store must move
+with the executor, or the old claims must be released first.
+
+## Security boundaries
+
+* **Private data stays private.** These commands write no issue, no artifact and no public
+  state. `reconcile` reads `config.repository` only; `status`/`export` read the local ledger
+  only. Nothing here can publish private upstream data, and there is no code path that writes
+  to a public repository.
+* **The consumer verifies; it does not trust the pipe.** A JSONL line is only a hint. The
+  example checks the contract schema, recomputes the task identity, compares the payload
+  digest against the *trusted local ledger*, and refuses a task whose target repository or
+  upstream is not in the configuration. An edited export file cannot smuggle a task in.
+* **Issue bodies are hostile data.** Reconcile parses only the machine envelope with the
+  authoritative parser and never treats prose, labels, authors or links as instructions,
+  permissions or a target. If you extend a consumer to fetch issue bodies from GitHub, verify
+  the author and the trusted scan run as well (`PROTOCOL.md` §信封与身份: a bot name or a label
+  is not authorization) — the reference example deliberately does not call GitHub at all.
+* **Credentials never appear in output.** No command prints a token; the ledger and the claim
+  store contain no secret material; the example reads no environment secret.
+* **Fail closed.** A missing ledger is reported as "no state yet" (exit `0`), not as "nothing
+  to do"; an unverifiable payload is an error, not a skip; an unreadable store or an unproven
+  liveness check refuses the claim (exit `6`); a cloud-owned queue is refused (exit `7`).
+
+## Related documents
+
+* [`../contracts/issue-task/v1/PROTOCOL.md`](../contracts/issue-task/v1/PROTOCOL.md) — the frozen
+  protocol (identity, envelope, state machine, claims).
+* [`examples/local-consumer/README.md`](../examples/local-consumer/README.md) — the runbook.
+* [`../README.md`](../README.md) — CLI overview and exit codes.
+

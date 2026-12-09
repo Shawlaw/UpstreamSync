@@ -1,0 +1,52 @@
+# UpstreamSync configuration for a **local** consumer (task U08 example).
+#
+# This file is a complete, valid configuration. Copy it next to your private target
+# repository checkout, replace the two repository names and review every value.
+#
+# The local deployment this file describes:
+#   * this machine is the scan owner: it runs `upstream-sync scan --apply` on a schedule
+#     (Windows Task Scheduler or cron, see README.md);
+#   * this machine is the executor: it runs `consumer.py` on the exported tasks;
+#   * all state is local (`state_mode = "local"`): the SQLite ledger next to this file plus
+#     the consumer's own claim store. Nothing is published to a public repository.
+#
+# `config.py` allows exactly one of scan_owner / execution_owner to be a concrete executor,
+# which is why execution_owner stays "disabled" here. The consumer enforces the single-owner
+# rule itself: one claim store per repository, one row per task id, one OS lock at a time.
+
+schema_version = "1.0.0"
+
+# The repository that receives the issues and whose tasks you implement (private!).
+repository = "Example/PrivateConsumer"
+
+# local | cloud | disabled -- this machine scans.
+scan_owner = "local"
+
+# local | cloud | disabled -- the CLI never executes, so the local queue owner is this
+# machine's consumer process, not a configured delegate.
+execution_owner = "disabled"
+
+# Default priority hint for generated tasks: P0 | P1 | P2 | P3 | P4.
+priority = "P2"
+
+# local | remote -- local keeps one SQLite ledger next to this file (see README.md).
+state_mode = "local"
+
+[watch]
+# How often you *intend* to scan; the scheduler below is what actually runs it.
+interval_hours = 6
+
+# Repeat this block for every upstream repository you monitor.
+[[upstream]]
+# Unique, stable short id (used by --baseline ID=SHA and in reports).
+id = "upstream"
+# The upstream repository (public or an accessible private repository).
+repository = "Example/PrivateUpstream"
+# "default" resolves the upstream's default branch during a scan; a pinned
+# refs/heads/... or refs/tags/... is reproducible and recommended for a private fork.
+ref = "refs/heads/main"
+# Which event streams to track: commits, releases, security advisories.
+track = ["commits", "releases", "security"]
+# "explicit" requires an explicit first-baseline decision (`--baseline upstream=<sha>`);
+# "head" lets `--pin-head` pin the current head. Neither silently scans full history.
+baseline = "explicit"
