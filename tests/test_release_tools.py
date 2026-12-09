@@ -58,6 +58,27 @@ def _git(*args: str) -> str:
     return result.stdout.strip()
 
 
+def _dangling_commit(*, parent: str = "HEAD", message: str = "test parent") -> str:
+    """Create one extra commit object without touching a ref or the working tree.
+
+    Tests must not assume history: GitHub's checkout is a depth-1 clone, so ``HEAD~1`` does not
+    exist there.  ``git commit-tree`` on the current tree produces a harmless unreferenced commit
+    whose tree is identical, which is enough for "another commit that exists".
+    """
+    return _git(
+        "-c",
+        "user.name=UpstreamSync tests",
+        "-c",
+        "user.email=tests@example.invalid",
+        "commit-tree",
+        f"{parent}^{{tree}}",
+        "-m",
+        message,
+        "-p",
+        parent,
+    )
+
+
 def _wheel_bytes(entries: dict[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -574,7 +595,7 @@ def test_bytecode_check_passes_only_with_pip_bytecode(tmp_path: Path) -> None:
 # U09 review round 2: the optional workflow-verified commit
 # --------------------------------------------------------------------------
 def test_pins_workflow_verified_at_is_optional_and_checksummed(tmp_path: Path) -> None:
-    tested = _git("rev-parse", "HEAD~1")
+    tested = _dangling_commit(message="workflow tested here")
     result = _run_pins("--repo-sha", "HEAD", "--workflow-verified-at", tested)
     assert result.returncode == 0, result.stderr
     block = tomllib.loads(result.stdout)
