@@ -582,14 +582,14 @@ def test_label_rule_does_not_apply_to_source_or_test_files(tmp_path: Path) -> No
 def test_cjk_rule_allows_protocol_section_names_only() -> None:
     assert scan_cjk("identity is frozen (PROTOCOL.md §幂等键).") == []
     assert scan_cjk("the claim rules (PROTOCOL.md §Claim 与证据) apply") == []
-    findings = scan_cjk("a private rule was quoted: 不默认全历史")
-    assert findings and "不默认全历史" in findings[0][1]
+    findings = scan_cjk("synthetic example: 内部样例文本，仅用于规则测试")
+    assert findings and "内部样例文本" in findings[0][1]
 
 
 def test_cjk_rule_is_enforced_on_public_files_and_exempt_for_tests(tmp_path: Path) -> None:
     public = tmp_path / "docs" / "quoted.md"
     public.parent.mkdir()
-    public.write_text("a private rule: 不擅自推进\n", encoding="utf-8")
+    public.write_text("synthetic example: 内部样例文本，仅用于规则测试\n", encoding="utf-8")
     assert any("CJK text" in violation for violation in scan_file(public, root=tmp_path))
 
     test_file = tmp_path / "tests" / "test_utf8.py"
