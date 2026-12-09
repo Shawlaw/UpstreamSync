@@ -10,9 +10,13 @@
 #   * all state is local (`state_mode = "local"`): the SQLite ledger next to this file plus
 #     the consumer's own claim store. Nothing is published to a public repository.
 #
-# `config.py` allows exactly one of scan_owner / execution_owner to be a concrete executor,
-# which is why execution_owner stays "disabled" here. The consumer enforces the single-owner
-# rule itself: one claim store per repository, one row per task id, one OS lock at a time.
+# `scan_owner` and `execution_owner` are independent roles: `scan_owner` decides who scans the
+# upstreams, `execution_owner` decides who may claim the task queue. Both are `"local"` here
+# because this one machine does both. A cloud scanner with a local executor is supported (set
+# `scan_owner = "cloud"` and keep `state_mode = "remote"` for the workflow; the example
+# consumer then refuses, because it can only verify payloads against a local ledger).
+# The consumer enforces the executor side itself: one claim store per repository, one row per
+# task id, one OS lock at a time.
 
 schema_version = "1.0.0"
 
@@ -22,9 +26,10 @@ repository = "Example/PrivateConsumer"
 # local | cloud | disabled -- this machine scans.
 scan_owner = "local"
 
-# local | cloud | disabled -- the CLI never executes, so the local queue owner is this
-# machine's consumer process, not a configured delegate.
-execution_owner = "disabled"
+# local | cloud | disabled -- this machine's consumer may claim the queue only when this is
+# "local". "cloud" means the cloud executor owns the queue; "disabled" authorizes nothing to
+# execute (the `init` default) and is not a permission to auto-execute.
+execution_owner = "local"
 
 # Default priority hint for generated tasks: P0 | P1 | P2 | P3 | P4.
 priority = "P2"

@@ -51,7 +51,7 @@ Exit codes (the ``upstream_sync.errors`` taxonomy, so a scheduler can branch on 
 6     state conflict (claim refused, unproven liveness, ledger disagrees,
       hand-off directory/IO failure — the claim is released or never taken)
 7     policy refusal (maintainer task, foreign target, upstream not allow-listed,
-      cloud-owned queue)
+      a queue this machine may not claim: execution_owner is not "local")
 ===== ==========================================================================
 """
 
@@ -860,27 +860,39 @@ def _release_failed_handoff(store: ClaimStore, claim: Claim) -> Claim | None:
 
 
 def _require_local_deployment(config: Config) -> None:
-    """Refuse a queue this machine does not own (``PROTOCOL.md`` §Claim 与证据).
+    """Refuse a queue this machine is not authorized to claim (``PROTOCOL.md`` §Claim 与证据).
 
-    A configuration may name only one concrete owner role (``config.py`` rejects both), so the
-    local runbook uses the template's ``scan_owner = "local"`` / ``execution_owner = "disabled"``.
-    A queue with a ``cloud`` owner is consumed by the cloud executor: this example must not
-    claim from it.  A configuration with no local role at all is refused as well, because a
-    disabled queue has no authorized executor.
+    ``scan_owner`` and ``execution_owner`` are **independent roles**: this function is about
+    executing only and never consults ``scan_owner``, so a cloud scanner with a local executor
+    is a supported topology.  A local consumer may claim **only** when
+    ``execution_owner == "local"``:
+
+    * ``execution_owner = "cloud"`` -- the queue belongs to the cloud executor; two executors
+      never consume one repository's queue, so this example must not claim from it;
+    * ``execution_owner = "disabled"`` -- ``disabled`` is not an authorization to auto-execute:
+      nothing may claim the queue until an operator names a local executor;
+    * ``state_mode`` must stay ``local`` -- this example verifies every payload against the
+      local SQLite ledger; the remote ``upstream-state`` document stores digests only, so it
+      cannot verify an exported task (that is a separate follow-up, not a licence to skip the
+      check).
     """
-    if "cloud" in (config.scan_owner, config.execution_owner):
+    if config.execution_owner == "cloud":
         raise PolicyError(
             "refusing to claim tasks: this queue is owned by the cloud executor",
             detail=(
-                f"scan_owner={config.scan_owner!r}, execution_owner={config.execution_owner!r}; "
-                "two executors never consume one repository's queue. On this machine only "
+                f"execution_owner='cloud' (scan_owner={config.scan_owner!r}); two executors never "
+                "consume one repository's queue. On this machine only "
                 "`upstream-sync status`/`export`/`reconcile` are allowed"
             ),
         )
-    if config.scan_owner != "local" and config.execution_owner != "local":
+    if config.execution_owner != "local":
         raise PolicyError(
-            "refusing to claim tasks: neither scan_owner nor execution_owner is 'local'",
-            detail="set scan_owner = 'local' (the documented local deployment) before consuming",
+            "refusing to claim tasks: execution_owner is not 'local' and does not authorize execution",
+            detail=(
+                f"execution_owner={config.execution_owner!r} (scan_owner={config.scan_owner!r}); "
+                "set execution_owner = 'local' to let this machine's consumer claim tasks, "
+                "'disabled' means no executor may consume the queue"
+            ),
         )
     if config.state_mode != "local":
         raise PolicyError(

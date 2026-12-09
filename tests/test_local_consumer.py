@@ -12,20 +12,26 @@ code — the import-surface test proves it cannot even reach ``subprocess`` or a
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
 import io
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+from support.fake_github import FakeGitHub, FakeTransport
+from support.gitgraph import make_client
 
 from upstream_sync import CONTRACT_VERSION, contracts, report, taskgen
 from upstream_sync.config import Config, load_config
-from upstream_sync.ledger import LocalLedger
+from upstream_sync.ledger import LeaseConflictError, LocalLedger
+from upstream_sync.scan import run_scan
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONSUMER_PATH = REPO_ROOT / "examples" / "local-consumer" / "consumer.py"
@@ -40,7 +46,7 @@ _CONFIG = f"""\
 schema_version = "1.0.0"
 repository = "{TARGET}"
 scan_owner = "local"
-execution_owner = "disabled"
+execution_owner = "local"
 priority = "P2"
 state_mode = "local"
 
@@ -157,6 +163,74 @@ def _row(store_path: Path, task_id: str) -> sqlite3.Row:
 
 def _line(payload: dict[str, Any]) -> str:
     return taskgen.to_jsonl([payload])
+
+
+def _clean_env() -> dict[str, str]:
+    """The environment for real subprocesses: no token, no state or contract override."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GITHUB_TOKEN", "GH_TOKEN", "UPSTREAM_SYNC_STATE_TOKEN", "UPSTREAM_SYNC_CONTRACT_DIR"}
+    }
+
+
+def _cli_export(config: Config) -> str:
+    """Run the real producer: ``python -m upstream_sync export --format jsonl``."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "upstream_sync",
+            "export",
+            "--config",
+            str(config.config_path),
+            "--format",
+            "jsonl",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_clean_env(),
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _run_consumer_process(
+    config: Config, *, stdin: str, extra: list[str]
+) -> subprocess.CompletedProcess[str]:
+    """Run ``consumer.py`` as a real subprocess, so the process exit code is what is asserted."""
+    return subprocess.run(
+        [sys.executable, str(CONSUMER_PATH), "--config", str(config.config_path), *extra],
+        cwd=str(REPO_ROOT),
+        input=stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_clean_env(),
+        check=False,
+    )
+
+
+def _role_config(
+    tmp_path: Path,
+    *,
+    scan_owner: str,
+    execution_owner: str,
+    state_mode: str = "local",
+    name: str = "roles.toml",
+) -> Config:
+    """A real configuration file with the requested independent owner roles."""
+    path = tmp_path / name
+    path.write_text(
+        _CONFIG.replace('scan_owner = "local"', f'scan_owner = "{scan_owner}"')
+        .replace('execution_owner = "local"', f'execution_owner = "{execution_owner}"')
+        .replace('state_mode = "local"', f'state_mode = "{state_mode}"'),
+        encoding="utf-8",
+    )
+    return load_config(path)
 
 
 class _Tick:
@@ -523,7 +597,7 @@ def test_u08_local_consumer_refuses_a_cloud_owned_queue(
 ) -> None:
     path = tmp_path / "cloud.toml"
     path.write_text(
-        _CONFIG.replace('scan_owner = "local"', 'scan_owner = "cloud"').replace(
+        _CONFIG.replace('execution_owner = "local"', 'execution_owner = "cloud"').replace(
             'state_mode = "local"', 'state_mode = "remote"'
         ),
         encoding="utf-8",
@@ -537,6 +611,98 @@ def test_u08_local_consumer_refuses_a_cloud_owned_queue(
     )
     assert code == 7
     assert "cloud executor" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# scan_owner and execution_owner are independent roles: claim authorization
+# --------------------------------------------------------------------------
+#: (scan_owner, execution_owner, state_mode, expected exit code, stderr needle)
+_ROLE_CLAIM_CASES = [
+    # The documented local deployment: this machine scans and executes.
+    ("local", "local", "local", 0, None),
+    # The required topology: the scanner is in the cloud, the executor is here.  scan_owner
+    # must never be consulted for claiming, so this claims exactly like local/local.
+    ("cloud", "local", "local", 0, None),
+    # A disabled scanner does not revoke an execution authorization either.
+    ("disabled", "local", "local", 0, None),
+    # rule 7: the cloud executor owns the queue; a local executor must not claim it.
+    ("local", "cloud", "local", 7, "cloud executor"),
+    ("cloud", "cloud", "local", 7, "cloud executor"),
+    ("disabled", "cloud", "local", 7, "cloud executor"),
+    # rule 9: "disabled" is not an authorization to auto-execute (the old init template).
+    ("local", "disabled", "local", 7, "does not authorize execution"),
+    ("cloud", "disabled", "local", 7, "does not authorize execution"),
+    ("disabled", "disabled", "local", 7, "does not authorize execution"),
+    # The documented local deployment still needs a local ledger: payload verification.
+    ("local", "local", "remote", 7, "without a local ledger"),
+    # A remote ledger is refused whatever the owner roles say.
+    ("cloud", "local", "remote", 7, "without a local ledger"),
+]
+
+
+@pytest.mark.parametrize(
+    ("scan_owner", "execution_owner", "state_mode", "expected", "needle"),
+    _ROLE_CLAIM_CASES,
+    ids=[f"{scan}-{execution}-{mode}" for scan, execution, mode, _, _ in _ROLE_CLAIM_CASES],
+)
+def test_roles_claim_authorization_is_execution_owner_only(
+    tmp_path: Path,
+    task: dict[str, Any],
+    state_path: Path,
+    scan_owner: str,
+    execution_owner: str,
+    state_mode: str,
+    expected: int,
+    needle: str | None,
+) -> None:
+    """Real CLI export piped into a real consumer subprocess, one case per role combination."""
+    config = _role_config(
+        tmp_path, scan_owner=scan_owner, execution_owner=execution_owner, state_mode=state_mode
+    )
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "handoff"
+    stdin = ""
+    if state_mode == "local":
+        _seed_ledger(state_path, task)
+        stdin = _cli_export(config)  # the real producer, not a hand-built line
+    result = _run_consumer_process(
+        config,
+        stdin=stdin,
+        extra=["--store", str(store), "--handoff-dir", str(handoff)],
+    )
+    if expected == 0:
+        assert result.returncode == 0, result.stderr
+        rows = _claims(store)
+        assert len(rows) == 1
+        assert rows[0]["task_id"] == task["task_id"]
+        assert rows[0]["state"] == "CLAIMED"
+        assert (handoff / f"{task['task_id']}.state.json").is_file()
+    else:
+        assert result.returncode == expected, result.stderr
+        assert needle is not None and needle in result.stderr
+        assert not store.exists(), "a refused claim must not write a claim row"
+        assert not handoff.exists(), "a refused claim must not write a hand-off artefact"
+
+
+def test_roles_the_old_template_is_no_longer_an_authorization(
+    tmp_path: Path, task: dict[str, Any], state_path: Path
+) -> None:
+    """``scan_owner = "local"`` + ``execution_owner = "disabled"`` (the old example) is refused.
+
+    This is the compatibility break the changelog documents: a local deployment must now name
+    ``execution_owner = "local"`` explicitly.
+    """
+    config = _role_config(tmp_path, scan_owner="local", execution_owner="disabled")
+    _seed_ledger(state_path, task)
+    result = _run_consumer_process(
+        config,
+        stdin=_cli_export(config),
+        extra=["--store", str(tmp_path / "claims.sqlite"), "--handoff-dir", str(tmp_path / "handoff")],
+    )
+    assert result.returncode == 7
+    assert "does not authorize execution" in result.stderr
+    assert "execution_owner='disabled'" in result.stderr
+    assert not (tmp_path / "claims.sqlite").exists()
 
 
 def test_u08_local_consumer_refuses_a_corrupted_export_line(
@@ -780,7 +946,7 @@ def test_u08_example_configuration_is_valid_and_consumable(
     example = REPO_ROOT / "examples" / "local-consumer" / "upstream-sync.toml"
     config = load_config(example)
     assert config.scan_owner == "local"
-    assert config.execution_owner == "disabled"
+    assert config.execution_owner == "local"
     assert config.state_mode == "local"
     # No tasks on stdin: the deployment gate accepts the example and nothing is claimed.
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
@@ -943,3 +1109,164 @@ def test_u08_local_consumer_releases_the_claim_when_the_handoff_write_fails(
     row = _row(store, task["task_id"])
     assert (row["state"], row["revision"]) == ("CLAIMED", 3)
     assert (handoff / f"{task['task_id']}.state.json").is_file()
+
+
+# --------------------------------------------------------------------------
+# independence of the scan ledger and the consumer claim store (rule 8)
+# --------------------------------------------------------------------------
+#: A live *scan* writer: the ledger's exclusive OS lock **and** an active scan lease.
+_CHILD_SCAN_WRITER = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from upstream_sync.ledger import LocalLedger
+
+ledger = LocalLedger(sys.argv[2])
+lease = ledger.acquire_writer("scan", "role-test-scan", lease_seconds=900)
+print("ready", flush=True)
+for line in sys.stdin:
+    if line.strip() == "quit":
+        break
+ledger.release_writer(lease)
+ledger.close()
+print("done", flush=True)
+"""
+
+#: A live consumer claim-store holder: the same OS lock the example consumer takes.
+_CHILD_CLAIM_STORE_LOCK = """
+import importlib.util
+import sys
+
+sys.path.insert(0, sys.argv[1])
+spec = importlib.util.spec_from_file_location("role_consumer", sys.argv[2])
+module = importlib.util.module_from_spec(spec)
+sys.modules["role_consumer"] = module
+spec.loader.exec_module(module)
+store = module.ClaimStore(sys.argv[3])
+assert store._acquire_lock()
+print("ready", flush=True)
+for line in sys.stdin:
+    if line.strip() == "quit":
+        break
+store._lock.release()
+print("done", flush=True)
+"""
+
+
+def _start_child(script: str, *arguments: str) -> subprocess.Popen[str]:
+    root = REPO_ROOT
+    return subprocess.Popen(
+        [sys.executable, "-c", script, str(root / "src"), *arguments],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        cwd=str(root),
+    )
+
+
+def test_roles_consumer_claims_while_a_scan_holds_the_ledger_lock_and_lease(
+    consumer: ModuleType,
+    config: Config,
+    task: dict[str, Any],
+    state_path: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Rule 8, direction 1: a live scan writer neither blocks the claim nor shares its lease.
+
+    A separate process holds the ledger's exclusive OS lock *and* an active scan lease; the
+    consumer verifies the exported task against that same ledger read-only, claims it in its
+    own store (a different file, a different OS lock, its own lease) and hands it off.
+    """
+    _seed_ledger(state_path, task)
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "handoff"
+    process = _start_child(_CHILD_SCAN_WRITER, str(state_path))
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        # The scan writer lock is real: a second writer cannot even open this ledger.
+        with pytest.raises(LeaseConflictError):
+            LocalLedger(state_path)
+
+        result = _run_consumer_process(
+            config,
+            stdin=_cli_export(config),
+            extra=["--store", str(store), "--handoff-dir", str(handoff)],
+        )
+        assert result.returncode == 0, result.stderr
+        assert process.poll() is None, "the scan writer must still be live during the claim"
+
+        # The claim lives in the consumer's own store, with its own live lease.
+        assert store.resolve() != state_path.resolve()
+        row = _row(store, task["task_id"])
+        assert (row["state"], row["revision"], row["executor"]) == ("CLAIMED", 1, "local-1")
+        # ... and the ledger still holds the scan's lease, untouched by the claim.
+        with sqlite3.connect(f"{state_path.resolve().as_uri()}?mode=ro", uri=True) as connection:
+            leases = [tuple(row) for row in connection.execute("SELECT scope, owner FROM writer_leases")]
+        assert ("scan", "role-test-scan") in leases
+        assert (handoff / f"{task['task_id']}.state.json").is_file()
+    finally:
+        if process.stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                process.stdin.write("quit\n")
+                process.stdin.flush()
+        try:
+            assert process.wait(timeout=30) == 0, process.stderr.read() if process.stderr else ""
+        finally:
+            if process.poll() is None:  # pragma: no cover - a wedged child only
+                process.kill()
+                process.wait(timeout=30)
+    _ = capsys  # the subprocess output is not captured here; keep the fixture signature uniform
+
+
+def test_roles_scan_apply_proceeds_while_the_consumer_holds_its_claim_store_lock(
+    consumer: ModuleType, config: Config, tmp_path: Path
+) -> None:
+    """Rule 8, direction 2: the claim-store lock is not the ledger lock; a scan still applies."""
+    store_path = tmp_path / "claims.sqlite"
+    process = _start_child(_CHILD_CLAIM_STORE_LOCK, str(CONSUMER_PATH), str(store_path))
+    try:
+        assert process.stdin is not None and process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        # The lock is genuinely held: a second claim-store handle cannot take it.
+        assert consumer.ClaimStore(store_path)._acquire_lock() is False
+
+        fake = FakeGitHub()
+        upstream = fake.add_repo(UPSTREAM)
+        target = fake.add_repo(TARGET)
+        upstream.add_chain(2)
+        initial = next(iter(upstream.commits))
+        scan_state = tmp_path / "scan-state" / "ledger.sqlite"
+        report_result = run_scan(
+            config,
+            apply=True,
+            client=make_client(FakeTransport(fake)),
+            state_path=scan_state,
+            in_actions=False,
+            baselines={"example": initial},
+            driver_options={
+                "retry_delay": 0.0,
+                "retry_jitter": 0.0,
+                "lookup_attempts": 1,
+                "verify_attempts": 1,
+            },
+        )
+        assert report_result.exit_code == 0
+        assert scan_state.is_file(), "the scan wrote its own ledger while the claim store was locked"
+        assert len(target.issues) == 1
+        assert process.poll() is None, "the consumer store lock is still held, untouched by the scan"
+        assert not store_path.exists(), "the scan must not touch the consumer's claim database"
+    finally:
+        if process.stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                process.stdin.write("quit\n")
+                process.stdin.flush()
+        try:
+            assert process.wait(timeout=30) == 0, process.stderr.read() if process.stderr else ""
+        finally:
+            if process.poll() is None:  # pragma: no cover - a wedged child only
+                process.kill()
+                process.wait(timeout=30)
