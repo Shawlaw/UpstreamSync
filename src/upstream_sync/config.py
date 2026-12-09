@@ -21,8 +21,13 @@ Strictness rules
   ``refs/heads/<branch>`` / ``refs/tags/<tag>`` ref; the GitHub API resolves
   ``default`` to the actual default branch during a scan.
 * ``scan_owner`` and ``execution_owner`` may each be ``local``, ``cloud`` or
-  ``disabled``, but they may not both name a concrete executor: one repository
-  has a single consumer of its queue (PROTOCOL.md §Claim 与证据).
+  ``disabled``, and they are **independent roles**: the first names the scanner
+  of the upstreams, the second the consumer of the task queue.  A cloud scanner
+  with a local executor is a supported topology, so every combination is a
+  valid configuration.  The rules that keep two uncoordinated scanners or two
+  uncoordinated executors apart are enforced where they belong (the scan policy
+  gate on ``scan_owner``, the consumer on ``execution_owner``, and the ledger's
+  own writer lock/lease), not by rejecting a configuration.
 * A UTF-8 BOM is tolerated because Windows editors add one; nothing else is.
   Every failure raises :class:`~upstream_sync.errors.ConfigError` (exit code 2).
 
@@ -47,8 +52,6 @@ SCHEMA_VERSION = "1.0.0"
 
 #: Allowed values for ``scan_owner`` and ``execution_owner``.
 OWNER_VALUES = ("local", "cloud", "disabled")
-#: Values that identify a concrete executor (as opposed to ``disabled``).
-CONCRETE_OWNERS = ("local", "cloud")
 #: Allowed values for ``state_mode``.
 STATE_MODES = ("local", "remote")
 #: Allowed default priority hints (see ``task.schema.json``).
@@ -368,13 +371,11 @@ def _build_config(document: Mapping[str, Any], source: Path | None) -> Config:
     execution_owner = _get_choice(
         source, document, "execution_owner", OWNER_VALUES, key_path="execution_owner"
     )
-    if scan_owner in CONCRETE_OWNERS and execution_owner in CONCRETE_OWNERS:
-        _error(
-            source,
-            "execution_owner",
-            f"scan_owner={scan_owner!r} and execution_owner={execution_owner!r} cannot both be "
-            "concrete executors; set exactly one of them to 'disabled'",
-        )
+    # ``scan_owner`` and ``execution_owner`` are independent roles: a cloud scanner with a
+    # local executor (and every other combination) is a valid configuration.  The scanner
+    # fence lives in the scan policy gate and the ledger's writer lock/lease; the executor
+    # fence lives in the consumer's claim authorization.  Rejecting a combination here would
+    # forbid the required cloud-scanner/local-executor topology.
     priority = _get_choice(source, document, "priority", PRIORITIES, key_path="priority")
     state_mode = _get_choice(source, document, "state_mode", STATE_MODES, key_path="state_mode")
     watch = _build_watch(source, document)
@@ -463,8 +464,11 @@ def render_example_config(repository: str, *, upstreams: Sequence[str] | None = 
         "# Written by `upstream-sync init`; review every value before use.\n"
         "#\n"
         "# repository is the target repository that receives issues.\n"
-        "# scan_owner / execution_owner are each one of local, cloud, disabled;\n"
-        "# they may not both be a concrete executor.\n"
+        "# scan_owner / execution_owner are each one of local, cloud, disabled and name\n"
+        "# independent roles: the scanner of the upstreams and the consumer of the task\n"
+        "# queue. A cloud scanner with a local executor is supported; set execution_owner\n"
+        "# to 'local' before a local consumer may claim (the default 'disabled' authorizes\n"
+        "# nothing to execute).\n"
         "# Repeat [[upstream]] for every monitored repository; id must be unique.\n"
         f'schema_version = "{SCHEMA_VERSION}"\n'
         f'repository = "{repository}"\n'
@@ -524,7 +528,6 @@ def write_example_config(
 
 __all__ = [
     "BASELINES",
-    "CONCRETE_OWNERS",
     "Config",
     "MAX_WATCH_INTERVAL_HOURS",
     "MIN_WATCH_INTERVAL_HOURS",
