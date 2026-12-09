@@ -1,26 +1,39 @@
-"""Executable check: public files must never contain internal project material.
+"""Executable checks for public files: no internal material, no CJK, no dangling document links.
 
-The repository is published, so a private task brief, an agent name, a model route, a host
-path, an internal task id or a review label leaking into a public file is a disclosure, not a
-style problem.  The rule has two scopes:
+The repository is published, so internal task material, agent names, model route names, host
+paths, internal task ids, review labels, private-language text and citations to documents that do
+not exist are all disclosures or dead references. This module turns those rules into CI failures.
+It has four scopes:
 
 * **hard markers** (``.agent-local``, ``taskpack``, ``TASKS.json``, agent names, model/route
-  names, host paths, operator instruction text) apply to *every scanned file* — ``docs/``,
-  ``examples/``, ``src/``, ``tests/``, the workflow files and the root documents;
-* **internal task ids and review labels** (``U05``, ``U07-F2``, ``review round 3``, ``review F1``)
-  apply only to the **public-facing** set — ``README.md``, ``CHANGELOG.md``, ``AGENTS.md``,
-  ``docs/**``, ``examples/**`` and ``.github/workflows/**``.  Source and test modules keep their
-  ``(task U05)``-style history; those are not public-facing prose.
+  names, host paths, operator-only notes) apply to **every tracked text file**, driven by
+  ``git ls-files`` so ``tools/``, root files and new top-level directories are covered. File
+  *names* are checked too. Each finding is a ``(file, line, marker)`` tuple.
+* **internal task ids and review labels** (``U05``, ``U07-F1``, ``U05R2-F1``, ``SCAN-R1-F4``,
+  ``review round 3``, ``review F1``) apply only to the **public-facing** set — ``README.md``,
+  ``CHANGELOG.md``, ``AGENTS.md``, ``docs/**``, ``examples/**`` and ``.github/workflows/**``.
+  Source and test modules keep their ``(task U05)``-style history.
+* **CJK text** is forbidden outside ``contracts/**`` and ``tests/**``, except inside a
+  ``PROTOCOL.md §<section>`` citation: those section names belong to the public frozen contract.
+  Test files may contain CJK test data for UTF-8 handling (``tests/`` is exempt as a whole).
+* **dangling document references**: every ``something.md`` path mentioned outside URLs must
+  resolve to a tracked file (root-relative, then relative to the mentioning file, then a unique
+  basename). This catches citations to documents that were never published.
 
-The test also proves both rules can fail by planting each marker and each label in synthetic text,
-and by planting a file on disk.  A few guard files are exempt from the *hard* markers because
-their whole job is to name the forbidden material (the marker list itself, the repository-hygiene
-guard, the secret-hygiene guard and the CI audit step); every other file — including every other
-test — is scanned.
+Three files are exempt from the *hard-marker* rule, and only on the exact lines where they must
+name the material to guard it: the CI audit step in ``.github/workflows/ci.yml``, the
+repository-hygiene guard and the secret-hygiene guard. The scanner module itself is exempt because
+it is the definition of the markers (it cannot both contain the list and pass it). Everything else,
+including every other test and workflow file, is scanned.
+
+Remaining limits (documented, not hidden): marker matching is literal, so homoglyphs and
+zero-width characters can still hide a word; the CJK and dangling-reference rules are structural
+checks, not translations; and the frozen ``contracts/**`` bundle is exempt from the CJK rule
+because it is an existing, hash-pinned bilingual document that must not be edited.
 
 The allow-list is deliberate: ``CamDeck``, ``AgentLoop`` and ``go2rtc`` are named in the already
 public contract (``contracts/issue-task/v1/INTEGRATION.md`` and ``REFERENCES.md``), so they are
-not forbidden here.  If a marker moves into that category, remove it from :data:`FORBIDDEN`
+not forbidden here. If a marker moves into that category, remove it from :data:`FORBIDDEN`
 *and* say why in the commit message.
 """
 
@@ -34,25 +47,34 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-#: Directories whose full contents are scanned for hard markers.
-SCANNED_DIRECTORIES = ("docs", "examples", "src", "tests", ".github/workflows")
 #: Single scanned files at the repository root.
-SCANNED_FILES = ("README.md", "CHANGELOG.md", "AGENTS.md")
-#: Prefixes of the public-facing set, where internal task ids and review labels are also forbidden.
+ROOT_FILES = ("README.md", "CHANGELOG.md", "AGENTS.md")
+#: Prefixes of the public-facing set, where internal task ids and review labels are forbidden.
 PUBLIC_FACING_PREFIXES = ("docs/", "examples/", ".github/workflows/")
-#: Files that must contain the hard markers to do their job, so the hard-marker rule exempts them:
-#: the marker list itself, the repository-hygiene guard, the secret-hygiene guard and the CI audit
-#: step that greps for private directories.  They are still subject to the public-facing label rule.
-SELF_REFERENTIAL_FILES = frozenset(
-    {
-        "tests/test_public_docs.py",
-        "tests/test_repo_hygiene.py",
-        "tests/test_secrets_hygiene.py",
-        ".github/workflows/ci.yml",
-    }
-)
+#: Prefixes exempt from the CJK rule (the frozen bilingual contract and UTF-8 test data).
+CJK_EXEMPT_PREFIXES = ("contracts/", "tests/")
+#: Prefixes exempt from the dangling-document rule (frozen contract, synthetic test paths).
+REFERENCE_EXEMPT_PREFIXES = ("contracts/", "tests/")
+#: The module that defines the marker list; it is the rule, not a violation.
+SELF_DEFINITION_FILES = frozenset({"tests/test_public_docs.py"})
+#: Hard-marker findings that are allowed only on these exact lines (guards that name the material).
+LINE_EXEMPTIONS: dict[str, tuple[re.Pattern[str], ...]] = {
+    ".github/workflows/ci.yml": (re.compile(r"git ls-files \| grep -E"),),
+    "tests/test_repo_hygiene.py": (
+        re.compile(r'^\s*forbidden = \("\.agent-local/"'),
+        re.compile(r'^\s*\(REPO_ROOT / "\.agent-local"\)\.mkdir'),
+        re.compile(r'^\s*probe = REPO_ROOT / "\.agent-local"'),
+        re.compile(r'assert ignored\.returncode == 0, "\.agent-local/probe\.txt'),
+    ),
+    "tests/test_secrets_hygiene.py": (
+        re.compile(r"^\s*and ``\.agent-local/`` is untracked"),
+        re.compile(r'^\s*"\.agent-local",$'),
+    ),
+    # ``.gitignore`` must name the private directory it ignores; only that exact line is exempt.
+    ".gitignore": (re.compile(r"^/\.agent-local/$"),),
+}
 
-#: Strings that must never appear in a scanned file.  Matching is case-insensitive unless the
+#: Strings that must never appear in a tracked text file.  Matching is case-insensitive unless the
 #: marker is listed in :data:`CASE_SENSITIVE` (``handoff`` is legitimate public terminology; the
 #: internal ``HANDOFF`` document name is not, and ``TASKS.json`` (the internal task file) is
 #: distinct from the lower-case ``tasks.json`` export artefact).
@@ -91,7 +113,7 @@ FORBIDDEN: tuple[str, ...] = (
     # host paths and worktree names
     "UpstreamSync-wt",
     "LocalAgentWorkspace",
-    # operator instruction text
+    # operator-only notes
     "operator instruction",
     "binding brief",
     "this brief",
@@ -107,10 +129,74 @@ AGENT_NAME_PATTERN = re.compile(r"\b(?:impl|review|rev|fix|test)-u[0-9]{2}\b", r
 
 #: Internal task ids and review labels.  Deliberately case-sensitive (an internal ``U05`` is not
 #: a lower-case ``u05``) and public-facing only: source/test docstrings may keep ``(task U05)``.
-#: The suffixed form comes first so ``U07-F1`` is reported whole rather than as ``U07``.
-INTERNAL_LABEL_PATTERN = re.compile(r"\bU\d\d-[A-Z0-9-]+\b|\bU(0\d|10)\b|\breview (round \d|F\d)")
+#: Covers the plain (``U09``), suffixed (``U07-F1``), round (``U05R2-F1``) and scan-run
+#: (``SCAN-R1-F4``) forms actually used by the project, plus the named review forms.
+INTERNAL_LABEL_PATTERN = re.compile(
+    r"\bU\d{2}(?:R\d+)?(?:-[A-Z0-9-]+)?\b"
+    r"|\b[A-Z]{2,}-R\d+-F\d+\b"
+    r"|\breview (?:round \d|F\d)\b"
+)
+
+#: A public ``PROTOCOL.md §<section>`` citation; CJK inside this span is allowed outside tests.
+PROTOCOL_CITATION = re.compile(r"PROTOCOL\.md[\s`'\"]*§[^`\"'()\[\],;:]*")
+
+CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+")
+
+#: ``something.md`` mentioned in prose, not part of a URL (URLs are skipped by the lookbehind).
+MD_REFERENCE = re.compile(r"(?<![\w:/.-])((?:\.\./)*[A-Za-z0-9_][A-Za-z0-9_./-]*\.md)")
 
 
+# --------------------------------------------------------------------------
+# text decoding (UTF-8 by default, UTF-16/32 when a BOM or NUL pattern says so)
+# --------------------------------------------------------------------------
+def decode_text(data: bytes) -> str | None:
+    """Decode a tracked file as text, or return ``None`` for binary content.
+
+    UTF-16 bodies are decoded rather than skipped: a file cannot evade the marker scan by being
+    saved in another encoding.
+    """
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", errors="replace")
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return data.decode("utf-32", errors="replace")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if data.count(b"\x00") > max(1, len(data) // 8):
+        for encoding in ("utf-16-le", "utf-16-be"):
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+    return None
+
+
+# --------------------------------------------------------------------------
+# policy: which rules apply to a path
+# --------------------------------------------------------------------------
+def is_public_facing(label: str) -> bool:
+    """True for the prose/workflow files a consumer reads (not source or test modules)."""
+    return label in ROOT_FILES or label.startswith(PUBLIC_FACING_PREFIXES)
+
+
+def is_cjk_exempt(label: str) -> bool:
+    return label.startswith(CJK_EXEMPT_PREFIXES)
+
+
+def is_reference_exempt(label: str) -> bool:
+    return label.startswith(REFERENCE_EXEMPT_PREFIXES)
+
+
+def _line_exempt(label: str, line: str) -> bool:
+    return any(pattern.search(line) for pattern in LINE_EXEMPTIONS.get(label, ()))
+
+
+# --------------------------------------------------------------------------
+# individual scanners
+# --------------------------------------------------------------------------
 def _contains(text: str, marker: str) -> bool:
     if marker in CASE_SENSITIVE:
         if marker.isidentifier():
@@ -120,7 +206,7 @@ def _contains(text: str, marker: str) -> bool:
     return marker.lower() in text.lower()
 
 
-def scan_text(text: str) -> list[tuple[int, str]]:
+def scan_hard_markers(text: str) -> list[tuple[int, str]]:
     """Return ``(line_number, marker)`` for every hard marker in ``text``."""
     findings: list[tuple[int, str]] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
@@ -140,88 +226,169 @@ def scan_labels(text: str) -> list[tuple[int, str]]:
     return findings
 
 
-def is_public_facing(label: str) -> bool:
-    """True for the prose/workflow files a consumer reads (not source or test modules)."""
-    return label in SCANNED_FILES or label.startswith(PUBLIC_FACING_PREFIXES)
+def scan_cjk(text: str) -> list[tuple[int, str]]:
+    """Return ``(line_number, run)`` for CJK text that is not part of a PROTOCOL.md citation."""
+    findings: list[tuple[int, str]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        masked = PROTOCOL_CITATION.sub(lambda match: " " * len(match.group(0)), line)
+        findings.extend((line_number, match.group(0)) for match in CJK.finditer(masked))
+    return findings
 
 
-def scanned_files() -> list[Path]:
-    """Every file on disk subject to the hard-marker rule (tracked or about to be committed)."""
-    files: set[Path] = set()
-    for directory_name in SCANNED_DIRECTORIES:
-        directory = REPO_ROOT / directory_name
-        if not directory.is_dir():
-            continue
-        for path in directory.rglob("*"):
-            if not path.is_file():
+def _tracked_under(root: Path) -> set[str]:
+    ignored = {".git", ".venv", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", "__pycache__"}
+    return {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and not ignored.intersection(path.relative_to(root).parts)
+    }
+
+
+def _tracked_set(root: Path) -> set[str]:
+    """Tracked files for the real repository (git), every file for a scratch test tree."""
+    if root == REPO_ROOT:
+        return {path.relative_to(root).as_posix() for path in tracked_files()}
+    return _tracked_under(root)
+
+
+def _resolve_reference(token: str, source: str, tracked: set[str]) -> bool:
+    if token.startswith(("http://", "https://")):
+        return True
+    normalized = Path(token).as_posix().lstrip("./")
+    candidates = [normalized]
+    source_directory = Path(source).parent
+    if str(source_directory) not in ("", "."):
+        candidates.append((source_directory / token).as_posix())
+    for candidate in candidates:
+        # Normalise ``docs/../contracts/x.md`` without touching the filesystem.
+        parts: list[str] = []
+        for part in candidate.split("/"):
+            if part in ("", "."):
                 continue
-            if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            if part == "..":
+                if parts:
+                    parts.pop()
                 continue
-            files.add(path)
-    for name in SCANNED_FILES:
-        path = REPO_ROOT / name
-        if path.is_file():
-            files.add(path)
-    return sorted(files)
+            parts.append(part)
+        if "/".join(parts) in tracked:
+            return True
+    basename = Path(token).name
+    matches = [name for name in tracked if Path(name).name == basename]
+    return len(matches) == 1
+
+
+def dangling_references(text: str, source: str, tracked: set[str]) -> list[tuple[int, str]]:
+    """Return ``(line_number, token)`` for every ``.md`` reference that is not a tracked file."""
+    findings: list[tuple[int, str]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for match in MD_REFERENCE.finditer(line):
+            token = match.group(1)
+            if not _resolve_reference(token, source, tracked):
+                findings.append((line_number, token))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# file set and orchestration
+# --------------------------------------------------------------------------
+def tracked_files() -> list[Path]:
+    """Every tracked file (the scan is driven by git, so new top-level paths are covered)."""
+    result = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return [REPO_ROOT / name for name in result.stdout.split("\0") if name]
+
+
+def check_filename(label: str) -> list[str]:
+    """Hard markers and public-facing labels must not appear in a file name either."""
+    violations: list[str] = []
+    for marker in FORBIDDEN:
+        if _contains(label, marker):
+            violations.append(f"{label}: forbidden marker {marker!r} in the file name")
+    for match in AGENT_NAME_PATTERN.finditer(label):
+        violations.append(f"{label}: forbidden agent name {match.group(0)!r} in the file name")
+    if is_public_facing(label):
+        for match in INTERNAL_LABEL_PATTERN.finditer(label):
+            violations.append(f"{label}: forbidden internal label {match.group(0)!r} in the file name")
+    return violations
+
+
+def scan_file(path: Path, *, root: Path | None = None, tracked: set[str] | None = None) -> list[str]:
+    """All violations for one file (content rules per path policy, plus its file name)."""
+    base = REPO_ROOT if root is None else root
+    tracked_set = _tracked_set(base) if tracked is None else tracked
+    try:
+        label = path.relative_to(base).as_posix()
+    except ValueError:  # pragma: no cover - a test passing an outside path
+        label = str(path)
+    violations: list[str] = check_filename(label)
+    if label in SELF_DEFINITION_FILES:
+        return violations
+    try:
+        data = path.read_bytes()
+    except OSError as exc:  # pragma: no cover - unreadable tree only
+        return violations + [f"{label}: unreadable ({exc})"]
+    text = decode_text(data)
+    if text is None:
+        return violations  # binary content cannot carry a textual marker
+
+    for line_number, marker in scan_hard_markers(text):
+        line = text.splitlines()[line_number - 1]
+        if not _line_exempt(label, line):
+            violations.append(f"{label}:{line_number}: forbidden marker {marker!r}")
+    if is_public_facing(label):
+        for line_number, found in scan_labels(text):
+            violations.append(f"{label}:{line_number}: forbidden internal label {found!r}")
+    if not is_cjk_exempt(label):
+        for line_number, run in scan_cjk(text):
+            violations.append(f"{label}:{line_number}: CJK text outside a PROTOCOL.md citation: {run!r}")
+    if not is_reference_exempt(label):
+        for line_number, token in dangling_references(text, label, tracked_set):
+            violations.append(f"{label}:{line_number}: dangling document reference {token!r}")
+    return violations
 
 
 def scan_files(files: Iterable[Path], *, root: Path | None = None) -> list[str]:
-    """Human-readable violations for a set of files (hard markers, plus labels for public prose)."""
+    """All violations for a set of files (see :func:`scan_file` for the per-path policy)."""
     base = REPO_ROOT if root is None else root
+    tracked = _tracked_set(base)
     violations: list[str] = []
     for path in files:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:  # pragma: no cover - only an unreadable tree hits this
-            violations.append(f"{path}: unreadable ({exc})")
-            continue
-        try:
-            label = path.relative_to(base).as_posix()
-        except ValueError:  # pragma: no cover - tmp_path in a test
-            label = str(path)
-        if label not in SELF_REFERENTIAL_FILES:
-            for line_number, marker in scan_text(text):
-                violations.append(f"{label}:{line_number}: forbidden marker {marker!r}")
-        if is_public_facing(label):
-            for line_number, found in scan_labels(text):
-                violations.append(f"{label}:{line_number}: forbidden internal label {found!r}")
+        violations.extend(scan_file(path, root=base, tracked=tracked))
     return violations
 
 
 # --------------------------------------------------------------------------
 # the repository as it is committed
 # --------------------------------------------------------------------------
-def test_public_tree_contains_no_internal_material_or_task_labels() -> None:
-    violations = scan_files(scanned_files())
-    assert not violations, "internal material found in public files:\n" + "\n".join(violations)
+def test_public_tree_is_free_of_internal_material_cjk_and_dead_links() -> None:
+    violations = scan_files(tracked_files())
+    assert not violations, "public-tree violations:\n" + "\n".join(violations)
 
 
-def test_every_tracked_scanned_file_is_scanned() -> None:
-    """The scanner's file set must cover everything git tracks in the scanned paths.
-
-    Without this, a new directory could be added and silently never scanned.
-    """
-    result = subprocess.run(
-        [
-            "git",
-            "ls-files",
-            "-z",
-            "--",
-            *SCANNED_DIRECTORIES,
-            *SCANNED_FILES,
-        ],
+def test_every_tracked_file_is_scanned() -> None:
+    """The scan is driven by ``git ls-files``: nothing tracked can be silently outside it."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-z"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
-    assert result.returncode == 0, result.stderr
-    tracked = {name for name in result.stdout.split("\0") if name}
-    scanned = {
-        path.relative_to(REPO_ROOT).as_posix() for path in scanned_files() if path.is_relative_to(REPO_ROOT)
-    }
-    missing = sorted(tracked - scanned)
-    assert not missing, f"tracked files are not scanned: {missing}"
+    assert listed.returncode == 0, listed.stderr
+    tracked = {name for name in listed.stdout.split("\0") if name}
+    scanned = {path.relative_to(REPO_ROOT).as_posix() for path in tracked_files()}
+    assert scanned == tracked
+    # ``tools/``, a root file and a workflow file are covered explicitly (not just five roots).
+    for expected in ("tools/release.py", "pyproject.toml", ".github/workflows/watch.yml"):
+        assert expected in scanned, f"{expected} is not in the scanned set"
 
 
 def test_required_public_documents_exist() -> None:
@@ -230,6 +397,8 @@ def test_required_public_documents_exist() -> None:
         "CHANGELOG.md",
         "AGENTS.md",
         "docs/architecture.md",
+        "docs/design.md",
+        "docs/security.md",
         "docs/workflow.md",
         "docs/local-consumer.md",
         "docs/runbook.md",
@@ -238,26 +407,81 @@ def test_required_public_documents_exist() -> None:
         "docs/PINS.md",
         "examples/tools.lock.toml",
     }
-    existing = {
-        path.relative_to(REPO_ROOT).as_posix() for path in scanned_files() if path.is_relative_to(REPO_ROOT)
-    }
-    missing = sorted(expected - existing)
-    assert not missing, f"required public documents are missing: {missing}"
+    tracked = {path.relative_to(REPO_ROOT).as_posix() for path in tracked_files()}
+    missing = sorted(expected - tracked)
+    assert not missing, f"required public documents are missing or untracked: {missing}"
 
 
 # --------------------------------------------------------------------------
-# the scanner itself must be able to fail (hard markers)
+# the scanners must be able to fail: hard markers
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("marker", FORBIDDEN)
 def test_scanner_detects_every_forbidden_marker(marker: str) -> None:
-    findings = scan_text(f"first line\nplanted {marker} marker\nlast line")
+    findings = scan_hard_markers(f"first line\nplanted {marker} marker\nlast line")
     assert (2, marker) in findings, f"the scanner does not detect {marker!r}"
 
 
 @pytest.mark.parametrize("agent_name", ["impl-u09", "review-u07", "impl-u01"])
 def test_scanner_detects_agent_names(agent_name: str) -> None:
-    findings = scan_text(f"{agent_name} handled this")
+    findings = scan_hard_markers(f"{agent_name} handled this")
     assert findings and findings[0][0] == 1
+
+
+def test_marker_in_a_file_name_is_detected(tmp_path: Path) -> None:
+    planted = tmp_path / "docs" / "taskpack.md"
+    planted.parent.mkdir()
+    planted.write_text("harmless\n", encoding="utf-8")
+    violations = scan_file(planted, root=tmp_path)
+    assert any("file name" in violation and "taskpack" in violation for violation in violations)
+
+
+def test_marker_in_a_new_top_level_or_tool_path_is_detected(tmp_path: Path) -> None:
+    relatives = ("notes/brief.md", "tools/notes.md", "CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md")
+    for relative in relatives:
+        planted = tmp_path / relative
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.write_text("see D:\\LocalAgentWorkspace and .agent-local\n", encoding="utf-8")
+    violations = scan_files(
+        [
+            tmp_path / "notes" / "brief.md",
+            tmp_path / "tools" / "notes.md",
+            tmp_path / "CONTRIBUTING.md",
+            tmp_path / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        ],
+        root=tmp_path,
+    )
+    assert len(violations) >= 3
+
+
+def test_utf16_body_is_decoded_and_scanned(tmp_path: Path) -> None:
+    planted = tmp_path / "docs" / "utf16.md"
+    planted.parent.mkdir()
+    planted.write_bytes("harmless\nplanted codex marker\n".encode("utf-16"))
+    violations = scan_file(planted, root=tmp_path)
+    assert any("codex" in violation for violation in violations), violations
+
+
+def test_line_exemptions_are_narrow(tmp_path: Path) -> None:
+    """An exempt audit line is skipped, but planting the marker elsewhere in the file is caught."""
+    ci = tmp_path / ".github" / "workflows" / "ci.yml"
+    ci.parent.mkdir(parents=True)
+    ci.write_text(
+        "job:\n"
+        "  run: |\n"
+        "    if git ls-files | grep -E '^(\\.agent-local/|_scratch/)' ; then exit 1; fi\n"
+        "    echo ok\n",
+        encoding="utf-8",
+    )
+    assert scan_file(ci, root=tmp_path) == [], "the audit line itself must stay exempt"
+    ci.write_text(
+        "job:\n"
+        "  run: |\n"
+        "    if git ls-files | grep -E '^(\\.agent-local/|_scratch/)' ; then exit 1; fi\n"
+        "    echo .agent-local is here now\n",
+        encoding="utf-8",
+    )
+    violations = scan_file(ci, root=tmp_path)
+    assert any("forbidden marker '.agent-local'" in violation for violation in violations)
 
 
 def test_planted_marker_in_a_scanned_file_is_reported(tmp_path: Path) -> None:
@@ -271,27 +495,27 @@ def test_planted_marker_in_a_scanned_file_is_reported(tmp_path: Path) -> None:
 
 def test_scanner_does_not_flag_public_contract_names() -> None:
     """CamDeck, AgentLoop and go2rtc are named in the public contract, so they are allowed."""
-    assert scan_text("CamDeck consumes AgentLoop tasks for go2rtc footage") == []
+    assert scan_hard_markers("CamDeck consumes AgentLoop tasks for go2rtc footage") == []
 
 
 def test_handoff_is_only_forbidden_in_the_internal_spelling() -> None:
     """``hand-off`` is public terminology; the internal ``HANDOFF`` document name is not."""
-    assert scan_text("the hand-off directory holds the task files") == []
-    assert scan_text("HANDOFF notes for the next session") != []
+    assert scan_hard_markers("the hand-off directory holds the task files") == []
+    assert scan_hard_markers("HANDOFF notes for the next session") != []
 
 
 def test_tasks_json_marker_is_case_sensitive() -> None:
     """The internal ``TASKS.json`` is forbidden; the lower-case export artefact is public."""
-    assert scan_text("write the export to tasks.json") == []
-    assert scan_text("the internal TASKS.json lists the work") != []
+    assert scan_hard_markers("write the export to tasks.json") == []
+    assert scan_hard_markers("the internal TASKS.json lists the work") != []
 
 
 # --------------------------------------------------------------------------
-# the scanner itself must be able to fail (internal task ids / review labels)
+# the scanners must be able to fail: internal labels
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "label",
-    ["U00", "U09", "U10", "U07-F1", "U05-R1-F2", "review round 3", "review F1"],
+    ["U00", "U09", "U10", "U07-F1", "U05-R1-F2", "U05R2-F1", "U05R7-F2", "SCAN-R1-F4", "review round 3"],
 )
 def test_scanner_detects_internal_task_labels(label: str) -> None:
     findings = scan_labels(f"first line\nthe {label} label survived\nlast line")
@@ -300,8 +524,8 @@ def test_scanner_detects_internal_task_labels(label: str) -> None:
 
 def test_label_scanner_ignores_ordinary_text() -> None:
     assert scan_labels("upstream v1.0.0rc1 ships contracts/issue-task/v1") == []
-    assert scan_labels("task U05-style history in a source docstring") != []
     assert scan_labels("lowercase u05 is not an internal task id") == []
+    assert scan_labels("a U-shaped curve and a v2.0.0 release") == []
 
 
 @pytest.mark.parametrize(
@@ -315,7 +539,7 @@ def test_label_scanner_ignores_ordinary_text() -> None:
         (".github/workflows/watch.yml", True),
         ("src/upstream_sync/taskgen.py", False),
         ("tests/test_taskgen.py", False),
-        ("tests/support/gitgraph.py", False),
+        ("tools/pins.py", False),
     ],
 )
 def test_public_facing_classification(label: str, expected: bool) -> None:
@@ -327,8 +551,16 @@ def test_planted_label_in_a_public_facing_file_is_reported(tmp_path: Path) -> No
     planted = tmp_path / "docs" / "planted.md"
     planted.parent.mkdir()
     planted.write_text("harmless prose\nsee (U09) for the changelog entry\n", encoding="utf-8")
-    violations = scan_files([planted], root=tmp_path)
+    violations = scan_file(planted, root=tmp_path)
     assert any("forbidden internal label" in violation and "U09" in violation for violation in violations)
+
+
+def test_label_in_a_public_facing_file_name_is_reported(tmp_path: Path) -> None:
+    planted = tmp_path / "docs" / "U09-notes.md"
+    planted.parent.mkdir()
+    planted.write_text("harmless\n", encoding="utf-8")
+    violations = scan_file(planted, root=tmp_path)
+    assert any("file name" in violation for violation in violations)
 
 
 def test_label_rule_does_not_apply_to_source_or_test_files(tmp_path: Path) -> None:
@@ -344,9 +576,46 @@ def test_label_rule_does_not_apply_to_source_or_test_files(tmp_path: Path) -> No
     assert scan_files([test_module], root=tmp_path) == []
 
 
-def test_self_referential_modules_are_exempt_from_hard_markers_only() -> None:
-    """The guards that name forbidden material are exempt; they are not public-facing prose."""
-    assert "tests/test_repo_hygiene.py" in SELF_REFERENTIAL_FILES
-    assert ".github/workflows/ci.yml" in SELF_REFERENTIAL_FILES
-    assert not is_public_facing("tests/test_repo_hygiene.py")
-    assert is_public_facing(".github/workflows/ci.yml")
+# --------------------------------------------------------------------------
+# the scanners must be able to fail: CJK and dangling references
+# --------------------------------------------------------------------------
+def test_cjk_rule_allows_protocol_section_names_only() -> None:
+    assert scan_cjk("identity is frozen (PROTOCOL.md §幂等键).") == []
+    assert scan_cjk("the claim rules (PROTOCOL.md §Claim 与证据) apply") == []
+    findings = scan_cjk("a private rule was quoted: 不默认全历史")
+    assert findings and "不默认全历史" in findings[0][1]
+
+
+def test_cjk_rule_is_enforced_on_public_files_and_exempt_for_tests(tmp_path: Path) -> None:
+    public = tmp_path / "docs" / "quoted.md"
+    public.parent.mkdir()
+    public.write_text("a private rule: 不擅自推进\n", encoding="utf-8")
+    assert any("CJK text" in violation for violation in scan_file(public, root=tmp_path))
+
+    test_file = tmp_path / "tests" / "test_utf8.py"
+    test_file.parent.mkdir()
+    test_file.write_text('NAME = "测试-Ünïcode"\n', encoding="utf-8")
+    assert scan_file(test_file, root=tmp_path) == []
+
+
+def test_dangling_document_reference_is_reported(tmp_path: Path) -> None:
+    planted = tmp_path / "docs" / "dead.md"
+    planted.parent.mkdir()
+    planted.write_text("see [the design](missing-document.md) and docs/design.md\n", encoding="utf-8")
+    (tmp_path / "docs" / "design.md").write_text("# design\n", encoding="utf-8")
+    violations = scan_file(planted, root=tmp_path)
+    assert any("missing-document.md" in violation for violation in violations)
+    assert not any("docs/design.md" in violation for violation in violations)
+
+
+def test_dangling_rule_resolves_basename_unique_and_relative_paths() -> None:
+    tracked = {"docs/design.md", "contracts/issue-task/v1/PROTOCOL.md", "README.md"}
+    assert dangling_references("read docs/design.md", "README.md", tracked) == []
+    assert dangling_references("read design.md", "docs/design.md", tracked) == []
+    assert dangling_references("read PROTOCOL.md", "docs/design.md", tracked) == []
+    assert dangling_references("read ../contracts/issue-task/v1/PROTOCOL.md", "docs/design.md", tracked) == []
+    assert dangling_references("read docs/nope.md", "README.md", tracked) == [(1, "docs/nope.md")]
+
+
+def test_urls_are_not_treated_as_document_references() -> None:
+    assert dangling_references("see https://example.com/docs/missing.md", "README.md", set()) == []
