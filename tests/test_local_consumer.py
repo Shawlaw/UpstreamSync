@@ -747,6 +747,7 @@ def test_u08_local_consumer_imports_only_stdlib_and_upstream_sync() -> None:
         "__future__",
         "argparse",
         "collections",
+        "contextlib",
         "dataclasses",
         "datetime",
         "json",
@@ -832,3 +833,113 @@ def test_u08_local_consumer_default_store_path_works_on_a_fresh_machine(
     captured = capsys.readouterr()
     assert code == 0, captured.err
     assert _row(store, task["task_id"])["revision"] == 1
+
+
+# --------------------------------------------------------------------------
+# hand-off directory failures (state errors, never tracebacks, never a live claim)
+# --------------------------------------------------------------------------
+def test_u08_local_consumer_unusable_handoff_directory_claims_nothing(
+    consumer: ModuleType,
+    config: Config,
+    task: dict[str, Any],
+    state_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`--handoff-dir` pointing at a regular file: exit 6, no traceback, no claim at all."""
+    _seed_ledger(state_path, task)
+    store = tmp_path / "claims.sqlite"
+    handoff_file = tmp_path / "handoff-file"
+    handoff_file.write_text("not a directory\n", encoding="utf-8")
+    extra = ["--store", str(store), "--handoff-dir", str(handoff_file)]
+    assert _run(consumer, config, stdin=_line(task), extra=extra, monkeypatch=monkeypatch) == 6
+    captured = capsys.readouterr()
+    assert "state: the hand-off directory cannot be created" in captured.err
+    assert str(handoff_file) in captured.err
+    assert "Traceback" not in captured.err
+    assert "task-" not in captured.err.replace(task["task_id"], "")  # no payload echo either
+    assert not store.exists(), "a broken hand-off directory must not claim the task"
+    # Fixing the directory lets the same task be claimed normally (revision 1, no leftovers).
+    handoff_file.unlink()
+    assert _run(consumer, config, stdin=_line(task), extra=extra, monkeypatch=monkeypatch) == 0
+    assert _row(store, task["task_id"])["revision"] == 1
+    assert (tmp_path / "handoff-file" / f"{task['task_id']}.state.json").is_file()
+
+
+def test_u08_local_consumer_creates_a_nested_handoff_directory(
+    consumer: ModuleType,
+    config: Config,
+    task: dict[str, Any],
+    state_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing nested `--handoff-dir` is created and both artefacts are written."""
+    _seed_ledger(state_path, task)
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "nested" / "deeper" / "handoff"
+    assert not handoff.parent.exists()
+    code = _run(
+        consumer,
+        config,
+        stdin=_line(task),
+        extra=["--store", str(store), "--handoff-dir", str(handoff)],
+        monkeypatch=monkeypatch,
+    )
+    assert code == 0
+    assert handoff.is_dir()
+    assert sorted(path.name for path in handoff.iterdir()) == sorted(
+        [f"{task['task_id']}.task.json", f"{task['task_id']}.state.json"]
+    )
+    snapshot = contracts.loads_strict(
+        (handoff / f"{task['task_id']}.state.json").read_text(encoding="utf-8"), max_bytes=None
+    )
+    contracts.validate(snapshot, "state")
+    assert _row(store, task["task_id"])["revision"] == 1
+
+
+def test_u08_local_consumer_releases_the_claim_when_the_handoff_write_fails(
+    consumer: ModuleType,
+    config: Config,
+    task: dict[str, Any],
+    state_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A write failure after the claim releases it (RELEASED, revision bumped) — no live lease."""
+    _seed_ledger(state_path, task)
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "handoff"
+    extra = ["--store", str(store), "--handoff-dir", str(handoff)]
+
+    class _Boom(consumer.StateError):
+        pass
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "stdin", io.StringIO(_line(task)))
+        patched.setattr(
+            consumer,
+            "write_handoff",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                _Boom("the hand-off artefacts cannot be written", detail=f"{handoff}: disk full")
+            ),
+        )
+        assert consumer.main(["--config", str(config.config_path), *extra]) == 6
+    captured = capsys.readouterr()
+    assert "state: the claim was not handed off" in captured.err
+    assert "the claim was released" in captured.err
+    assert "Traceback" not in captured.err
+    row = _row(store, task["task_id"])
+    assert (row["state"], row["revision"]) == ("RELEASED", 2)
+    released_snapshot = json.loads(row["snapshot"])
+    contracts.validate(released_snapshot, "state")
+    assert released_snapshot["state"] == "READY"
+    assert list(handoff.iterdir()) == [], "a failed hand-off must not leave half a pair behind"
+
+    # The released claim is claimable again without a liveness proof, and the artefacts land.
+    assert _run(consumer, config, stdin=_line(task), extra=extra, monkeypatch=monkeypatch) == 0
+    row = _row(store, task["task_id"])
+    assert (row["state"], row["revision"]) == ("CLAIMED", 3)
+    assert (handoff / f"{task['task_id']}.state.json").is_file()

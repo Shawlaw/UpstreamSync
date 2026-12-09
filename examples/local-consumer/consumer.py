@@ -34,13 +34,22 @@ OS-level lock on the store file.  A lease that expired may only be taken over wh
 liveness check *proves* the previous owner is gone; the default hook proves nothing, and the
 operator can assert it explicitly with ``--take-over-expired`` after checking by hand.
 
+A claim never outlives a failed hand-off
+----------------------------------------
+The hand-off directory is prepared *before* the claim, so an unusable ``--handoff-dir`` (the
+path is a regular file, a parent cannot be created, permissions) fails with exit 6 and claims
+nothing.  If writing the two artefacts fails *after* the claim, the claim is released again
+(state ``RELEASED``, revision bumped) and the command fails with exit 6: a live lease without
+the artefacts the executor consumes would block the task until its lease expired for nothing.
+
 Exit codes (the ``upstream_sync.errors`` taxonomy, so a scheduler can branch on them)
 ------------------------------------------------------------------------------------
 ===== ==========================================================================
 0     every task on stdin was verified (and claimed, unless ``--dry-run``)
 2     usage/configuration problem (bad option, bad lease, bad config file)
 3     contract violation (bad JSONL line, schema, or task identity)
-6     state conflict (claim refused, unproven liveness, ledger disagrees)
+6     state conflict (claim refused, unproven liveness, ledger disagrees,
+      hand-off directory/IO failure — the claim is released or never taken)
 7     policy refusal (maintainer task, foreign target, upstream not allow-listed,
       cloud-owned queue)
 ===== ==========================================================================
@@ -49,6 +58,7 @@ Exit codes (the ``upstream_sync.errors`` taxonomy, so a scheduler can branch on 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
 import sys
@@ -566,20 +576,61 @@ def _released_snapshot(previous: Mapping[str, Any], revision: int, now: str) -> 
 # --------------------------------------------------------------------------
 # hand-off
 # --------------------------------------------------------------------------
+def prepare_handoff_directory(directory: str | Path) -> Path:
+    """Create the hand-off directory (and its parents) *before* a claim is taken.
+
+    A hand-off that cannot be written must not leave a live claim behind, so this runs before
+    ``ClaimStore.claim``: if the path exists as a regular file, a parent cannot be created or
+    the directory is not a directory, the command fails with ``StateError`` (exit 6) naming the
+    path and **nothing is claimed**.  The error text carries only the path and the operating
+    system's error class (never its localized message): no payload, token or ledger content.
+    """
+    target = Path(directory)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise StateError(
+            "the hand-off directory cannot be created",
+            detail=f"{target}: {type(exc).__name__}",
+        ) from exc
+    if not target.is_dir():
+        raise StateError("the hand-off directory is not a directory", detail=str(target))
+    return target
+
+
 def write_handoff(
     directory: str | Path, payload: Mapping[str, Any], snapshot: Mapping[str, Any]
 ) -> tuple[Path, Path]:
-    """Write the two public artefacts next to each other and prove the payload round-trips."""
-    target = Path(directory)
-    target.mkdir(parents=True, exist_ok=True)
+    """Write the two public artefacts next to each other and prove the payload round-trips.
+
+    Every filesystem failure becomes a ``StateError`` (exit 6) naming the path, and a partial
+    write is cleaned up before raising, so a failed hand-off never leaves half a pair behind.
+    The caller (``_consume``) releases the claim it just took, because a claim without its
+    artefacts is exactly the broken state this function must not create.
+    """
+    target = prepare_handoff_directory(directory)
     task_id = str(payload["task_id"])
     task_path = target / f"{task_id}.task.json"
     state_path = target / f"{task_id}.state.json"
     task_text = contracts.dumps_canonical(payload)
     if contracts.loads_strict(task_text) != dict(payload):  # pragma: no cover - canonical JSON
         raise ContractError("the task payload does not round-trip", detail=task_id)
-    task_path.write_text(task_text + "\n", encoding="utf-8")
-    state_path.write_text(contracts.dumps_canonical(snapshot) + "\n", encoding="utf-8")
+    written: list[Path] = []
+    try:
+        for path, text in (
+            (task_path, task_text),
+            (state_path, contracts.dumps_canonical(snapshot)),
+        ):
+            path.write_text(text + "\n", encoding="utf-8")
+            written.append(path)
+    except OSError as exc:
+        for path in written:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        raise StateError(
+            "the hand-off artefacts cannot be written",
+            detail=f"{target}: {type(exc).__name__}",
+        ) from exc
     return task_path, state_path
 
 
@@ -754,6 +805,9 @@ def _consume(
             revision=revision,
         )
 
+    # The directory is proven usable before the claim is taken: a broken ``--handoff-dir``
+    # claims nothing (no lease is left behind and nothing has to be rolled back).
+    prepare_handoff_directory(handoff_dir)
     outcome = store.claim(
         task_id,
         executor=executor,
@@ -767,11 +821,42 @@ def _consume(
             f"  takeover  expired lease of {outcome.previous.executor!r} "
             f"(previously until {outcome.previous.lease_until}); revision bumped"
         )
-    task_path, state_path = write_handoff(handoff_dir, payload, claim.snapshot)
+    try:
+        task_path, state_path = write_handoff(handoff_dir, payload, claim.snapshot)
+    except UpstreamSyncError as exc:
+        released = _release_failed_handoff(store, claim)
+        if released is not None:
+            outcome_text = (
+                f"the claim was released (state {released.state!r}, revision {released.revision}); "
+                "the task is claimable again"
+            )
+        else:  # pragma: no cover - the store had just accepted the claim
+            outcome_text = (
+                "the claim could NOT be released; it stays CLAIMED until its lease expires and "
+                "must be resolved by hand"
+            )
+        raise StateError(
+            "the claim was not handed off because its hand-off artefacts could not be written",
+            detail=f"{task_id}: {exc.message} — {outcome_text}",
+        ) from exc
     print(f"  claim     revision {claim.revision} executor {claim.executor} lease until {claim.lease_until}")
     print(f"  hand-off  {task_path}")
     print(f"            {state_path}  (state {claim.snapshot['state']}, base {claim.snapshot['base_sha']})")
     print("  stopped: implementing the task belongs to the operator's executor (not this example)")
+
+
+def _release_failed_handoff(store: ClaimStore, claim: Claim) -> Claim | None:
+    """Roll the claim back when its hand-off artefacts could not be written.
+
+    A claim is only meaningful together with the two artefacts the executor consumes: leaving a
+    live lease without them would block the task until the lease expires for no reason.  The
+    release is best effort — if the store itself fails, the caller reports that the claim is
+    still live instead of claiming a rollback that did not happen.
+    """
+    try:
+        return store.release(claim.task_id, executor=claim.executor)
+    except (UpstreamSyncError, OSError, sqlite3.Error):
+        return None
 
 
 def _require_local_deployment(config: Config) -> None:

@@ -199,6 +199,13 @@ C:\work\handoff\task-<64 hex>.task.json    # the contract task payload (task.sch
 C:\work\handoff\task-<64 hex>.state.json   # the claim snapshot  (state.schema.json)
 ```
 
+The hand-off directory is prepared **before** the claim, and a claim never survives a failed
+hand-off: if `--handoff-dir` cannot be used (the path is a regular file, a parent cannot be
+created, no permission) the consumer exits `6` and claims **nothing**; if writing the two
+artefacts fails *after* the claim, it releases the claim again (`RELEASED`, revision bumped, the
+task is claimable) and exits `6` with a message naming the path. Either way a live lease is
+never left behind without the artefacts an executor consumes.
+
 Useful flags:
 
 | flag | effect |
@@ -207,11 +214,12 @@ Useful flags:
 | `--release TASK_ID` | release a live claim (owner only); the task becomes `READY` again |
 | `--take-over-expired` | take over an **expired** claim — only after you verified the previous executor is gone |
 | `--state PATH` | read the ledger from a non-default path |
+| `--handoff-dir PATH` | where the task + snapshot artefacts go (default `<config dir>/handoff`) |
 
 Exit codes: `0` ok, `2` usage/config, `3` contract violation (bad line, schema, identity), `6`
-state conflict (live lease, unproven liveness, ledger disagrees), `7` policy refusal (maintainer
-task, foreign target, upstream not allow-listed, cloud-owned queue). A scheduler rule should
-treat `6`/`7` as "a human must look", never retry blindly.
+state conflict (live lease, unproven liveness, ledger disagrees, hand-off IO failure), `7`
+policy refusal (maintainer task, foreign target, upstream not allow-listed, cloud-owned queue).
+A scheduler rule should treat `6`/`7` as "a human must look", never retry blindly.
 
 ### 4c. Worktree and implementation (your executor)
 
@@ -338,6 +346,7 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 | `reconcile` exit `6` with a `warning`: "no disposition record" | the crash window between verify and record: run `scan --apply`, which recovers the record |
 | `consumer.py` exits `6`, "already claimed ... lease is live" | another run (or an earlier one) holds the claim: wait for the lease or release it |
 | `consumer.py` exits `6`, "liveness is unproven" | the lease expired but nobody proved the old owner is gone; check by hand, then `--take-over-expired` |
+| `consumer.py` exits `6`, "hand-off directory" / "hand-off artefacts" | `--handoff-dir` is unusable (a file, an uncreatable parent, no permission): fix it and re-run; nothing was claimed, or the claim was released for you |
 | `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor; only `status`/`export`/`reconcile` may run here |
 
 

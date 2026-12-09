@@ -304,6 +304,11 @@ monotone revision. The example consumer implements the local half:
   expired lease is taken over only when a **liveness check hook** says the previous owner is
   gone, and the takeover bumps `revision` (never resets it);
 * `--release TASK_ID` returns a live claim to `READY` (owner only) and bumps `revision`;
+* a claim never outlives a failed hand-off: the hand-off directory is prepared **before** the
+  claim, so an unusable `--handoff-dir` (a regular file, an uncreatable parent, no permission)
+  fails with exit `6` and claims nothing; a write failure *after* the claim releases it again
+  (`RELEASED`, revision bumped) and exits `6`, with a message naming the path and no payload
+  echoed. A live lease without the artefacts an executor consumes is never left behind;
 * the lease bound is the ledger's own rule, `0 < seconds <= 86400`
   (`upstream_sync.ledger.validate_lease_seconds`), so the two halves of the tool cannot drift.
 
