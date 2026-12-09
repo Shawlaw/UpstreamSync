@@ -101,7 +101,17 @@ PIN_VERSION_COMMENTS = {PINNED_CHECKOUT: "# v4.2.2", PINNED_SETUP_PYTHON: "# v5.
 
 TOOL_REPOSITORY = "Shawlaw/UpstreamSync"
 TOOL_GIT_URL = f"git+https://github.com/{TOOL_REPOSITORY}@"
-CONCURRENCY_GROUP = "upstream-sync-${{ github.repository }}"
+#: Concurrency groups. The reusable workflow owns a distinct, hard-baked name; every
+#: caller serialises itself with its own. Sharing a name makes GitHub cancel the run as
+#: a top-level/called-workflow concurrency deadlock before any job record exists.
+WATCH_CONCURRENCY_GROUP = "upstream-sync-watch-${{ github.repository }}"
+CALLER_CONCURRENCY_GROUP = "upstream-sync-${{ github.repository }}"
+SAMPLE_REPOSITORY = "octo-org/octo-repo"
+EXPECTED_CONCURRENCY = {
+    WATCH: WATCH_CONCURRENCY_GROUP,
+    SELF_TEST: CALLER_CONCURRENCY_GROUP,
+    CALLER_EXAMPLE: CALLER_CONCURRENCY_GROUP,
+}
 CALLER_WORKFLOW_PATH = "./.github/workflows/watch.yml"
 
 #: The jobs the workflow must have, and the steps each must run in order.
@@ -568,8 +578,65 @@ def test_u07_concurrency_serialises_scans(path: Path) -> None:
     document = _load(path)
     concurrency = document.get("concurrency")
     assert isinstance(concurrency, dict), f"{path.name} declares no concurrency"
-    assert concurrency.get("group") == CONCURRENCY_GROUP
+    assert concurrency.get("group") == EXPECTED_CONCURRENCY[path]
     assert concurrency.get("cancel-in-progress") is False
+
+
+def _concurrency_group(path: Path) -> str:
+    concurrency = _load(path).get("concurrency")
+    assert isinstance(concurrency, dict), f"{path.name} declares no concurrency"
+    group = concurrency.get("group")
+    assert isinstance(group, str) and group, f"{path.name} has no concurrency group"
+    return group
+
+
+def _render_group(group: str) -> str:
+    """Render a group for a sample repository; no expression may remain."""
+    rendered = group.replace("${{ github.repository }}", SAMPLE_REPOSITORY)
+    assert "${{" not in rendered, f"unexpected expression in the concurrency group: {group!r}"
+    return rendered
+
+
+def test_u07_the_called_workflow_never_shares_a_concurrency_group_with_a_caller() -> None:
+    """A caller and the reusable workflow it calls must declare different groups.
+
+    GitHub cancels a run that holds a group at workflow level and then calls a reusable
+    workflow declaring the same group ("Canceling since a deadlock was detected ... between
+    a top level workflow and a called workflow"), before any job record is created.  The
+    existing check only proved a group exists; this one proves the names cannot collide.
+    """
+    watch_group = _concurrency_group(WATCH)
+    watch_rendered = _render_group(watch_group)
+    assert watch_rendered == f"upstream-sync-watch-{SAMPLE_REPOSITORY}"
+    assert "github.workflow" not in watch_group, (
+        "inside a called workflow ${{ github.workflow }} is the CALLER's name, which would "
+        "recreate the collision"
+    )
+    callers = {SELF_TEST: "self-test.yml", CALLER_EXAMPLE: "scheduler-caller.yml"}
+    for path, label in callers.items():
+        caller_group = _concurrency_group(path)
+        assert "github.workflow" not in caller_group, label
+        assert "watch" not in caller_group, (
+            f"{label} reuses a name from the called workflow's namespace ({caller_group!r})"
+        )
+        caller_rendered = _render_group(caller_group)
+        assert caller_rendered == f"upstream-sync-{SAMPLE_REPOSITORY}"
+        assert caller_rendered != watch_rendered, (
+            f"{label} declares the called workflow's concurrency group {watch_rendered!r}; "
+            "GitHub cancels that run as a top-level/called-workflow deadlock before any job exists"
+        )
+    # ... and every declaration keeps the queue-don't-cancel behaviour.
+    for path in (WATCH, SELF_TEST, CALLER_EXAMPLE):
+        concurrency = _load(path).get("concurrency")
+        assert isinstance(concurrency, dict)
+        assert concurrency.get("cancel-in-progress") is False, path.name
+
+
+@pytest.mark.parametrize("path", [SELF_TEST, CALLER_EXAMPLE], ids=lambda path: path.name)
+def test_u07_callers_document_why_their_group_differs(path: Path) -> None:
+    lowered = path.read_text(encoding="utf-8").lower()
+    assert "upstream-sync-watch-" in lowered, f"{path.name} does not name the reserved group"
+    assert "deadlock" in lowered, f"{path.name} does not explain the cancellation"
 
 
 @pytest.mark.parametrize("path", [WATCH, SELF_TEST, CALLER_EXAMPLE], ids=lambda path: path.name)
@@ -1293,6 +1360,10 @@ def test_u07_caller_example_documents_forks_deactivation_and_catch_up() -> None:
     assert "cursor" in lowered
     assert "default branch" in lowered
     assert "enable" in lowered
+    # The ledger lease is the real guard, not the concurrency group.
+    assert "exit 6" in lowered or "exit code 6" in lowered, (
+        "the example must say an overlapping scan fails fast with exit 6 (the ledger lease)"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1325,6 +1396,9 @@ def test_u07_workflow_docs_cover_the_operating_rules() -> None:
         "isolated target repository",
         "github_token",
         "validate-inputs",
+        "upstream-sync-watch-",
+        "deadlock",
+        "single-writer lease",
     ):
         assert needle.lower() in lowered, f"docs/workflow.md does not mention {needle!r}"
     for code in ("0", "2", "3", "4", "5", "6", "7", "8"):
@@ -1333,6 +1407,16 @@ def test_u07_workflow_docs_cover_the_operating_rules() -> None:
     assert "policy refusal" in lowered and "dry run" in lowered
     assert re.search(r"dry run.{0,400}exit 7|exit 7.{0,400}dry run", lowered, re.DOTALL), (
         "the docs must say a dry run can also be refused by policy (exit 7)"
+    )
+    # The group rule and the reason it exists, in one place.
+    assert "cancel-in-progress: false" in text
+    assert re.search(
+        r"deadlock.{0,300}before any job record|before any job record.{0,300}deadlock",
+        lowered,
+        re.DOTALL,
+    ), "the docs must say the deadlock cancellation happens before any job record exists"
+    assert re.search(r"lease.{0,200}exit (code )?6", lowered, re.DOTALL), (
+        "the docs must say the ledger lease fails fast with exit 6 when two scans overlap"
     )
 
 

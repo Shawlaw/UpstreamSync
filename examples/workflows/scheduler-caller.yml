@@ -32,6 +32,12 @@
 #   fine-grained PAT (contents read/write on the target repository only) as the
 #   `state_token` secret; with `state_mode = "local"` the ledger lives on the
 #   runner and dies with it, which is only useful for a one-shot dry run.
+# * Concurrency: this caller serialises its own runs with `upstream-sync-<owner/repo>`;
+#   the called workflow owns a different name, `upstream-sync-watch-<owner/repo>`.
+#   Never point both at the same group — GitHub cancels such a run as a
+#   concurrency deadlock between a top-level and a called workflow, before any job
+#   record exists. If two scans ever overlap anyway, the ledger's single-writer
+#   lease fails fast with exit 6, so correctness never depends on the group.
 # * The example ships `mode: dry-run`: a dry run reads and plans but writes
 #   nothing, so the first scheduled runs are silent and safe. Switch to
 #   `mode: apply` once the plan looks right (and remember the ledger token for
@@ -49,6 +55,12 @@ on:
 permissions:
   contents: read
 
+# Serialise your own scheduled runs with this group, and never reuse the called
+# workflow's `upstream-sync-watch-<owner/repo>` group: GitHub cancels a run that
+# holds a workflow-level group and then calls a reusable workflow declaring the
+# same group ("Canceling since a deadlock was detected for concurrency group ...
+# between a top level workflow and a called workflow"), before any job record
+# exists. Distinct names are required, not optional.
 concurrency:
   group: "upstream-sync-${{ github.repository }}"
   cancel-in-progress: false

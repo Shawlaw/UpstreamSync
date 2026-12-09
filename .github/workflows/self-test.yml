@@ -44,6 +44,12 @@ on:
 permissions:
   contents: read
 
+# This caller serialises its own runs with `upstream-sync-<owner/repo>`. It must
+# not reuse the group of the called workflow (`upstream-sync-watch-<owner/repo>`):
+# when a run holds a group at workflow level and then calls a reusable workflow
+# that declares the same group, GitHub cancels the run as a concurrency deadlock
+# before any job record exists. Reusing the caller's group in the callee is the
+# only way to collide, so the two names stay distinct.
 concurrency:
   group: "upstream-sync-${{ github.repository }}"
   cancel-in-progress: false

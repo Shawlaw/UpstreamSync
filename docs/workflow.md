@@ -144,17 +144,43 @@ be isolated, disable auto apply):
 
 ## One scan at a time
 
+Two distinct concurrency groups, and they must never be the same name:
+
 ```yaml
+# the reusable workflow (.github/workflows/watch.yml) owns this one
 concurrency:
-  group: upstream-sync-${{ github.repository }}
+  group: "upstream-sync-watch-${{ github.repository }}"
+  cancel-in-progress: false
+
+# every caller serialises itself with this one
+concurrency:
+  group: "upstream-sync-${{ github.repository }}"
   cancel-in-progress: false
 ```
 
-A second run for the same repository waits instead of cancelling the first. Cancelling an
-apply mid-flight could leave an issue whose creation was never confirmed (the ledger intent
-stays `pending` and the next run adopts the existing marker, but not being interrupted is
-cheaper and safer). The example caller deliberately uses the same group; with
-`cancel-in-progress: false` that only serialises the runs.
+Rendered for `octo-org/octo-repo`, the called workflow runs in
+`upstream-sync-watch-octo-org/octo-repo` and the caller in `upstream-sync-octo-org/octo-repo`.
+
+**Why they must differ.** When a run holds a concurrency group at workflow level and then
+calls a reusable workflow that declares the same group, GitHub Actions cancels the run with
+"Canceling since a deadlock was detected for concurrency group … between a top level workflow
+and a called workflow" — and it does so *before any job record is created*, so the run fails
+with nothing to inspect. That silent cancellation is why the reusable workflow hard-bakes its
+own group and why a caller must never reuse `upstream-sync-watch-<owner/repo>`. Do not build a
+group from `${{ github.workflow }}` inside the reusable workflow: there it resolves to the
+*caller's* workflow name and would recreate the collision.
+
+The split is deadlock-free: a second run's *called* job only ever waits for the same named
+watch group (held by another run's called job, which is not waiting on this run), while the
+caller groups only serialise callers. A second run for the same repository therefore waits
+instead of cancelling the first — cancelling an apply mid-flight could leave an issue whose
+creation was never confirmed (the ledger intent stays `pending` and the next run adopts the
+existing marker, but not being interrupted is cheaper and safer).
+
+Correctness does not depend on the group. The group only avoids wasted work: the ledger's
+single-writer lease is the real guard, and a scan that finds the lease held fails fast with
+exit code 6 instead of writing twice. If two different callers ever scan the same repository
+concurrently, the second one reports the lease conflict rather than corrupting state.
 
 ## Scheduling and catch-up
 
