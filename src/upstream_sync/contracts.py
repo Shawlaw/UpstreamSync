@@ -44,7 +44,7 @@ SCHEMA_FILES = {
     "verdict": "verdict.schema.json",
 }
 
-#: Hard parser limits from PROTOCOL.md ("解析限制 64 KiB").
+#: Hard parser limits from the protocol (a 64 KiB envelope limit).
 MAX_ISSUE_BODY_BYTES = 64 * 1024
 
 

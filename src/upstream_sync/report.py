@@ -5,8 +5,8 @@ consumer** (task U08), so they share one rule: they project, they never advance.
 here writes a cursor, an intent, a record or a lease, nothing creates a file, and nothing
 calls anything but a ``GET`` on the GitHub client.  The CLI opens a local ledger with
 ``read_only=True`` and treats a missing file as "no state", so a projection can never
-create the very state it is describing (``DESIGN.md`` §命令设计, ``SECURITY.md``: "本地 consumer
-默认仅 dry-run/只读").
+create the very state it is describing (projections are read-only; see ``docs/design.md`` and
+``docs/security.md``).
 
 ``status(config, ledger)``
     Per configured upstream and per tracked stream: the recorded cursor (sha / position /
@@ -33,7 +33,8 @@ create the very state it is describing (``DESIGN.md`` §命令设计, ``SECURITY
 ``reconcile(config, ledger, client)``
     Compares the target repository's issues (**all** states, complete pagination, PRs
     excluded, envelopes parsed with :func:`~upstream_sync.taskgen.parse_issue_body`) with the
-    ledger and reports drift without repairing it ("不擅自推进").  Finding kinds:
+    ledger and reports drift without repairing it (progress only advances through an explicit
+    operator action).  Finding kinds:
 
     ``issue-without-record``
         an issue carries a task id the ledger has no **disposition record** for; a ``warning``

@@ -58,15 +58,15 @@ writes anything.
 ### Upgrading a local ledger
 
 1. Stop every writer (Task Scheduler, cron, manual scans). Verify with
-   `upstream-sync status --config …` that no scan is running (`status` never blocks a writer, so
-   this is a sanity check, not a lock).
+   `upstream-sync status --config upstream-sync.toml` that no scan is running (`status` never
+   blocks a writer, so this is a sanity check, not a lock).
 2. Back up `ledger.sqlite` and its `-wal`/`-shm` sidecars.
 3. Try the new build on a **copy** first, in a scratch directory:
 
    ```console
-   $ upstream-sync status --config upstream-sync.toml --state backup/ledger-copy.sqlite --json   # 6: needs migration
-   $ upstream-sync scan --config upstream-sync.toml --apply --state backup/ledger-copy.sqlite --dry-run  # dry run never migrates
-   $ upstream-sync scan --config upstream-sync.toml --apply --state backup/ledger-copy.sqlite            # migrates the copy
+   $ upstream-sync status --config upstream-sync.toml --state backup/ledger-copy.sqlite --json     # 6: a read-only open never migrates
+   $ upstream-sync scan --config upstream-sync.toml --state backup/ledger-copy.sqlite --dry-run     # 6: dry run also opens it read-only
+   $ upstream-sync scan --config upstream-sync.toml --apply --state backup/ledger-copy.sqlite       # migrates the copy in one transaction
    $ upstream-sync reconcile --config upstream-sync.toml --state backup/ledger-copy.sqlite
    ```
 

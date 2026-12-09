@@ -32,7 +32,7 @@ Remote ledger
 
 Dedicated state token
     The remote ledger needs ``contents: write`` for the ``upstream-state`` ref write
-    step only (``DESIGN.md`` §状态与幂等).  A GitHub Actions job cannot scope its
+    step only (see ``docs/design.md``).  A GitHub Actions job cannot scope its
     ``GITHUB_TOKEN`` permissions to one step, so the workflow may pass a dedicated
     fine-grained PAT in ``UPSTREAM_SYNC_STATE_TOKEN``: when it is set and
     ``state_mode = "remote"``, the :class:`~upstream_sync.ledger.RemoteLedger` is built

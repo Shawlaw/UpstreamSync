@@ -83,7 +83,7 @@ scan apply  Owner/Target  state=remote (upstream-state)
       blocked: task-… (advisory-api-inaccessible)
       the security-advisory API refused this token (HTTP 403); this is not "no advisories"
       next: grant the advisory scope or drop `security` from track
-  result: 2 planned, 2 created, 0 adopted, 0 blocked, 0 refused  (exit 6)
+  result: 2 planned, 2 created, 0 adopted, 1 blocked, 0 refused  (exit 6)
 ```
 
 What to read, in order:
@@ -141,12 +141,29 @@ For `state_mode = "remote"`, build the remote ledger with `upstream_sync.runtime
 instead (it needs a token); the remote document keeps the reason and the operator name but not
 the human note.
 
+Every reason below is resolved through `Ledger.resolve_block(task_id, operator=..., note=...,
+evidence=..., allow_retry=..., accept_content=...)`. For all **non-content** reasons the restored
+state depends on what is known, not on which reason fired: `evidence=N` (the issue number you
+verified by hand) restores `created`; with no number it restores `creating`, so the next scan does
+a bounded marker search and blocks again if the marker never appears; `allow_retry=True` - an
+explicit statement that no issue exists - restores `pending`, and even then the next scan searches
+before it creates. `accept_content=True` is accepted only for `content-changed` and restores the
+state the block came from; `verified` is never fabricated. The decision function is
+`decide_block_resolution` in `src/upstream_sync/ledger/records.py`. The audit entry records the
+operator, the note and the evidence number.
+
 | Reason | What happened | What to do |
 |---|---|---|
 | `content-changed` | A later scan observed the **same event identity** with different content (an edited release, an advisory that was updated). Creating a second issue would duplicate the task, so the intent was retired instead. The issue (if any) is untouched. | Inspect the issue and the upstream change. If the new content is the one to act on, resolve with `accept_content=True`: the recorded digest stays, the observed digest is acknowledged, and the intent resumes its pre-block state. If the edit is really a new event (different `event_id`), it will appear as its own task — do not force it into the old one. Never re-create the issue by hand. |
 | `create-outcome-unknown` | The create request may have reached GitHub (timeout, connection reset, 5xx after the POST). A blind resend could duplicate the issue, so the scan stopped. | Search the tracker for the task id in **all** states, for example `gh api --paginate "repos/OWNER/TARGET/issues?state=all" --jq '.[] | select(.body | contains("task-…")) | .number'`. If an issue exists, resolve with `evidence=<number>`; the next `--apply` reads it back, verifies the marker, commits the cursor and records the disposition. If and only if you have proved no issue exists, resolve with `allow_retry=True`; even then the next scan searches with its full retry budget before creating. |
 | `verify-failed` | An issue exists but its body did not read back with the exact task id (edited marker, truncated body, a different issue number than the marker search returned). | Read the issue. A cosmetically edited body that still contains the canonical marker can be repaired by hand; then resolve with `evidence=<number>` so the next scan re-reads it. If the marker is gone or ambiguous, do **not** create a second issue: decide whether to reconstruct the envelope from the ledger's stored payload (local ledger) or to close the issue and record the disposition by hand. |
 | `issue-not-visible` | The issue was created, but the bounded read-back/search never saw it (eventual consistency, token without read access to the issue, wrong repository). | Confirm the token and repository, wait a minute and check the issue exists. If it does, resolve with `evidence=<number>`. If it provably does not, resolve with `allow_retry=True` (the next scan searches again before creating). Repeated occurrences usually mean a permission problem, not an API lag. |
+| `create-failed` | The create request itself failed (network/auth/5xx after its bounded attempts). No issue is known to exist, and the scan does not retry a write blindly. | Check the tracker and the token. If the issue does exist, resolve with `evidence=<number>`; only after proving it does not exist resolve with `allow_retry=True`. The next scan searches with its full retry budget before creating. |
+| `create-body-mismatch` | An issue was created, but the body read back does not match the payload the writer sent (edited or truncated body, wrong display content). | Inspect the issue. If the machine envelope is intact, resolve with `evidence=<number>`; the next scan re-reads that issue and verifies the exact task id before committing. If the envelope is damaged, repair it by hand first or record the disposition deliberately - never create a second issue. |
+| `issue-number-unknown` | The issue was created but its number could not be established (an ambiguous API response), so the intent cannot point at it. | Find the issue by its task id in all states and resolve with `evidence=<number>`; the next scan reads it back before advancing. If no issue exists, resolve with `allow_retry=True`. |
+| `marker-number-mismatch` | The marker search found the task id on a different issue number than the one the intent records (two issues, or a moved/renumbered reference). | Inspect both issues, close the duplicate by hand, then resolve with the surviving number as `evidence`. The ledger will not merge two issues by itself, and `reconcile` will keep reporting the mismatch until they agree. |
+| `claim-conflict` | This writer lost the claim (another writer claimed first, or the lease fence was stale), so it refused to create. No issue is proven. | Treat the two-writer condition first: check the lease/single-writer setup and the ledger's `reason_detail`. If an issue exists, resolve with `evidence=<number>`; otherwise resolve with `allow_retry=True` only after checking. |
+| `caller-blocked` | A caller-defined step reported a blocking condition; the reason is the generic carrier for a custom operation that must stop. | Read the local `detail`/`next_action`, fix the named condition, then resolve with `evidence=<number>` when an issue is known or `allow_retry=True` when it is proven absent. |
 | `rebaseline-required` | A force-push, history rewrite or moved tag was detected, a single `history-reset` task was filed, and the cursor deliberately did not advance ("never fast-forward unknown history"). | Decide what the skipped history means. Review/close the `history-reset` task, then perform an explicit re-baseline locally — **never from the schedule**: `upstream-sync scan --config … --apply --baseline example=<new head sha>` (an older SHA replans history from it) or `--pin-head` (pins a stream with no cursor / re-baselines the commits cursor; it never re-pins a recorded releases floor). Do not use a re-baseline to "catch up" — that is what the normal continuous scan does. |
 | `advisory-api-inaccessible` | The security-advisory API refused this token (typically 401/403: the token lacks the advisory scope, or the repository uses a plan/feature the API needs). The tool reports this instead of "no advisories". | Grant the token the security-advisory permission (a dedicated fine-grained token is the recommended pattern), or remove `security` from `[[upstream]].track` if you do not want that stream. Re-run `--apply`; the stream resumes from its unchanged cursor. Never accept "no advisories found" from a failing API. |
 | `repository-renamed` | GitHub returned a canonical `full_name` different from the configured repository (an upstream or the target was renamed/transferred). | Update `repository` / `[[upstream]].repository` in the configuration to the canonical `Owner/Name`, re-run `validate` and then the scan. The ledger keys are repository-scoped, so until the configuration matches you get a refusal, not a silent write to a fork. |
@@ -189,7 +206,8 @@ those are not "no drift". An empty ledger is "nothing to reconcile" (`0`).
 Writes are serialised by the ledger itself, not by hope:
 
 * A scan takes a **global** lease (`scan`) and a **per-repository** lease (`repo:Owner/Name`),
-  with a default TTL of 900 seconds (bounded to one day). Acquisition is fail-fast: a second
+  with a default TTL of 900 seconds (`DEFAULT_LEASE_SECONDS` in
+  `src/upstream_sync/ledger/records.py`; bounded to one day). Acquisition is fail-fast: a second
   writer gets exit `6` immediately instead of waiting and then acting on stale state.
 * The local SQLite ledger also holds an exclusive OS lock (`ledger.sqlite.lock`) for as long as
   a writer is open. A process killed holding it releases the lock through the OS, and the next

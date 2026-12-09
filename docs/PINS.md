@@ -31,6 +31,8 @@ schema_version = "1.0.0"
 version = "<package-version>"
 tool_ref = "<40-character-lowercase-commit-sha>"
 workflow = "Shawlaw/UpstreamSync/.github/workflows/watch.yml@<40-character-lowercase-commit-sha>"
+# optional: the commit whose workflow was verified on GitHub, when it differs from tool_ref
+# workflow_verified_at = "<40-character-lowercase-commit-sha>"
 
 [upstream_sync.contract]
 tree_sha = "<40-character-lowercase-git-tree-sha-of-contracts/issue-task/v1>"
@@ -54,6 +56,7 @@ Where each value comes from:
 |---|---|---|
 | `upstream_sync.version` | `[project].version` in `pyproject.toml` at that commit | The CLI version the consumer gets. |
 | `upstream_sync.tool_ref` | the resolved commit SHA | The `tool_ref` input of the reusable workflow and the commit `pip` installs. |
+| `upstream_sync.workflow_verified_at` (optional) | `--workflow-verified-at <commit>` | The commit whose reusable workflow was run and verified on GitHub, when that is not the candidate `tool_ref`. Omit the field when the two are the same; never widen `tool_ref` to a commit the workflow was not verified at. |
 | `upstream_sync.workflow` | `Shawlaw/UpstreamSync/.github/workflows/watch.yml@<same SHA>` | The workflow a caller's `jobs.<id>.uses` must reference. |
 | `upstream_sync.contract.tree_sha` | `git rev-parse <sha>:contracts/issue-task/v1` | The git tree object of the frozen contract at that commit. |
 | `upstream_sync.contract.files` | the contract's committed `SHA256SUMS` | Every contract file's hash (the SHA256SUMS file itself is not listed). |
@@ -74,6 +77,8 @@ $ python tools/pins.py --check-example examples/tools.lock.toml   # the template
 * `tool_ref` and `contract.tree_sha` are full lowercase 40-hex commit/tree SHAs;
 * `workflow` names `Shawlaw/UpstreamSync/.github/workflows/watch.yml@<sha>` and that `<sha>` equals
   `tool_ref` (pinning the workflow to a different commit than the tool is the exact mix-up above);
+  the optional `workflow_verified_at` is a **separate** full SHA and is never required to equal
+  `tool_ref`; it only states where the workflow behaviour was verified;
 * every contract file name is a safe relative path (no absolute path, no `..`) and every value is a
   lowercase SHA-256;
 * `block_sha256` recomputes exactly. A placeholder lock can only be validated with
@@ -92,11 +97,46 @@ directory    /path/to/installed/upstream_sync/_contracts/issue-task/v1
 against OK   /path/to/vendored/contracts/issue-task/v1  files=13
 ```
 
-Exit `0` means the two bundles have the same file set and every file has the same bytes. Exit `3`
-names every difference (`missing file`, `extra file`, `different content`) — a changed byte, a
-missing file and an extra file each fail. This is the "contract compatibility" check in practice:
-a consumer's vendored copy is either byte-identical to the authoritative bundle the tool ships, or
+Exit `0` means the two bundles have the same file set and every file has the same bytes —
+including `SHA256SUMS` itself: the manifest is compared byte-for-byte, so a reordered manifest or
+one rewritten with CRLF is reported as `different content: SHA256SUMS` (exit `3`). Exit `3` names
+every difference (`missing file`, `extra file`, `different content`) — a changed byte, a missing
+file and an extra file each fail. This is the "contract compatibility" check in practice: a
+consumer's vendored copy is either byte-identical to the authoritative bundle the tool ships, or
 the upgrade must stop.
+
+## When the workflow was verified at a different commit
+
+The commit whose workflow was exercised on GitHub and the commit whose artefacts you ship are two
+different facts. Record them separately rather than pretending they are one:
+
+```console
+$ python tools/pins.py --repo-sha <candidate-commit> --workflow-verified-at <tested-commit>
+```
+
+The block then carries both `tool_ref` (what to install) and `workflow_verified_at` (where the
+workflow was proven). Leave `--workflow-verified-at` out when the candidate is the tested commit.
+The field is covered by `block_sha256`, so editing it invalidates the block.
+
+## Builder-dependent artefacts
+
+The wheel, sdist and SBOM bytes depend on the **build backend**, not only on the commit:
+
+* `python -m build` uses the project's declared backend (hatchling) and produces the canonical
+  release artefacts when the `build` package is installed;
+* `--builder stdlib` uses the tool's own deterministic fallback (no network; a PEP 427 wheel and a
+  PEP 517-compatible sdist assembled from the committed tree), and `--builder auto` picks
+  `python -m build` when it is importable and the fallback otherwise.
+
+Both carry the same package files and the same metadata fields (name, version, summary, license
+expression/file, requires-python, classifiers, keywords, project URLs, the README as the long
+description, runtime dependencies), but their dist-info bytes differ (metadata version,
+`WHEEL` generator line, `RECORD` ordering), so **the artefact hashes differ**. `release.py build`
+prints the builder it used, records it in `SBOM.json`
+(`upstream-sync:build.builder`), and `docs/PINS.md` (this section) is the authoritative statement
+that a release note must name the builder together with the commit. Within one builder the build
+is deterministic for a committed tree (the fallback wheel is byte-identical across rebuilds; the
+sdist's member bytes are, while its mtime is the commit timestamp).
 
 ## SBOM and artefacts
 
@@ -126,9 +166,10 @@ contents as one of its checks.
 2. installs the wheel with **pip** (`--no-deps --no-index`; runtime dependencies from `uv.lock`
    pinned versions via the index, or from `DIR` if the dependency wheels are present) — pip, not
    `uv`, so the installer's real behaviour (including byte-compilation) is exercised;
-3. asserts pip byte-compiled the embedded contract (a `__pycache__/*.pyc` under
-   `upstream_sync/_contracts/...`), so the proof cannot silently degrade into "nothing was
-   compiled";
+3. requires pip to have byte-compiled the embedded contract (a `__pycache__/*.pyc` under
+   `upstream_sync/_contracts/...`) and **fails** when it finds none. The release tool never
+   compiles the tree itself, so a PASS can only mean "pip did it" — a proof that could heal
+   itself would not be a proof;
 4. checks `upstream-sync --version` equals the version in `pyproject.toml`;
 5. runs `upstream-sync contract verify` on the installed package and compares the embedded
    contract hashes with the repository's `SHA256SUMS`;

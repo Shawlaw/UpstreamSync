@@ -24,7 +24,8 @@ The pipeline (``write`` and its driver-facing twin ``create_task_issue``)
    from ``config.upstreams`` (case-insensitively, but the payload itself must use the
    API's canonical ``full_name``).  The check runs before any client call, so a
    hostile payload cannot make the writer fetch or publish data about an
-   unconfigured repository (``SECURITY.md``: 所有请求 repository/ref allowlist).
+   unconfigured repository (targets come only from the configuration allowlist; see
+   ``docs/security.md``).
 4. **Display link derivation.**  ``upstream.compare_url`` is never trusted: it is
    recomputed from the allowlisted upstream and the payload's ``from_sha``/``to_sha``
    via :func:`upstream_sync.taskgen.event_url` and any mismatch is refused, so a
@@ -168,8 +169,7 @@ SOURCE_MAINTAINER = "maintainer"
 #: vocabulary, so the mapping is deliberately the identity: a label can only ever
 #: name a type the contract already permits, and an unknown type is a
 #: :class:`~upstream_sync.errors.ContractError`, never a guessed label.  Labels are a
-#: display projection only - they never authorize execution (``PROTOCOL.md``
-#: §Claim 与证据).
+#: display projection only - they never authorize execution (``PROTOCOL.md`` §Claim 与证据).
 LABELS_BY_TYPE: Mapping[str, str] = {
     "upstream.port": "upstream.port",
     "upstream.security": "upstream.security",

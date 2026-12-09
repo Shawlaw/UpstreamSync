@@ -5,7 +5,7 @@ Everything in this module is storage-agnostic.  :class:`~upstream_sync.ledger.lo
 ``upstream-state`` ref) speak *exactly* the same vocabulary: the same records, the same
 digests and the same policy decisions.  Keeping the policy here instead of duplicating it in
 both backends is what makes "local mode" and "cloud mode" interchangeable per
-``DESIGN.md`` §状态与幂等.
+``docs/design.md``.
 
 Decisions recorded here
 -----------------------
@@ -16,7 +16,8 @@ Opaque payloads, digests as identity
     insertion order are the same payload, while a changed value is a different one.  A task
     id that reappears with a different digest is *not* an update: it is
     :class:`IntentConflictError` (BLOCKED), because overwriting it would silently replace
-    what a human may already be reviewing (``PROTOCOL.md`` §幂等键: 相同 ID 内容不一致则 BLOCKED).
+    what a human may already be reviewing (``PROTOCOL.md`` §幂等键: the same id with different
+    content is BLOCKED).
 
 The store owns ``updated_at`` and ``digest``
     Callers build a *design* cursor (sha/event_id/position) with :meth:`Cursor.design`; the
@@ -103,7 +104,7 @@ OUTSTANDING_INTENT_STATES: frozenset[str] = frozenset({"pending", "creating", "c
 #: States that block a cursor advance: anything not proven and handled, plus BLOCKED (skipping a
 #: blocked event silently would be exactly the failure mode this ledger exists to prevent).
 BLOCKING_CURSOR_INTENT_STATES: frozenset[str] = OUTSTANDING_INTENT_STATES | {"abandoned"}
-#: Executor modes.  ``local`` and ``cloud`` never consume the same queue (``DESIGN.md``).
+#: Executor modes.  ``local`` and ``cloud`` never consume the same queue (see ``docs/design.md``).
 EXECUTOR_MODES: tuple[str, ...] = ("local", "cloud")
 #: Scope name of the global "one scan at a time" lease.
 SCAN_SCOPE = "scan"
@@ -1521,7 +1522,7 @@ def decide_record(
 
     A terminal disposition (``ported``/``equivalent``/``not-applicable``) is never silently
     replaced: that would rewrite a human decision (``PROTOCOL.md`` §Claim 与证据:
-    append-only 或受控 CAS).
+    append-only or controlled CAS).
     """
     validate_disposition(disposition)
     validate_digest(evidence_digest, label="evidence_digest")

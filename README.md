@@ -25,7 +25,7 @@ authorization, and the real pin numbers are filled into the release notes at tha
 |---|---|---|
 | v0.1.0 | frozen public contract, CLI, `contract verify` | implemented, hash-pinned, covered by tests |
 | v0.2.0 | reliable scanning (adapter, history, task generation, ledger, issue writer, `scan --apply`), local consumption (`status`/`export`/`reconcile`) | implemented, covered by tests with in-memory fakes and failure injection |
-| v1.0.0 | reusable workflow, release readiness (pins, SBOM, fresh-install proof) — this release candidate | implemented; workflow and packaging are statically tested and the fresh-install proof runs; see "verified / not verified" below |
+| v1.0.0 | reusable workflow, release readiness (pins, SBOM, fresh-install proof) — this release candidate | implemented; four real GitHub Actions runs of the reusable workflow are recorded below, and the fresh-install proof runs |
 
 ### What is verified, and what is not
 
@@ -40,20 +40,37 @@ Verified by this tree:
   and the release tooling;
 * `upstream-sync contract verify` on the bundled contract, and on a wheel installed with pip into a
   clean virtual environment (`python tools/release.py build`, `python tools/release.py verify`);
+* **the reusable workflow, run on GitHub four times** against commit
+  `4644b22b72593d83d9fcad9f705a9d13bc038111` of this repository, with `examples/self-test.toml`:
+  * [48320315175](https://github.com/Shawlaw/UpstreamSync/actions/runs/48320315175) — dry run
+    **failed**, and found a real defect: pip byte-compiles the embedded contract, which made the
+    installed `contract verify` reject an unexpected `.pyc` file. That defect was fixed in #16
+    and is now covered by the fresh-install proof ([`docs/PINS.md`](docs/PINS.md));
+  * [48330813590](https://github.com/Shawlaw/UpstreamSync/actions/runs/48330813590) — dry run
+    **succeeded**: the tool was installed from the pinned SHA, `contract verify` passed on the
+    installed wheel, and the scan exited `0` with `planned=0 created=0`;
+  * [48331156728](https://github.com/Shawlaw/UpstreamSync/actions/runs/48331156728) — a repeat
+    dry run **succeeded** with identical results and wrote nothing;
+  * [48331166553](https://github.com/Shawlaw/UpstreamSync/actions/runs/48331166553) — an `apply`
+    run **failed by design**: the CLI refused with `scan exit code: 2` ("a cloud scanner needs
+    shared remote state") before any read or write;
+  * two concurrent dispatches were serialised by the workflow's concurrency group;
 * read-only dry runs: the self-test configuration performs real, read-only GitHub API calls for a
   first baseline and writes nothing.
 
 **Not verified — do not assume it:**
 
-* **No live end-to-end run with issue creation has been performed** beyond the in-memory fakes and
-  read-only dry runs. Creating real issues, the remote `upstream-state` ledger CAS and duplicate
-  suppression across real runs need an isolated target repository and the operator's explicit
-  authorization; the reusable workflow has not created an issue against a live target;
-* nothing has been published or tagged, and the reusable workflow has not been run on GitHub for
-  this candidate;
+* **No run has created a real issue or written the remote ledger.** The four Actions runs above
+  prove the workflow, the pinned install and the read-only path end to end, but issue creation,
+  the remote `upstream-state` ledger CAS and duplicate suppression across real runs still need an
+  isolated target repository, a `state_mode = "remote"` configuration and a dedicated
+  `state_token` secret — plus the operator's explicit authorization.
+* nothing has been published or tagged; the Actions runs above were executed at commit
+  `4644b22...`, not at the artefact commit, and they are not a release;
 * macOS is untested (CI covers Linux and Windows);
 * release-candidate artefacts are not signed or attested; the SBOM is descriptive, not an
-  attestation.
+  attestation, and wheel/sdist/SBOM bytes depend on the build backend that produced them
+  ([`docs/PINS.md`](docs/PINS.md#builder-dependent-artefacts)).
 
 ## Why
 
@@ -196,6 +213,11 @@ task is outside its contract.
 
 * [`docs/architecture.md`](docs/architecture.md) — module boundaries, read-only ledger mode and the
   ownership map.
+* [`docs/design.md`](docs/design.md) — the public design rules: command surface, configuration,
+  baseline/fragmentation, state and idempotency, the remote state ref, GitHub/Actions integration
+  and scheduling.
+* [`docs/security.md`](docs/security.md) — trust boundaries, allowlists, token handling,
+  private→public rules, untrusted data and the fail-closed posture.
 * [`docs/runbook.md`](docs/runbook.md) — first baseline, reading a scan report, every BLOCKED
   reason, reconcile findings, leases, ledger backup and scheduling.
 * [`docs/upgrading.md`](docs/upgrading.md) — configuration/ledger schema versions, migrations, what
