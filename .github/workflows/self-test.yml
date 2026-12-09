@@ -1,0 +1,74 @@
+name: self-test
+
+# Sandbox self-test of the reusable scan workflow (U07), run in this repository.
+#
+# It is the real end-to-end proof: the calling job hands `examples/self-test.toml`
+# to ./.github/workflows/watch.yml, which installs the tool from the `tool_ref`
+# commit, verifies the embedded contract, validates the configuration, runs the
+# fail-closed state-token preflight and then performs the scan. The target is this
+# repository, so nothing outside it is touched.
+#
+# Deliberately no `schedule:` trigger: the self-test must stay a manual,
+# low-noise check (the periodic caller is documented in
+# examples/workflows/scheduler-caller.yml). GitHub also disables scheduled
+# workflows after 60 days of repository inactivity, which would make a scheduled
+# self-test silently stop running.
+#
+# `mode: apply` is the fail-closed proof, not a production path: examples/self-test.toml
+# uses state_mode = local with scan_owner = cloud, and the CLI refuses a cloud apply
+# without shared remote state (exit code 2, before any network read or write). A real
+# apply needs an isolated target repository with state_mode = remote and the
+# state_token secret; see docs/workflow.md "Sandbox self-test".
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run (read-only) or apply (proves the fail-closed refusal for local state)."
+        required: false
+        type: choice
+        default: "dry-run"
+        options:
+          - dry-run
+          - apply
+      tool_ref:
+        description: "Full 40-character commit SHA of Shawlaw/UpstreamSync to install and test."
+        required: true
+        type: string
+      verbose:
+        description: "Print the full scan report instead of only the summary counts."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# This caller serialises its own runs with `upstream-sync-<owner/repo>`. It must
+# not reuse the group of the called workflow (`upstream-sync-watch-<owner/repo>`):
+# when a run holds a group at workflow level and then calls a reusable workflow
+# that declares the same group, GitHub cancels the run as a concurrency deadlock
+# before any job record exists. Reusing the caller's group in the callee is the
+# only way to collide, so the two names stay distinct.
+concurrency:
+  group: "upstream-sync-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  self-test:
+    name: self-test (examples/self-test.toml)
+    # The permissions of a caller job are the upper bound for the called workflow;
+    # `issues: write` is declared here because the apply input exists, and the
+    # called workflow only grants it to its own apply job.
+    permissions:
+      contents: read
+      issues: write
+    # A reusable workflow can only be called from a job (never from a step), so
+    # this job has no runs-on/steps of its own. No secret is passed: the self-test
+    # configuration uses local state, which needs no state token.
+    uses: ./.github/workflows/watch.yml
+    with:
+      config_path: examples/self-test.toml
+      mode: ${{ inputs.mode }}
+      tool_ref: ${{ inputs.tool_ref }}
+      verbose: ${{ inputs.verbose }}

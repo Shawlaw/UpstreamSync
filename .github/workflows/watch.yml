@@ -1,0 +1,633 @@
+name: watch
+
+# Reusable UpstreamSync scan workflow (U07).
+#
+# Call it from your own repository (see examples/workflows/scheduler-caller.yml
+# for a complete, copyable caller):
+#
+#   jobs:
+#     upstream-sync:
+#       permissions:
+#         contents: read
+#         issues: write            # only needed for mode = apply
+#       uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@<FULL_COMMIT_SHA>
+#       with:
+#         tool_ref: <FULL_COMMIT_SHA>
+#         config_path: upstream-sync.toml
+#         mode: dry-run
+#       secrets:
+#         state_token: <fine-grained PAT, only for state_mode = remote + apply>
+#
+# Security model (SECURITY.md, AGENTS.md, docs/workflow.md):
+# * `permissions: contents: read` at workflow level; only the apply job adds
+#   `issues: write` (the input-validation job needs no permission at all, so it
+#   declares `permissions: {}`). Nothing requests pull-requests, actions,
+#   id-token or checks.
+# * Every third-party action is pinned to a full 40-character commit SHA with a
+#   version comment.
+# * The caller's repository is checked out (the configuration lives there). The
+#   tool is installed from the caller-supplied `tool_ref`, which must be a full
+#   commit SHA of https://github.com/Shawlaw/UpstreamSync — never a branch, a tag
+#   or `latest`, so the code that runs cannot drift between runs.
+# * `mode` and `tool_ref` are validated by a job that every scan job depends on,
+#   so an unknown mode or a malformed tool_ref fails the run instead of skipping
+#   both scan jobs and reporting success. Both values are re-validated in the
+#   scan jobs and only reach the shell through `env:`.
+# * The CLI resolves its own token from GITHUB_TOKEN / GH_TOKEN / `gh auth token`
+#   (src/upstream_sync/github/api.py). GitHub Actions does not export the job
+#   token as an environment variable, so the scan step hands it over explicitly
+#   as `GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}`; the job-level permissions stay
+#   its upper bound (contents: read, plus issues: write for apply only).
+# * A job-level GITHUB_TOKEN cannot be scoped to a single step, so the remote
+#   `upstream-state` ledger write uses the caller's optional fine-grained PAT
+#   (`secrets.state_token`). It is handed to the two ledger steps as
+#   UPSTREAM_SYNC_STATE_TOKEN and to nothing else. If mode = apply meets a
+#   `state_mode = remote` configuration without that token, the run fails closed
+#   before anything is written ("权限无法隔离则禁用 auto apply").
+# * Only summary counts and the exit code are printed unless `verbose: true`; the
+#   validated configuration and the JSON report are written to files, never
+#   echoed (they name upstreams, and a private upstream's name is private data).
+#   The report is never uploaded as an artifact.
+# * The tool's exit code becomes the job's result: 0 ok, 2 usage/config,
+#   3 contract, 4 network, 5 auth, 6 BLOCKED state, 7 policy refusal, 8 internal.
+# * No `${{ ... }}` expression is ever interpolated into a `run:` block: inputs
+#   reach the shell through `env:` only.
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: "Path of the UpstreamSync configuration inside the caller's repository."
+        required: false
+        type: string
+        default: "upstream-sync.toml"
+      mode:
+        description: "'dry-run' plans with read-only API calls; 'apply' writes issues and advances the ledger."
+        required: false
+        type: string
+        default: "dry-run"
+      tool_ref:
+        description: "Full 40-character commit SHA of Shawlaw/UpstreamSync to install. Branches, tags and 'latest' are rejected."
+        required: true
+        type: string
+      python_version:
+        description: "CPython version used to install and run the tool."
+        required: false
+        type: string
+        default: "3.12"
+      verbose:
+        description: "Print the full scan report instead of only the summary counts."
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      state_token:
+        description: "Optional fine-grained PAT with contents read/write on the target repository; used only for the upstream-state ledger write."
+        required: false
+  workflow_dispatch:
+    inputs:
+      config_path:
+        description: "Path of the UpstreamSync configuration inside this repository."
+        required: false
+        type: string
+        default: "upstream-sync.toml"
+      mode:
+        description: "dry-run plans with read-only API calls; apply writes issues and advances the ledger."
+        required: false
+        type: choice
+        default: "dry-run"
+        options:
+          - dry-run
+          - apply
+      tool_ref:
+        description: "Full 40-character commit SHA of Shawlaw/UpstreamSync to install."
+        required: true
+        type: string
+      python_version:
+        description: "CPython version used to install and run the tool."
+        required: false
+        type: string
+        default: "3.12"
+      verbose:
+        description: "Print the full scan report instead of only the summary counts."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One scan at a time per repository: a queued run waits instead of cancelling the
+# running one, because an interrupted apply could leave an unconfirmed issue write
+# behind (PROTOCOL.md §状态机 / §Claim 与证据).
+#
+# The group is hard-baked and the caller MUST NOT reuse it. GitHub cancels a run
+# that holds a concurrency group at workflow level and then calls a reusable
+# workflow that declares the same group ("Canceling since a deadlock was detected
+# for concurrency group ... between a top level workflow and a called workflow"),
+# before any job record exists. Callers therefore serialise themselves with their
+# own `upstream-sync-<owner/repo>` group (see examples/workflows/scheduler-caller.yml
+# and .github/workflows/self-test.yml); this watched side owns the
+# `upstream-sync-watch-<owner/repo>` name. Never build a group from
+# `${{ github.workflow }}` here: inside a called workflow that resolves to the
+# CALLER's name and would recreate the collision.
+concurrency:
+  group: "upstream-sync-watch-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  # Gates every scan job. A workflow_call caller may pass any string, and a typo
+  # such as `Apply` or `dryrun?` would otherwise skip both scan jobs and leave a
+  # green run that scanned nothing. This job needs no permission and always runs.
+  validate-inputs:
+    name: validate inputs
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Validate inputs (mode and tool_ref)
+        id: validate-inputs
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          set -euo pipefail
+          # The mode selects behaviour, so it must be exactly one of the two
+          # values; anything else is a usage error, never a silent no-op.
+          case "$MODE" in
+            dry-run|apply) ;;
+            *)
+              echo "::error::mode must be exactly 'dry-run' or 'apply'; an unknown mode is refused instead of silently scanning nothing"
+              exit 2
+              ;;
+          esac
+          # A branch, a tag, 'latest' or a multi-line value would silently change
+          # the code that runs; only a full 40-character lowercase commit SHA is
+          # accepted. `[[ =~ ]]` matches the whole value, not one line of it.
+          if [[ "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "inputs accepted: the mode is valid and tool_ref is a full commit SHA"
+          else
+            echo "::error::tool_ref must be a full 40-character lowercase commit SHA of Shawlaw/UpstreamSync; a branch, a tag or 'latest' is rejected because the installed tool must not drift between runs."
+            exit 1
+          fi
+
+  # Dry run: read-only. It performs the same real API calls as apply so the plan
+  # is the plan apply would execute, but it needs no issue permission.
+  dry-run:
+    name: scan (dry-run)
+    needs: validate-inputs
+    if: inputs.mode == 'dry-run'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Validate tool_ref (full commit SHA only)
+        id: tool-ref
+        shell: bash
+        env:
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          set -euo pipefail
+          # Defence in depth: the validate-inputs job already refused a malformed
+          # value, and this job refuses it again in case `needs` ever changes.
+          if [[ "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "tool_ref accepted as a full commit SHA"
+          else
+            echo "::error::tool_ref must be a full 40-character lowercase commit SHA of Shawlaw/UpstreamSync; a branch, a tag or 'latest' is rejected because the installed tool must not drift between runs."
+            exit 1
+          fi
+
+      - name: Check out the caller's repository
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # The configuration file must come from the caller. Never check out the
+          # tool repository here, and never leave the job token in .git/config.
+          persist-credentials: false
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install the tool at the pinned commit
+        id: install
+        shell: bash
+        env:
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "git+https://github.com/Shawlaw/UpstreamSync@${TOOL_REF}"
+
+      - name: Verify the embedded contract
+        id: contract-verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m upstream_sync contract verify
+
+      - name: Validate the configuration
+        id: validate-config
+        shell: bash
+        env:
+          CONFIG_PATH: ${{ inputs.config_path }}
+        run: |
+          set -uo pipefail
+          # The validated summary feeds the preflight step. It names every upstream,
+          # so it is written to a file and never echoed: the log stays counts-only
+          # unless `verbose` is set.
+          config_file="$RUNNER_TEMP/upstream-sync-config.json"
+          status=0
+          python -m upstream_sync validate --config "$CONFIG_PATH" --json > "$config_file" || status=$?
+          if [ "$status" -ne 0 ]; then
+            # A failing configuration never prints its summary; re-run without --json
+            # so the human-readable error reaches stderr.
+            python -m upstream_sync validate --config "$CONFIG_PATH" >&2 || true
+            exit "$status"
+          fi
+          echo "configuration validated; the summary was written for the state-token preflight"
+
+      - name: State token preflight (fail closed)
+        id: state-token-preflight
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            dry-run)
+              echo "dry run: the ledger is not written, so no state token is required"
+              exit 0
+              ;;
+            apply) ;;
+            *)
+              echo "::error::mode must be exactly 'dry-run' or 'apply'"
+              exit 2
+              ;;
+          esac
+          state_mode="$(python -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("state_mode", ""))' "$RUNNER_TEMP/upstream-sync-config.json")"
+          case "$state_mode" in
+            local)
+              echo "state_mode=local: the ledger lives on this runner for this run only, so no state token is needed"
+              exit 0
+              ;;
+            remote) ;;
+            *)
+              echo "::error::the validated configuration does not declare a known state_mode; refusing to guess (expected 'local' or 'remote')"
+              exit 2
+              ;;
+          esac
+          # Mirror the CLI: a blank or whitespace-only token is absent (runtime.py).
+          state_token="${UPSTREAM_SYNC_STATE_TOKEN:-}"
+          if [ -z "${state_token//[[:space:]]/}" ]; then
+            echo "::error::refusing to apply with state_mode=remote and no state_token secret: a job-level GITHUB_TOKEN cannot be scoped to the upstream-state ledger write. Create a fine-grained PAT with 'Contents: Read and write' on the target repository only, store it as the repository secret 'state_token' (Settings -> Secrets and variables -> Actions), and pass it as the state_token secret of this workflow. If the permissions cannot be isolated, disable auto apply (权限无法隔离则禁用 auto apply)."
+            exit 1
+          fi
+          echo "state token present; the value is never printed"
+
+      - name: Scan
+        id: scan
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          # The CLI reads its token from GITHUB_TOKEN; a hosted runner does not
+          # export the job token, so it is handed over here. The job permissions
+          # above remain the upper bound.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          # `mode` is caller-supplied; re-validate it so it can only ever become one
+          # of the two real CLI flags below (never an arbitrary argument).
+          case "$MODE" in
+            dry-run|apply) ;;
+            *)
+              echo "::error::mode must be exactly 'dry-run' or 'apply'"
+              echo "2" > "$RUNNER_TEMP/upstream-sync-exit-code"
+              exit 0
+              ;;
+          esac
+          report="$RUNNER_TEMP/upstream-sync-report.json"
+          stderr_file="$RUNNER_TEMP/upstream-sync-scan.stderr"
+          code=0
+          # Capture the tool's exit code instead of letting it fail the step: the
+          # summary step below always runs and turns that code into the job result.
+          python -m upstream_sync scan --config "$CONFIG_PATH" "--$MODE" --json > "$report" 2> "$stderr_file" || code=$?
+          echo "$code" > "$RUNNER_TEMP/upstream-sync-exit-code"
+          if [ -s "$stderr_file" ]; then
+            cat "$stderr_file" >&2
+          fi
+          echo "scan finished with exit code $code"
+
+      - name: Report summary (propagates the scan exit code)
+        id: summary
+        if: always()
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          VERBOSE: ${{ inputs.verbose }}
+        run: |
+          set -uo pipefail
+          code="$(cat "$RUNNER_TEMP/upstream-sync-exit-code" 2>/dev/null || true)"
+          case "$code" in
+            ''|*[!0-9]*)
+              echo "::warning::no scan exit code was recorded (an earlier step failed); reporting 8"
+              code=8
+              ;;
+          esac
+          case "$code" in
+            0) meaning="ok" ;;
+            2) meaning="usage or configuration problem" ;;
+            3) meaning="contract violation" ;;
+            4) meaning="network problem" ;;
+            5) meaning="authentication or authorization problem" ;;
+            6) meaning="state conflict: at least one stream is BLOCKED; read the report's blocked reasons and next_action" ;;
+            7) meaning="policy refusal" ;;
+            8) meaning="unexpected internal error" ;;
+            *) meaning="unknown" ;;
+          esac
+          echo "scan mode: $MODE"
+          echo "scan exit code: $code ($meaning)"
+          python - "$RUNNER_TEMP/upstream-sync-report.json" "$VERBOSE" <<'PY'
+          import json
+          import sys
+
+          report_path, verbose_flag = sys.argv[1], (sys.argv[2] or "").strip().lower() == "true"
+          try:
+              with open(report_path, encoding="utf-8") as handle:
+                  report = json.load(handle)
+          except (OSError, ValueError):
+              print("no JSON scan report was produced; the scan did not run to completion")
+              raise SystemExit(0)
+          if report.get("ok") is False:
+              # `--json` writes the CLI's error envelope to stdout, so it lands in the report
+              # file. Print its generic kind and message only: a detail can name an upstream.
+              kind = report.get("kind") or "error"
+              message = report.get("message") or "the scan stopped without a message"
+              print(f"scan stopped: {kind}: {message}")
+              if verbose_flag:
+                  detail = report.get("detail")
+                  if detail:
+                      print(f"detail: {detail}")
+                  print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+              raise SystemExit(0)
+          summary = report.get("summary") or {}
+          counts = ", ".join(
+              f"{name}={summary.get(name, 0)}"
+              for name in (
+                  "upstreams",
+                  "streams",
+                  "planned",
+                  "created",
+                  "adopted",
+                  "skipped",
+                  "blocked",
+                  "refused",
+              )
+          )
+          print(f"summary: {counts}")
+          print(
+              "repository: {}  state_mode: {}  state_source: {}".format(
+                  report.get("repository"), report.get("state_mode"), report.get("state_source")
+              )
+          )
+          if verbose_flag:
+              # Opt-in only: the full report names upstreams, which may be private.
+              print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+          PY
+          exit "$code"
+
+  # Apply: the only job that may write. The extra `issues: write` permission is
+  # granted here and nowhere else; the ledger write uses the dedicated state token.
+  apply:
+    name: scan (apply)
+    needs: validate-inputs
+    if: inputs.mode == 'apply'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Validate tool_ref (full commit SHA only)
+        id: tool-ref
+        shell: bash
+        env:
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          set -euo pipefail
+          # Defence in depth: the validate-inputs job already refused a malformed
+          # value, and this job refuses it again in case `needs` ever changes.
+          if [[ "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "tool_ref accepted as a full commit SHA"
+          else
+            echo "::error::tool_ref must be a full 40-character lowercase commit SHA of Shawlaw/UpstreamSync; a branch, a tag or 'latest' is rejected because the installed tool must not drift between runs."
+            exit 1
+          fi
+
+      - name: Check out the caller's repository
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # The configuration file must come from the caller. Never check out the
+          # tool repository here, and never leave the job token in .git/config.
+          persist-credentials: false
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install the tool at the pinned commit
+        id: install
+        shell: bash
+        env:
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "git+https://github.com/Shawlaw/UpstreamSync@${TOOL_REF}"
+
+      - name: Verify the embedded contract
+        id: contract-verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m upstream_sync contract verify
+
+      - name: Validate the configuration
+        id: validate-config
+        shell: bash
+        env:
+          CONFIG_PATH: ${{ inputs.config_path }}
+        run: |
+          set -uo pipefail
+          # The validated summary feeds the preflight step. It names every upstream,
+          # so it is written to a file and never echoed: the log stays counts-only
+          # unless `verbose` is set.
+          config_file="$RUNNER_TEMP/upstream-sync-config.json"
+          status=0
+          python -m upstream_sync validate --config "$CONFIG_PATH" --json > "$config_file" || status=$?
+          if [ "$status" -ne 0 ]; then
+            # A failing configuration never prints its summary; re-run without --json
+            # so the human-readable error reaches stderr.
+            python -m upstream_sync validate --config "$CONFIG_PATH" >&2 || true
+            exit "$status"
+          fi
+          echo "configuration validated; the summary was written for the state-token preflight"
+
+      - name: State token preflight (fail closed)
+        id: state-token-preflight
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          # The dedicated ledger token: this step and the scan step are the only
+          # places it enters the job (a job-level GITHUB_TOKEN cannot be scoped to
+          # one step, and a shell step cannot observe a secret it is not given).
+          UPSTREAM_SYNC_STATE_TOKEN: ${{ secrets.state_token }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            dry-run)
+              echo "dry run: the ledger is not written, so no state token is required"
+              exit 0
+              ;;
+            apply) ;;
+            *)
+              echo "::error::mode must be exactly 'dry-run' or 'apply'"
+              exit 2
+              ;;
+          esac
+          state_mode="$(python -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("state_mode", ""))' "$RUNNER_TEMP/upstream-sync-config.json")"
+          case "$state_mode" in
+            local)
+              echo "state_mode=local: the ledger lives on this runner for this run only, so no state token is needed"
+              exit 0
+              ;;
+            remote) ;;
+            *)
+              echo "::error::the validated configuration does not declare a known state_mode; refusing to guess (expected 'local' or 'remote')"
+              exit 2
+              ;;
+          esac
+          # Mirror the CLI: a blank or whitespace-only token is absent (runtime.py).
+          state_token="${UPSTREAM_SYNC_STATE_TOKEN:-}"
+          if [ -z "${state_token//[[:space:]]/}" ]; then
+            echo "::error::refusing to apply with state_mode=remote and no state_token secret: a job-level GITHUB_TOKEN cannot be scoped to the upstream-state ledger write. Create a fine-grained PAT with 'Contents: Read and write' on the target repository only, store it as the repository secret 'state_token' (Settings -> Secrets and variables -> Actions), and pass it as the state_token secret of this workflow. If the permissions cannot be isolated, disable auto apply (权限无法隔离则禁用 auto apply)."
+            exit 1
+          fi
+          echo "state token present; the value is never printed"
+
+      - name: Scan
+        id: scan
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          # The CLI reads its token from GITHUB_TOKEN; a hosted runner does not
+          # export the job token, so it is handed over here. The job permissions
+          # above remain the upper bound.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Same dedicated ledger token; the CLI uses it for the ledger only.
+          UPSTREAM_SYNC_STATE_TOKEN: ${{ secrets.state_token }}
+        run: |
+          set -uo pipefail
+          # `mode` is caller-supplied; re-validate it so it can only ever become one
+          # of the two real CLI flags below (never an arbitrary argument).
+          case "$MODE" in
+            dry-run|apply) ;;
+            *)
+              echo "::error::mode must be exactly 'dry-run' or 'apply'"
+              echo "2" > "$RUNNER_TEMP/upstream-sync-exit-code"
+              exit 0
+              ;;
+          esac
+          report="$RUNNER_TEMP/upstream-sync-report.json"
+          stderr_file="$RUNNER_TEMP/upstream-sync-scan.stderr"
+          code=0
+          # Capture the tool's exit code instead of letting it fail the step: the
+          # summary step below always runs and turns that code into the job result.
+          python -m upstream_sync scan --config "$CONFIG_PATH" "--$MODE" --json > "$report" 2> "$stderr_file" || code=$?
+          echo "$code" > "$RUNNER_TEMP/upstream-sync-exit-code"
+          if [ -s "$stderr_file" ]; then
+            cat "$stderr_file" >&2
+          fi
+          echo "scan finished with exit code $code"
+
+      - name: Report summary (propagates the scan exit code)
+        id: summary
+        if: always()
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          VERBOSE: ${{ inputs.verbose }}
+        run: |
+          set -uo pipefail
+          code="$(cat "$RUNNER_TEMP/upstream-sync-exit-code" 2>/dev/null || true)"
+          case "$code" in
+            ''|*[!0-9]*)
+              echo "::warning::no scan exit code was recorded (an earlier step failed); reporting 8"
+              code=8
+              ;;
+          esac
+          case "$code" in
+            0) meaning="ok" ;;
+            2) meaning="usage or configuration problem" ;;
+            3) meaning="contract violation" ;;
+            4) meaning="network problem" ;;
+            5) meaning="authentication or authorization problem" ;;
+            6) meaning="state conflict: at least one stream is BLOCKED; read the report's blocked reasons and next_action" ;;
+            7) meaning="policy refusal" ;;
+            8) meaning="unexpected internal error" ;;
+            *) meaning="unknown" ;;
+          esac
+          echo "scan mode: $MODE"
+          echo "scan exit code: $code ($meaning)"
+          python - "$RUNNER_TEMP/upstream-sync-report.json" "$VERBOSE" <<'PY'
+          import json
+          import sys
+
+          report_path, verbose_flag = sys.argv[1], (sys.argv[2] or "").strip().lower() == "true"
+          try:
+              with open(report_path, encoding="utf-8") as handle:
+                  report = json.load(handle)
+          except (OSError, ValueError):
+              print("no JSON scan report was produced; the scan did not run to completion")
+              raise SystemExit(0)
+          if report.get("ok") is False:
+              # `--json` writes the CLI's error envelope to stdout, so it lands in the report
+              # file. Print its generic kind and message only: a detail can name an upstream.
+              kind = report.get("kind") or "error"
+              message = report.get("message") or "the scan stopped without a message"
+              print(f"scan stopped: {kind}: {message}")
+              if verbose_flag:
+                  detail = report.get("detail")
+                  if detail:
+                      print(f"detail: {detail}")
+                  print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+              raise SystemExit(0)
+          summary = report.get("summary") or {}
+          counts = ", ".join(
+              f"{name}={summary.get(name, 0)}"
+              for name in (
+                  "upstreams",
+                  "streams",
+                  "planned",
+                  "created",
+                  "adopted",
+                  "skipped",
+                  "blocked",
+                  "refused",
+              )
+          )
+          print(f"summary: {counts}")
+          print(
+              "repository: {}  state_mode: {}  state_source: {}".format(
+                  report.get("repository"), report.get("state_mode"), report.get("state_source")
+              )
+          )
+          if verbose_flag:
+              # Opt-in only: the full report names upstreams, which may be private.
+              print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+          PY
+          exit "$code"

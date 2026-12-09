@@ -1,0 +1,35 @@
+# UpstreamSync configuration — sandbox self-test (U07).
+#
+# This configuration exists to run the reusable workflow in this repository and
+# prove the end-to-end path (pinned install -> contract verify -> validate ->
+# state-token preflight -> real read-only API calls -> summary/exit code). It is
+# not a template for real use.
+#
+#   repository       this repository, so a real apply would write here only
+#   scan_owner       cloud: the scan is meant to run inside GitHub Actions
+#   execution_owner  disabled: this repository claims no execution queue
+#   state_mode       local: the ledger lives on the runner for that run only, so
+#                    no state token is needed and nothing survives the job
+#   baseline         head: a first scan pins the current upstream head instead of
+#                    turning the whole history into tasks (no issue is created)
+#
+# Note: a `scan_owner = "cloud"` *apply* requires `state_mode = "remote"`
+# (scan.py policy gate). This self-test therefore only proves the dry run; an
+# apply run is expected to be refused with exit code 2 before any write, which is
+# itself the fail-closed proof. See docs/workflow.md "Sandbox self-test".
+schema_version = "1.0.0"
+repository = "Shawlaw/UpstreamSync"
+scan_owner = "cloud"
+execution_owner = "disabled"
+priority = "P3"
+state_mode = "local"
+
+[watch]
+interval_hours = 6
+
+[[upstream]]
+id = "go2rtc"
+repository = "AlexxIT/go2rtc"         # public upstream: safe to read from a public run
+ref = "default"                       # follow the upstream default branch
+track = ["commits"]
+baseline = "head"                     # pin the current head; create no history task

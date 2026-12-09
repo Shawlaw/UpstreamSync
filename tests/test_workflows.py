@@ -44,6 +44,9 @@ def test_workflow_parses(path: Path) -> None:
 def test_every_job_declares_runner_and_steps(path: Path) -> None:
     document = _load(path)
     for name, job in document["jobs"].items():
+        if "uses" in job:  # reusable-workflow caller: GitHub forbids runs-on/steps here
+            assert "runs-on" not in job and not job.get("steps"), f"{path.name}:{name}"
+            continue
         assert "runs-on" in job, f"{path.name}:{name} has no runs-on"
         assert job.get("steps"), f"{path.name}:{name} has no steps"
 

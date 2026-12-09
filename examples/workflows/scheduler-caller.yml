@@ -1,0 +1,87 @@
+# Example: run UpstreamSync from your own repository on a schedule.
+#
+# This file is documentation, not an active workflow: it lives under examples/ so
+# nothing runs from here. Copy it to `.github/workflows/upstream-sync.yml` in YOUR
+# repository, replace the two PLACEHOLDER commit SHAs below, and commit a config
+# file (see examples/upstream-sync.toml) at the path you pass as `config_path`.
+#
+# Both SHAs must be full 40-character commit SHAs of Shawlaw/UpstreamSync:
+# * the pin on `uses:` decides which copy of the workflow (and therefore which
+#   shell code) runs for you — a branch or a tag would let it change under you;
+# * the `tool_ref` input decides which tool code is installed — keep it identical
+#   to the `uses:` pin so the reviewed workflow and the reviewed tool match.
+# Upgrading is then an explicit commit that bumps both values together.
+#
+# Scheduling notes
+# ----------------
+# * Forks: GitHub disables scheduled workflows on a forked repository until the
+#   fork owner enables Actions by hand (Actions tab -> "I understand my
+#   workflows, go ahead and enable them") and runs the workflow once. Scheduled
+#   runs also only use the default branch, so the pinned SHAs and the config file
+#   must be on it.
+# * 60-day inactivity: GitHub disables a scheduled workflow after 60 days without
+#   repository activity. Re-enable it from the Actions tab (or push a commit);
+#   UpstreamSync loses nothing: the ledger cursor records the last processed
+#   commit, so the first run after a pause simply plans everything that happened
+#   since — contiguous ranges of at most 250 commits each, newest files first, no
+#   gaps and no duplicates (the ledger de-duplicates by task id).
+# * Delay tolerance / catch-up: a late or skipped scheduled run is fine for the
+#   same reason — the next run catches up from the cursor. Never "fix" a gap by
+#   widening `baseline` — that would skip history.
+# * Remote state: with `state_mode = "remote"` an apply run needs the dedicated
+#   fine-grained PAT (contents read/write on the target repository only) as the
+#   `state_token` secret; with `state_mode = "local"` the ledger lives on the
+#   runner and dies with it, which is only useful for a one-shot dry run.
+# * Concurrency: this caller serialises its own runs with `upstream-sync-<owner/repo>`;
+#   the called workflow owns a different name, `upstream-sync-watch-<owner/repo>`.
+#   Never point both at the same group — GitHub cancels such a run as a
+#   concurrency deadlock between a top-level and a called workflow, before any job
+#   record exists. If two scans ever overlap anyway, the ledger's single-writer
+#   lease fails fast with exit 6, so correctness never depends on the group.
+# * The example ships `mode: dry-run`: a dry run reads and plans but writes
+#   nothing, so the first scheduled runs are silent and safe. Switch to
+#   `mode: apply` once the plan looks right (and remember the ledger token for
+#   `state_mode = "remote"`); a first apply on an `explicit`-baseline config is
+#   refused with exit 7 until the baseline is chosen, so apply is never the right
+#   starting point.
+name: upstream-sync
+
+on:
+  schedule:
+    # Every six hours at minute 17 (the interval the UpstreamSync kit recommends).
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialise your own scheduled runs with this group, and never reuse the called
+# workflow's `upstream-sync-watch-<owner/repo>` group: GitHub cancels a run that
+# holds a workflow-level group and then calls a reusable workflow declaring the
+# same group ("Canceling since a deadlock was detected for concurrency group ...
+# between a top level workflow and a called workflow"), before any job record
+# exists. Distinct names are required, not optional.
+concurrency:
+  group: "upstream-sync-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: upstream scan
+    # `issues: write` is needed for mode = apply (UpstreamSync creates its tasks as
+    # issues); `contents: read` covers the configuration checkout and the ledger
+    # read. The workflow never asks for pull-requests, actions or id-token.
+    permissions:
+      contents: read
+      issues: write
+    uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@0000000000000000000000000000000000000000  # PLACEHOLDER: replace with the full 40-character commit SHA you reviewed
+    with:
+      config_path: upstream-sync.toml
+      mode: dry-run
+      tool_ref: "0000000000000000000000000000000000000000"  # PLACEHOLDER: same full 40-character commit SHA as the `uses:` pin above
+      verbose: false
+    # Only needed for `state_mode = "remote"`: a fine-grained PAT with contents
+    # read/write on the target repository only, stored as a repository secret.
+    # Never pass GITHUB_TOKEN here — a job token cannot be scoped to the ledger.
+    # secrets:
+    #   state_token: ${{ secrets.state_token }}
