@@ -84,9 +84,9 @@ Dedup/adopt algorithm (the part that must never duplicate an issue)
 Identity comes **only from the machine envelope**.  A prose citation of a task id
 outside every marker - which is where the renderer puts the display summary - is not
 an identity and can never block a stream: cross-referencing issues is an intended
-workflow (``TASKS.json`` U10).  ``BLOCKED`` is reserved for "same id, different
-content" inside a valid envelope (``PROTOCOL.md`` §幂等键) and for a body whose
-envelope region claims the id but cannot be parsed - including duplicated or
+workflow for the projects that consume this contract.  ``BLOCKED`` is reserved for
+"same id, different content" inside a valid envelope (``PROTOCOL.md`` §幂等键) and for a
+body whose envelope region claims the id but cannot be parsed - including duplicated or
 half-truncated marker pairs, which must never be mistaken for "absent" (U06R2-F1).  A
 body that carries the exact id in a valid envelope but different display content is
 compared with the payload we are about to write and also becomes a durable

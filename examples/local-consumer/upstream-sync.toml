@@ -1,4 +1,4 @@
-# UpstreamSync configuration for a **local** consumer (task U08 example).
+# UpstreamSync configuration example for a **local** consumer.
 #
 # This file is a complete, valid configuration. Copy it next to your private target
 # repository checkout, replace the two repository names and review every value.

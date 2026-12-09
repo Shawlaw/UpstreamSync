@@ -71,6 +71,13 @@ consumer surface, and the packaging/documentation needed to hand it to another r
 - `contract verify` treats installer byte-code (`__pycache__/` directories and `*.pyc` files) as
   build output, not as contract files, so a `pip install`-ed wheel verifies cleanly (pip
   byte-compiles the embedded verifier; `uv` and editable installs do not).
+- Public files no longer carry internal tracking references: the architecture ownership map is
+  keyed by component (contract authority, CLI, adapter, history, task generation, ledger, issue
+  writer, scan pipeline, workflow, local consumer, release readiness), and workflow/example
+  comments no longer cite internal task ids. The public-docs test now scans `tests/` and the
+  workflow files for hard markers and rejects internal task ids and review labels in the
+  public-facing set (`README.md`, `CHANGELOG.md`, `AGENTS.md`, `docs/**`, `examples/**`,
+  `.github/workflows/**`); source and test modules keep their historical task-label comments.
 
 ### Known limitations
 

@@ -1,6 +1,6 @@
 name: watch
 
-# Reusable UpstreamSync scan workflow (U07).
+# Reusable UpstreamSync scan workflow: the scheduled scan entry point for callers.
 #
 # Call it from your own repository (see examples/workflows/scheduler-caller.yml
 # for a complete, copyable caller):

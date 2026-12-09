@@ -234,26 +234,38 @@ make no GitHub write, and never take a writer lease (a projection must not make 
   `tests/test_workflows.py` (workflow YAML parses, jobs declare `runs-on`/`steps`,
   `permissions` explicit, actions pinned to full commit SHAs) and
   `tests/test_secrets_hygiene.py` (no token-shaped string anywhere in the Python tree).
-* `tests/test_public_docs.py` scans every tracked public file (`docs/`, `examples/`, `src/`,
-  `README.md`, `CHANGELOG.md`, `AGENTS.md`) for internal material (private task files, agent
-  names, model/route names, host paths) and fails CI on a single hit.
+* `tests/test_public_docs.py` fails CI on internal material. Hard markers (private task files,
+  agent names, model/route names, host paths and notes meant only for the operator) are checked
+  in every scanned file — `docs/`, `examples/`, `src/`, `tests/`, the workflow files and the root
+  documents — while internal task ids and review labels are forbidden only in the public-facing
+  set (`README.md`, `CHANGELOG.md`, `AGENTS.md`, `docs/**`, `examples/**`,
+  `.github/workflows/**`). Source and test modules keep their historical task-label comments;
+  the marker list, the two hygiene guards and the CI audit step are exempt from the hard markers
+  because their job is to name that material.
 * Packaging is asserted by `tests/test_release_tools.py` (deterministic SBOM, clean-tree rule,
   pin block and lock validation); the fresh-install proof is `python tools/release.py verify
   --dir dist`, run by the `release` job in CI and documented in `docs/PINS.md`.
-* Every acceptance criterion in the task list maps to at least one test whose name starts
-  with `test_<taskid>_` (for example `test_u03_force_push_detected`) so evidence is greppable.
+* Emphasis is on behaviour-level test names (`test_force_push_detected`,
+  `test_scan_apply_records_before_cursor`), so the coverage of a rule is greppable from the test
+  name alone; no private tracker is needed to read the suite.
 
 ## File ownership map
 
-| Task | Owned paths |
+Every path below has exactly one owner, so a change can be reviewed against the module it
+belongs to instead of against a person. "Owner" means the component that must be consulted, not
+an access restriction.
+
+| Component | Owned paths |
 |---|---|
-| U00 | `contracts/`, `src/upstream_sync/{__init__,errors,contracts,cli,__main__}.py`, `.github/workflows/ci.yml`, `pyproject.toml`, `LICENSE`, `README.md`, `AGENTS.md`, `docs/architecture.md`, `tests/test_repo_hygiene.py`, `tests/test_workflows.py` |
-| U01 | `src/upstream_sync/config.py`, `cli.py`, `tests/test_config.py`, `tests/test_cli.py`, `examples/` |
-| U02 | `src/upstream_sync/github/`, `tests/support/fake_github.py`, `tests/test_github_*.py`, `tests/test_secrets_hygiene.py` |
-| U03 | `src/upstream_sync/history.py`, `tests/support/gitgraph.py`, `tests/test_history.py` |
-| U04 | `src/upstream_sync/taskgen.py`, `tests/test_taskgen.py`, `tests/support/taskgen_fixtures.py` |
-| U05 | `src/upstream_sync/ledger/`, `tests/test_ledger_*.py` |
-| U06 | `src/upstream_sync/issue_writer.py`, `tests/test_issue_writer.py` |
-| U07 | `.github/workflows/watch.yml`, `.github/workflows/scheduler-example.yml`, `docs/workflow.md`, `tests/test_workflow_contract.py` |
-| U08 | `src/upstream_sync/report.py`, `docs/local-consumer.md`, `examples/local-consumer/`, `tests/test_report.py` |
-| U09 | `README.md`, `CHANGELOG.md`, `docs/{runbook,upgrading,error-handling,PINS,architecture}.md`, `examples/tools.lock.toml`, `tools/`, `tests/test_release_tools.py`, `tests/test_public_docs.py`, the `version` field of `pyproject.toml`, the `release` job in `.github/workflows/ci.yml`, and `contract verify --against` in `cli.py` |
+| Contract authority | `contracts/`, `src/upstream_sync/{errors,contracts}.py`, `tests/test_contracts.py` |
+| Repository governance | `.github/workflows/ci.yml`, `pyproject.toml`, `uv.lock`, `LICENSE`, `AGENTS.md`, `docs/architecture.md`, `tests/test_repo_hygiene.py`, `tests/test_workflows.py` |
+| Configuration and CLI | `src/upstream_sync/{__init__,__main__,cli,config}.py`, `tests/test_config.py`, `tests/test_cli.py`, `examples/upstream-sync.toml` |
+| GitHub adapter | `src/upstream_sync/github/`, `tests/support/fake_github.py`, `tests/test_github_*.py`, `tests/test_secrets_hygiene.py` |
+| History | `src/upstream_sync/history.py`, `tests/support/gitgraph.py`, `tests/test_history.py` |
+| Task generation | `src/upstream_sync/taskgen.py`, `tests/test_taskgen.py`, `tests/support/taskgen_fixtures.py` |
+| Ledger | `src/upstream_sync/ledger/`, `tests/test_ledger_local.py`, `tests/test_ledger_readonly.py`, `tests/test_ledger_recovery.py`, `tests/test_ledger_remote.py` |
+| Issue writer | `src/upstream_sync/issue_writer.py`, `tests/test_issue_writer.py` |
+| Scan pipeline and runtime | `src/upstream_sync/scan.py`, `src/upstream_sync/runtime.py`, `tests/test_scan.py`, `tests/test_runtime.py` |
+| Workflow | `.github/workflows/watch.yml`, `.github/workflows/self-test.yml`, `examples/workflows/scheduler-caller.yml`, `examples/self-test.toml`, `docs/workflow.md`, `tests/test_workflow_contract.py` |
+| Local consumer | `src/upstream_sync/report.py`, `docs/local-consumer.md`, `examples/local-consumer/`, `tests/test_report.py`, `tests/test_local_consumer.py` |
+| Release readiness | `README.md`, `CHANGELOG.md`, `docs/{runbook,upgrading,error-handling,PINS}.md`, `examples/tools.lock.toml`, `tools/`, `tests/test_release_tools.py`, `tests/test_public_docs.py`, the `version` field of `pyproject.toml`, the `release` job in `.github/workflows/ci.yml`, and `contract verify --against` in `cli.py` |

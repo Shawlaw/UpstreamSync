@@ -1,6 +1,6 @@
 name: self-test
 
-# Sandbox self-test of the reusable scan workflow (U07), run in this repository.
+# Sandbox self-test of the reusable scan workflow, run in this repository.
 #
 # It is the real end-to-end proof: the calling job hands `examples/self-test.toml`
 # to ./.github/workflows/watch.yml, which installs the tool from the `tool_ref`
