@@ -6,8 +6,10 @@
 #
 # Every key below is required; unknown keys are rejected at every level.
 # repository is the target repository that receives issues.
-# scan_owner / execution_owner are each one of local, cloud, disabled and may
-# not both be a concrete executor.
+# scan_owner / execution_owner are each one of local, cloud, disabled and name
+# independent roles: who scans the upstreams and who may claim the task queue.
+# Every combination is valid; a cloud scanner with a local executor is supported.
+# execution_owner = "disabled" (the `init` default) authorizes nothing to execute.
 # Repeat [[upstream]] for every monitored repository; the id must be unique and
 # a repository may not monitor itself. ref is "default" (resolved to the actual
 # default branch during a scan), refs/heads/<branch> or refs/tags/<tag>.

@@ -21,10 +21,11 @@ before any upgrade ([`runbook.md`](runbook.md#6-backing-up-and-restoring-the-loc
   A typo (`interval_hour`) fails loudly instead of silently using a default.
 * Required keys, value domains and ref rules are documented in `docs/architecture.md` and the
   commented `examples/upstream-sync.toml`: `repository` (target, `Owner/Name`), `scan_owner` /
-  `execution_owner` (`local | cloud | disabled`, not both concrete), `priority` (`P0`–`P4`),
-  `state_mode` (`local | remote`), `[watch].interval_hours` (`1`–`168`), and for each
-  `[[upstream]]`: `id`, `repository`, `ref` (`default` or `refs/heads/*` or `refs/tags/*`),
-  `track` (`commits`, `releases`, `security`), `baseline` (`explicit` or `head`).
+  `execution_owner` (each `local | cloud | disabled`, independent roles — every combination is
+  valid), `priority` (`P0`–`P4`), `state_mode` (`local | remote`),
+  `[watch].interval_hours` (`1`–`168`), and for each `[[upstream]]`: `id`, `repository`,
+  `ref` (`default` or `refs/heads/*` or `refs/tags/*`), `track` (`commits`, `releases`,
+  `security`), `baseline` (`explicit` or `head`).
 * There is no migration from the pre-1.0 configuration format because the strict schema *is*
   the released format. If you are carrying an older draft, regenerate it and copy the values:
 
@@ -99,8 +100,9 @@ ref, updated only through CAS. Its shape is versioned separately from SQLite:
 * Every stored cursor/intent/record digest is recomputed on read: a hand-edited document is
   refused. A resolution that reports an old document as `"schema_version": "4"` but keeps the old
   shape fails the digest/field checks — do not hand-edit the state ref.
-* `executor_mode` (`local`/`cloud`) is enforced on every open: one state ref serves one executor
-  mode.
+* `executor_mode` (`local`/`cloud`) is enforced on every open: one state ref serves one ledger
+  writer mode. It is the **scanner/ledger** fence (the stored writer kind), not the executor
+  role; `execution_owner` and the consumer's claim leases are independent of it.
 
 ### Upgrading a remote ledger
 
@@ -131,13 +133,15 @@ consumer depending on `main`.
 
 ## Moving `execution_owner`
 
-`PROTOCOL.md` requires one `execution_owner` per repository. Moving it (local → cloud, machine A
-→ machine B, Dispatcher → new consumer) is an ordered, evidence-backed operation and is documented
-in [`examples/local-consumer/README.md`](../examples/local-consumer/README.md#5-executor-migration-single-execution_owner-per-repository)
+`PROTOCOL.md` requires one `execution_owner` per repository. `scan_owner` and `execution_owner`
+are independent roles, so moving the executor does not change the scanning role. Moving it
+(local → cloud, machine A → machine B, Dispatcher → new consumer) is an ordered, evidence-backed
+operation and is documented in
+[`examples/local-consumer/README.md`](../examples/local-consumer/README.md#5-executor-migration-single-execution_owner-per-repository)
 and [`local-consumer.md`](local-consumer.md#claiming-leases-and-the-single-owner-rule). Short
 form:
 
-1. Change `execution_owner` in the configuration first, so exactly one owner is configured.
+1. Change `execution_owner` in the configuration first, so exactly one executor owns the queue.
 2. Stop the old executor and its scans (drain, do not kill mid-claim).
 3. Move the claim store (and its lock/backup) with the executor, or release the old claims. A new
    claim store on a new machine knows nothing about old claims and can duplicate work.
@@ -145,6 +149,16 @@ form:
    that adoption is the test of a correct migration.
 5. Keep the old ledger (and, for remote state, the state ref) — it is the dedup record, not the
    claim store.
+
+### `execution_owner = "disabled"` no longer authorizes claiming
+
+Configuration files stay valid: `scan_owner = "local"` with `execution_owner = "disabled"` (the
+old local template) still loads, and it still means "nothing is authorized to execute". What
+changed is the consumer: the reference consumer now claims **only** when
+`execution_owner = "local"`; it no longer treats `scan_owner = "local"` as a claim
+authorization. To keep a local consumer running, set `execution_owner = "local"` in the
+configuration; to keep it stopped, leave it `disabled` (and expect the consumer to refuse with
+exit `7` instead of silently doing nothing).
 
 ## Pinning as a consumer (upgrades of the dependency)
 

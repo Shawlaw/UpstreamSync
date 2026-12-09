@@ -139,6 +139,11 @@ permissions, is decided by the executor's own policy. A bot name is not authenti
 relevant or high-risk changes are flagged for human routing; the tool does not try to replace the
 executor's review or approval policy.
 
+The configuration's `execution_owner` is the only claim authorization the reference consumer
+honours: `"local"` allows it, `"cloud"` means the cloud executor owns the queue, and
+`"disabled"` is not an authorization to auto-execute. `scan_owner` is an independent scanner
+role and never grants execution authority.
+
 ## Fail-closed rules
 
 The security posture is summarised by "unknown is never safe":
