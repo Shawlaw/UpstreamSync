@@ -360,6 +360,18 @@ jobs:
           except (OSError, ValueError):
               print("no JSON scan report was produced; the scan did not run to completion")
               raise SystemExit(0)
+          if report.get("ok") is False:
+              # `--json` writes the CLI's error envelope to stdout, so it lands in the report
+              # file. Print its generic kind and message only: a detail can name an upstream.
+              kind = report.get("kind") or "error"
+              message = report.get("message") or "the scan stopped without a message"
+              print(f"scan stopped: {kind}: {message}")
+              if verbose_flag:
+                  detail = report.get("detail")
+                  if detail:
+                      print(f"detail: {detail}")
+                  print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+              raise SystemExit(0)
           summary = report.get("summary") or {}
           counts = ", ".join(
               f"{name}={summary.get(name, 0)}"
@@ -581,6 +593,18 @@ jobs:
                   report = json.load(handle)
           except (OSError, ValueError):
               print("no JSON scan report was produced; the scan did not run to completion")
+              raise SystemExit(0)
+          if report.get("ok") is False:
+              # `--json` writes the CLI's error envelope to stdout, so it lands in the report
+              # file. Print its generic kind and message only: a detail can name an upstream.
+              kind = report.get("kind") or "error"
+              message = report.get("message") or "the scan stopped without a message"
+              print(f"scan stopped: {kind}: {message}")
+              if verbose_flag:
+                  detail = report.get("detail")
+                  if detail:
+                      print(f"detail: {detail}")
+                  print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
               raise SystemExit(0)
           summary = report.get("summary") or {}
           counts = ", ".join(

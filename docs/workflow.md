@@ -24,7 +24,7 @@ jobs:
       config_path: upstream-sync.toml
       mode: dry-run
     secrets:
-      state_token: ${{ secrets.UPSTREAM_SYNC_STATE_TOKEN }}   # only for state_mode: remote + apply
+      state_token: ${{ secrets.state_token }}   # only for state_mode: remote + apply
 ```
 
 The same workflow can be started by hand (`workflow_dispatch`) with the same inputs — that is
@@ -124,9 +124,9 @@ Create the token like this:
 4. Store it in the caller repository as the secret `state_token`
    (Settings → Secrets and variables → Actions → New repository secret). The secret name is
    your choice; the key passed to the reusable workflow must be `state_token`.
-5. Pass it from the caller job (the secret name below is the one step 4 suggests):
-   `secrets: { state_token: ${{ secrets.state_token }} }`. If you named the repository secret
-   differently, map it: `state_token: ${{ secrets.UPSTREAM_SYNC_STATE_TOKEN }}`.
+5. Pass it from the caller job, mapped to the key the reusable workflow expects:
+   `secrets: { state_token: ${{ secrets.state_token }} }`. If your repository secret has a
+   different name, map that name instead — the mapping key must stay `state_token`.
 
 The fail-closed rule (`SECURITY.md`: 权限无法隔离则禁用 auto apply — if the permissions cannot
 be isolated, disable auto apply):

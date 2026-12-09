@@ -63,6 +63,16 @@ The repair-round lows are mutation-proven the same way:
   ``test_u07_state_token_preflight_executes``
 * validate step teeing the configuration into the log:
   ``test_u07_validate_step_keeps_the_configuration_out_of_the_log``
+
+The confirmation-round lows are mutation-proven the same way:
+
+* summary printing zero counts for a CLI error envelope instead of the reason:
+  ``test_u07_summary_reports_the_cli_error_envelope``
+* the behavioural job-token test injecting the token itself rather than reading the
+  step's declaration (so removing ``GITHUB_TOKEN`` failed only the structural test):
+  ``test_u07_scan_step_hands_the_job_token_to_the_cli``
+* a caller snippet in the docs using the environment-variable name as the secret:
+  ``test_u07_workflow_docs_cover_the_operating_rules``
 """
 
 from __future__ import annotations
@@ -962,25 +972,34 @@ def test_u07_scan_wrapper_never_leaks_the_state_token(tmp_path: Path) -> None:
     assert not github_env.is_file() or DUMMY_STATE_TOKEN not in github_env.read_text(encoding="utf-8")
 
 
-def test_u07_scan_step_hands_the_job_token_to_the_cli(tmp_path: Path) -> None:
+@pytest.mark.parametrize("job_name", SCAN_JOBS)
+def test_u07_scan_step_hands_the_job_token_to_the_cli(job_name: str, tmp_path: Path) -> None:
     """F1: without GITHUB_TOKEN the CLI is anonymous; the step must hand it over.
 
-    The stub models the CLI's token resolution: exit 5 (auth) when GITHUB_TOKEN is
-    absent, 0 when it is set.  The recorded exit code proves what the step exported.
+    The token is taken from the *extracted step's own* ``env:`` block, exactly as a runner
+    would expand it: the test forwards ``DUMMY_JOB_TOKEN`` only when the step declares
+    ``GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}``.  Deleting that declaration therefore
+    fails here as well, not just in the structural check.  The stub models the CLI's token
+    resolution: exit 5 (auth) when GITHUB_TOKEN is absent, 0 when it is set, and the
+    recorded exit code proves what the step exported.
     """
+    declared = _step(_load(WATCH), job_name, "scan").get("env") or {}
+    assert declared.get("GITHUB_TOKEN") == "${{ secrets.GITHUB_TOKEN }}", (
+        f"{job_name}: the scan step no longer declares the job token"
+    )
     body = (
         'printf \'%s\\n\' "$@" >> "$U07_ARGV_FILE"\nif [ -z "${GITHUB_TOKEN:-}" ]; then exit 5; fi\nexit 0\n'
     )
     for token, expected in ((None, 5), (DUMMY_JOB_TOKEN, 0)):
-        nested = tmp_path / ("with" if token else "without")
+        nested = tmp_path / f"{job_name}-{'with' if token else 'without'}"
         nested.mkdir()
         stub = _stub_python(nested, body=body)
         env: dict[str, str] = {"MODE": "dry-run", "CONFIG_PATH": "upstream-sync.toml"}
         if token is not None:
             env["GITHUB_TOKEN"] = token
-        result = _run_step("dry-run", "scan", nested, stub=stub, **env)
+        result = _run_step(job_name, "scan", nested, stub=stub, **env)
         assert result.returncode == 0, result.stdout + result.stderr
-        assert _exit_code_file(nested) == str(expected), (token, result.stdout + result.stderr)
+        assert _exit_code_file(nested) == str(expected), (job_name, token, result.stdout + result.stderr)
 
 
 def test_u07_install_step_uses_the_validated_tool_ref_only(tmp_path: Path) -> None:
@@ -1153,6 +1172,61 @@ def test_u07_summary_fails_closed_when_no_code_was_recorded(tmp_path: Path) -> N
     result = _run_step("dry-run", "summary", tmp_path, MODE="dry-run", VERBOSE="false")
     assert result.returncode == 8, result.stdout + result.stderr
     assert "::warning::" in result.stdout
+
+
+def test_u07_summary_reports_the_cli_error_envelope(tmp_path: Path) -> None:
+    """The CLI writes its error object to stdout under --json, so it lands in the report.
+
+    Without this branch the log would print zero counts and `repository: None` while the
+    run failed with exit 2 (reproduced on the self-test apply), hiding the reason.
+    """
+    script_path = tmp_path / "summary.py"
+    script_path.write_text(_summary_script(), encoding="utf-8")
+    error_envelope = {
+        "ok": False,
+        "kind": "config",
+        "message": "a cloud scanner needs shared remote state",
+        "detail": "scan_owner = 'cloud' requires state_mode = 'remote'; upstream private-org/private-repo",
+        "exit_code": "2",
+    }
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(error_envelope), encoding="utf-8")
+
+    quiet = subprocess.run(
+        [sys.executable, str(script_path), str(report_path), "false"],
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+    )
+    assert "scan stopped: config: a cloud scanner needs shared remote state" in quiet.stdout
+    assert "private-org/private-repo" not in quiet.stdout, "detail must not be printed quietly"
+    assert "detail:" not in quiet.stdout
+    assert "summary:" not in quiet.stdout, "an error envelope has no counts"
+    assert "repository: None" not in quiet.stdout
+
+    verbose = subprocess.run(
+        [sys.executable, str(script_path), str(report_path), "true"],
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+    )
+    assert "scan stopped: config: a cloud scanner needs shared remote state" in verbose.stdout
+    assert "detail: " in verbose.stdout
+    assert "private-org/private-repo" in verbose.stdout
+
+    # A sparse envelope still produces the one-line form instead of crashing.
+    sparse = tmp_path / "sparse.json"
+    sparse.write_text(json.dumps({"ok": False}), encoding="utf-8")
+    fallback = subprocess.run(
+        [sys.executable, str(script_path), str(sparse), "false"],
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+    )
+    assert "scan stopped: error:" in fallback.stdout
 
 
 # --------------------------------------------------------------------------
@@ -1403,6 +1477,11 @@ def test_u07_workflow_docs_cover_the_operating_rules() -> None:
         assert needle.lower() in lowered, f"docs/workflow.md does not mention {needle!r}"
     for code in ("0", "2", "3", "4", "5", "6", "7", "8"):
         assert f"| {code} |" in text, f"docs/workflow.md has no exit-code row for {code}"
+    # One secret name in the snippets (the env var name is a different thing).
+    assert "secrets.state_token" in text
+    assert "${{ secrets.UPSTREAM_SYNC_STATE_TOKEN }}" not in text, (
+        "the caller snippet must map the repository secret to the `state_token` key, like the example"
+    )
     # A dry run is read-only, not policy-exempt.
     assert "policy refusal" in lowered and "dry run" in lowered
     assert re.search(r"dry run.{0,400}exit 7|exit 7.{0,400}dry run", lowered, re.DOTALL), (
