@@ -12,6 +12,7 @@ Why a generator instead of a hand-edited document
 Usage
     python tools/pins.py --repo-sha <revision>          # print the pin block (TOML)
     python tools/pins.py --repo-sha <revision> --json   # print the same payload as JSON
+    python tools/pins.py --repo-sha <candidate> --workflow-verified-at <tested>
     python tools/pins.py --check tools.lock.toml        # validate a lock file
 
     ``--repo-sha`` accepts anything ``git rev-parse <rev>^{commit}`` resolves (``HEAD``, a tag,
@@ -140,8 +141,14 @@ def checksum_of(block: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
-def pin_block(revision: str) -> dict[str, Any]:
-    """Build the complete, self-checksummed pin block for ``revision``."""
+def pin_block(revision: str, *, workflow_verified_at: str | None = None) -> dict[str, Any]:
+    """Build the complete, self-checksummed pin block for ``revision``.
+
+    ``workflow_verified_at`` is optional and records a *different* commit when the reusable
+    workflow was executed and verified on GitHub at a commit other than the candidate
+    ``tool_ref``.  The block can therefore express "the tool you install is this commit, and the
+    workflow behaviour was proven at that commit" without conflating the two.
+    """
     commit = resolve_commit(revision)
     block: dict[str, Any] = {
         "schema_version": LOCK_SCHEMA_VERSION,
@@ -155,6 +162,8 @@ def pin_block(revision: str) -> dict[str, Any]:
             },
         },
     }
+    if workflow_verified_at is not None:
+        block["upstream_sync"]["workflow_verified_at"] = resolve_commit(workflow_verified_at)
     block["upstream_sync"]["pin"] = {"block_sha256": checksum_of(block)}
     return block
 
@@ -178,12 +187,18 @@ def render_toml(block: dict[str, Any]) -> str:
         f"version = {_toml_string(upstream['version'])}",
         f"tool_ref = {_toml_string(upstream['tool_ref'])}",
         f"workflow = {_toml_string(upstream['workflow'])}",
-        "",
-        "[upstream_sync.contract]",
-        f"tree_sha = {_toml_string(contract['tree_sha'])}",
-        "",
-        "[upstream_sync.contract.files]",
     ]
+    if "workflow_verified_at" in upstream:
+        lines.append(f"workflow_verified_at = {_toml_string(upstream['workflow_verified_at'])}")
+    lines.extend(
+        [
+            "",
+            "[upstream_sync.contract]",
+            f"tree_sha = {_toml_string(contract['tree_sha'])}",
+            "",
+            "[upstream_sync.contract.files]",
+        ]
+    )
     lines.extend(
         f"{_toml_string(name)} = {_toml_string(digest)}" for name, digest in contract["files"].items()
     )
@@ -247,7 +262,14 @@ def validate_lock_data(block: Any, *, allow_placeholders: bool = False) -> dict[
         raise PinError(f"lock: unsupported schema_version {version!r}; expected {LOCK_SCHEMA_VERSION!r}")
 
     upstream = _expect(block, "upstream_sync", "lock")
-    unknown_upstream = set(upstream) - {"version", "tool_ref", "workflow", "contract", "pin"}
+    unknown_upstream = set(upstream) - {
+        "version",
+        "tool_ref",
+        "workflow",
+        "workflow_verified_at",
+        "contract",
+        "pin",
+    }
     if unknown_upstream:
         raise PinError(f"lock: unknown [upstream_sync] key(s): {', '.join(sorted(unknown_upstream))}")
 
@@ -277,6 +299,13 @@ def validate_lock_data(block: Any, *, allow_placeholders: bool = False) -> dict[
                 "lock.upstream_sync.workflow: the workflow ref must equal tool_ref "
                 f"(workflow {workflow_ref!r}, tool_ref {tool_ref!r})"
             )
+
+    if "workflow_verified_at" in upstream:
+        _check_sha(
+            upstream["workflow_verified_at"],
+            "lock.upstream_sync.workflow_verified_at",
+            allow_placeholders=allow_placeholders,
+        )
 
     contract = _expect(upstream, "contract", "lock.upstream_sync")
     unknown_contract = set(contract) - {"tree_sha", "files"}
@@ -354,9 +383,20 @@ def main(argv: list[str] | None = None) -> int:
         help="validate a template lock that still contains <...> placeholders",
     )
     parser.add_argument("--json", action="store_true", help="print the payload as JSON instead of TOML")
+    parser.add_argument(
+        "--workflow-verified-at",
+        metavar="REV",
+        default=None,
+        help=(
+            "optional commit whose reusable workflow was verified on GitHub, when that commit "
+            "differs from the candidate --repo-sha; recorded in the block as workflow_verified_at"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.workflow_verified_at is not None and args.repo_sha is None:
+            raise PinError("--workflow-verified-at is only valid together with --repo-sha")
         if args.check is not None:
             block = validate_lock(args.check)
             print(f"lock OK  {args.check}")
@@ -365,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             block = validate_lock(args.check_example, allow_placeholders=True)
             print(f"lock template OK  {args.check_example}  (placeholders are not pins)")
             return EXIT_OK
-        block = pin_block(args.repo_sha)
+        block = pin_block(args.repo_sha, workflow_verified_at=args.workflow_verified_at)
     except PinError as exc:
         print(f"pins: {exc}", file=sys.stderr)
         return EXIT_USAGE

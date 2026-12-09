@@ -145,6 +145,13 @@ def _contract_differences(
             differences.append(f"missing manifest entry: {name}")
         else:
             differences.append(f"different content: {name}")
+    # ``SHA256SUMS`` is not listed in itself, so the entry comparison above cannot see a
+    # reordered or CRLF-rewritten manifest.  A vendored copy is byte-identical or it is not:
+    # compare the manifest file itself as well.
+    if (authoritative.root / contracts.SUMS_FILE).read_bytes() != (
+        other.root / contracts.SUMS_FILE
+    ).read_bytes():
+        differences.append("different content: SHA256SUMS")
     return differences
 
 

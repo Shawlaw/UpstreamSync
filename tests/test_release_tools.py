@@ -487,3 +487,117 @@ def test_clean_environment_drops_paths_and_tokens(monkeypatch: pytest.MonkeyPatc
     assert not any(key.startswith("PIP_") for key in environment)
     assert environment["PYTHONIOENCODING"] == "utf-8"
     assert os.environ  # the real environment is not mutated
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: builder choice and the full fallback metadata
+# --------------------------------------------------------------------------
+def test_stdlib_metadata_carries_the_real_pyproject_metadata() -> None:
+    metadata = release.project_metadata(REPO_ROOT)
+    text = release._metadata_text(metadata)
+    assert "Metadata-Version: 2.4" in text
+    assert "License-Expression: MIT" in text
+    assert "License-File: LICENSE" in text
+    assert "Classifier: Development Status :: 3 - Alpha" in text
+    assert "Keywords: github,upstream,sync,automation,provenance" in text
+    assert "Project-URL: Homepage, https://github.com/Shawlaw/UpstreamSync" in text
+    assert "Requires-Dist: jsonschema>=4.22,<5" in text
+    assert "Description-Content-Type: text/markdown" in text
+    first_readme_line = metadata["long_description"].splitlines()[0]
+    assert first_readme_line in text, "the README must be the long description"
+
+
+def test_fallback_wheel_metadata_is_not_minimal(tmp_path: Path) -> None:
+    metadata = release.project_metadata(REPO_ROOT)
+    wheel = release.build_wheel(REPO_ROOT, tmp_path, metadata, builder="stdlib")
+    with zipfile.ZipFile(wheel) as archive:
+        meta_path = f"upstream_sync-{metadata['version']}.dist-info/METADATA"
+        text = archive.read(meta_path).decode("utf-8")
+    assert len(text) > 5000, "the fallback METADATA must embed the README, not be a 500-byte stub"
+    assert "Classifier:" in text and "Keywords:" in text and "License-Expression:" in text
+
+
+def test_sbom_records_the_builder() -> None:
+    sbom = release.build_sbom(
+        metadata=_fake_metadata(),
+        commit="a" * 40,
+        contract_tree="b" * 40,
+        contract={"PROTOCOL.md": "c" * 64},
+        components=[],
+        direct_dependencies=[],
+        wheel_name="w.whl",
+        wheel_bytes=_wheel_bytes({"pkg/__init__.py": b""}),
+        sdist_name="s.tar.gz",
+        sdist_bytes=_sdist_bytes({"pkg/pyproject.toml": b""}),
+        builder="stdlib",
+    )
+    properties = {item["name"]: item["value"] for item in sbom["metadata"]["properties"]}
+    assert properties["upstream-sync:build.builder"] == "stdlib"
+
+
+def test_build_parser_exposes_the_builder_choice() -> None:
+    parser = release.build_parser()
+    for choice in ("auto", "build", "stdlib"):
+        args = parser.parse_args(["build", "--out", "dist", "--builder", choice])
+        assert args.builder == choice
+    default = parser.parse_args(["build", "--out", "dist"])
+    assert default.builder == "auto"
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["build", "--out", "dist", "--builder", "hatchling"])
+    assert excinfo.value.code == 2
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: the byte-compilation check must be able to fail
+# --------------------------------------------------------------------------
+def test_bytecode_check_fails_when_pip_wrote_no_bytecode(tmp_path: Path) -> None:
+    package = tmp_path / "upstream_sync"
+    contract = package / "_contracts" / "issue-task" / "v1"
+    contract.mkdir(parents=True)
+    (contract / "verify_contract.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(release.ReleaseError) as excinfo:
+        release._byte_compiled_evidence(package)
+    assert "pip wrote no byte-code" in excinfo.value.message
+    assert "never compiles the tree itself" in (excinfo.value.detail or "")
+
+
+def test_bytecode_check_passes_only_with_pip_bytecode(tmp_path: Path) -> None:
+    package = tmp_path / "upstream_sync"
+    cache = package / "_contracts" / "issue-task" / "v1" / "__pycache__"
+    cache.mkdir(parents=True)
+    (cache / "verify_contract.cpython-313.pyc").write_bytes(b"fake")
+    detail = release._byte_compiled_evidence(package)
+    assert "written by pip" in detail
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: the optional workflow-verified commit
+# --------------------------------------------------------------------------
+def test_pins_workflow_verified_at_is_optional_and_checksummed(tmp_path: Path) -> None:
+    tested = _git("rev-parse", "HEAD~1")
+    result = _run_pins("--repo-sha", "HEAD", "--workflow-verified-at", tested)
+    assert result.returncode == 0, result.stderr
+    block = tomllib.loads(result.stdout)
+    assert block["upstream_sync"]["workflow_verified_at"] == tested
+    lock = tmp_path / "tools.lock.toml"
+    lock.write_text(result.stdout, encoding="utf-8")
+    assert pins.validate_lock(lock) == block
+
+    tampered = result.stdout.replace(tested, "0" * 40)
+    tampered_lock = tmp_path / "tampered.toml"
+    tampered_lock.write_text(tampered, encoding="utf-8")
+    with pytest.raises(pins.PinError) as excinfo:
+        pins.validate_lock(tampered_lock)
+    assert "edited" in str(excinfo.value)
+
+
+def test_pins_omits_the_field_when_not_given(tmp_path: Path) -> None:
+    text, block = _generated_lock(tmp_path)
+    assert "workflow_verified_at" not in block["upstream_sync"]
+    assert "workflow_verified_at" not in text
+
+
+def test_pins_workflow_verified_at_requires_repo_sha() -> None:
+    result = _run_pins("--workflow-verified-at", "HEAD")
+    assert result.returncode == 2
+    assert "required" in result.stderr

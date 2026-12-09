@@ -69,8 +69,9 @@ CONTRACT_PATH = Path("contracts") / "issue-task" / "v1"
 SUMS_NAME = "SHA256SUMS"
 SBOM_NAME = "SBOM.json"
 WHEEL_TAG = "py3-none-any"
-#: Metadata / wheel conventions.
-METADATA_VERSION = "2.1"
+#: Metadata version emitted by the stdlib fallback.  2.4 carries the PEP 639 license fields
+#: (``License-Expression``/``License-File``) that hatchling emits when it builds metadata.
+METADATA_VERSION = "2.4"
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -216,15 +217,48 @@ def project_metadata(root: Path) -> dict[str, Any]:
     dependencies = project.get("dependencies", [])
     if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
         raise ReleaseError("pyproject.toml [project].dependencies must be a list of strings")
+    classifiers = project.get("classifiers", [])
+    keywords = project.get("keywords", [])
+    if not isinstance(classifiers, list) or not all(isinstance(item, str) for item in classifiers):
+        raise ReleaseError("pyproject.toml [project].classifiers must be a list of strings")
+    if not isinstance(keywords, list) or not all(isinstance(item, str) for item in keywords):
+        raise ReleaseError("pyproject.toml [project].keywords must be a list of strings")
+
+    readme = project.get("readme")
+    long_description = ""
+    if isinstance(readme, str) and readme:
+        readme_path = root / readme
+        if not readme_path.is_file():
+            raise ReleaseError(f"pyproject.toml declares readme {readme!r} but it is not tracked")
+        long_description = readme_path.read_text(encoding="utf-8")
+    elif isinstance(readme, dict) and isinstance(readme.get("file"), str):
+        readme_path = root / readme["file"]
+        if not readme_path.is_file():
+            raise ReleaseError(f"pyproject.toml declares a readme file that does not exist: {readme_path}")
+        long_description = readme_path.read_text(encoding="utf-8")
+
+    license_expression = "MIT"
+    license_file = "LICENSE"
+    declared_license = project.get("license")
+    if isinstance(declared_license, dict):
+        license_file = str(declared_license.get("file", license_file))
+    elif isinstance(declared_license, str) and declared_license:
+        license_expression = declared_license
+
     return {
         "name": name,
         "version": version,
         "summary": str(project.get("description", "")),
         "requires_python": str(requires_python),
         "dependencies": list(dependencies),
+        "classifiers": list(classifiers),
+        "keywords": list(keywords),
         "authors": project.get("authors", []),
         "urls": project.get("urls", {}),
-        "license": "MIT",
+        "license": license_expression,
+        "license_expression": license_expression,
+        "license_file": license_file,
+        "long_description": long_description,
         "scripts": project.get("scripts", {}),
     }
 
@@ -413,8 +447,8 @@ def _metadata_text(metadata: Mapping[str, Any]) -> str:
         f"Name: {metadata['name']}",
         f"Version: {metadata['version']}",
         f"Summary: {metadata['summary']}",
-        "License: MIT",
-        "License-File: LICENSE",
+        f"License-Expression: {metadata['license_expression']}",
+        f"License-File: {metadata['license_file']}",
         f"Requires-Python: {metadata['requires_python']}",
     ]
     for author in metadata.get("authors", []):
@@ -423,8 +457,17 @@ def _metadata_text(metadata: Mapping[str, Any]) -> str:
     for label, url in (metadata.get("urls") or {}).items():
         if isinstance(label, str) and isinstance(url, str):
             lines.append(f"Project-URL: {label}, {url}")
+    for classifier in metadata.get("classifiers", []):
+        lines.append(f"Classifier: {classifier}")
+    keywords = metadata.get("keywords") or []
+    if keywords:
+        lines.append(f"Keywords: {','.join(keywords)}")
     for requirement in metadata["dependencies"]:
         lines.append(f"Requires-Dist: {requirement}")
+    if metadata.get("long_description"):
+        lines.append("Description-Content-Type: text/markdown")
+        lines.append("")
+        lines.append(str(metadata["long_description"]).rstrip("\n"))
     return "\n".join(lines) + "\n"
 
 
@@ -684,7 +727,19 @@ def cmd_build(args: argparse.Namespace) -> int:
     direct = [requirement_name(requirement) for requirement in metadata["dependencies"]]
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    builder = "python -m build" if importlib.util.find_spec("build") is not None else "stdlib-fallback"
+    requested_builder = args.builder
+    build_module_available = importlib.util.find_spec("build") is not None
+    if requested_builder == "auto":
+        builder = "python -m build" if build_module_available else "stdlib"
+    elif requested_builder == "build":
+        if not build_module_available:
+            raise ReleaseError(
+                "--builder build was requested but python -m build is not installed in this interpreter",
+                detail="install the 'build' package, or use --builder stdlib / --builder auto",
+            )
+        builder = "python -m build"
+    else:
+        builder = "stdlib"
     if builder == "python -m build":
         result = _run(
             [sys.executable, "-m", "build", "--sdist", "--wheel", "--outdir", str(out_dir)],
@@ -726,7 +781,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     components_text = ", ".join(f"{component['name']}=={component['version']}" for component in components)
     print(f"release build  {metadata['name']} {metadata['version']}  commit {commit}")
     print("  tree         clean (git status --porcelain is empty)")
-    print(f"  builder      {builder}")
+    print(f"  builder      {builder} (requested: {requested_builder})")
     print(f"  wheel        {wheel}  {sha256_file(wheel)}  {wheel.stat().st_size} bytes")
     print(f"  sdist        {sdist}  {sha256_file(sdist)}  {sdist.stat().st_size} bytes")
     print(f"  sbom         {out_dir / SBOM_NAME}  artifacts=2  components={len(components)}")
@@ -906,26 +961,35 @@ def _installed_package_dir(python: Path) -> Path:
     return path
 
 
-def _byte_compiled_evidence(python: Path, package_dir: Path) -> str:
+def find_bytecode(package_dir: Path) -> list[Path]:
+    """The ``__pycache__/*.pyc`` files under the installed package's embedded contract."""
+    contract_dir = package_dir / "_contracts"
+    return sorted(path for path in contract_dir.rglob("*.pyc") if "__pycache__" in path.parts)
+
+
+def _byte_compiled_evidence(package_dir: Path) -> str:
     """Prove the fresh install really byte-compiled the embedded contract.
 
     pip byte-compiles installed modules by default; ``upstream_sync/_contracts`` is data inside
     the package, so a pyc appears under it only when the installer actually compiled the tree.
-    If pip skipped compilation (for example because byte-code writing is disabled), compile it
-    explicitly rather than claiming the proof without evidence.
+    This check is deliberately able to fail: if pip wrote no byte-code (for example because the
+    environment sets ``PYTHONDONTWRITEBYTECODE`` or the installer used ``--no-compile``), the
+    proof is not honest and the check reports failure.  It never compiles the tree itself, so the
+    PASS always means "pip did it".
     """
-    contract_dir = package_dir / "_contracts"
-    compiled = sorted(path for path in contract_dir.rglob("*.pyc") if "__pycache__" in path.parts)
+    compiled = find_bytecode(package_dir)
     if not compiled:
-        _run([python, "-m", "compileall", "-q", str(contract_dir)])
-        compiled = sorted(path for path in contract_dir.rglob("*.pyc") if "__pycache__" in path.parts)
-    if not compiled:
+        contract_dir = package_dir / "_contracts"
         raise ReleaseError(
-            "the installed package contains no byte-compiled contract file",
-            detail=f"no __pycache__/*.pyc under {contract_dir}; the install proof would be fake",
+            "pip wrote no byte-code for the embedded contract",
+            detail=(
+                f"no __pycache__/*.pyc under {contract_dir}; the install proof would be fake. "
+                "The release tool never compiles the tree itself: reinstall without --no-compile "
+                "and without PYTHONDONTWRITEBYTECODE"
+            ),
         )
     relative = compiled[0].relative_to(package_dir).as_posix()
-    return f"{len(compiled)} byte-compiled file(s), e.g. {relative}"
+    return f"{len(compiled)} byte-compiled file(s) written by pip, e.g. {relative}"
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -1006,7 +1070,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
         checks.run(
             "pip byte-compiled the embedded contract",
-            lambda: _byte_compiled_evidence(python, package_dir),
+            lambda: _byte_compiled_evidence(package_dir),
         )
 
         def check_version() -> str:
@@ -1113,6 +1177,16 @@ def build_parser() -> argparse.ArgumentParser:
     build_parser_ = commands.add_parser("build", help="build the sdist, wheel, SBOM and SHA256SUMS")
     build_parser_.add_argument(
         "--out", required=True, metavar="DIR", help="output directory (created if missing)"
+    )
+    build_parser_.add_argument(
+        "--builder",
+        choices=("auto", "build", "stdlib"),
+        default="auto",
+        help=(
+            "build backend: auto (python -m build when importable, else stdlib), build "
+            "(python -m build, error when unavailable) or stdlib (the deterministic fallback). "
+            "Artefact bytes depend on the builder; the choice is printed and recorded in the SBOM"
+        ),
     )
     build_parser_.set_defaults(func=cmd_build)
 

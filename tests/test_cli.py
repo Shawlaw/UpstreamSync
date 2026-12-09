@@ -156,8 +156,8 @@ baseline = "explicit"
 """
 
 
-def _write_config(tmp_path: Path, text: str = _U01_CONFIG) -> Path:
-    path = tmp_path / "upstream-sync.toml"
+def _write_config(tmp_path: Path, text: str = _U01_CONFIG, *, name: str = "upstream-sync.toml") -> Path:
+    path = tmp_path / name
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -1018,3 +1018,82 @@ def test_u09_contract_verify_help_documents_against(capsys: pytest.CaptureFixtur
         main(["contract", "verify", "--help"])
     assert excinfo.value.code == 0
     assert "--against" in " ".join(capsys.readouterr().out.split())
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: SHA256SUMS is compared byte-for-byte by --against
+# --------------------------------------------------------------------------
+def test_u09_contract_verify_against_reordered_manifest_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    manifest = copy / "SHA256SUMS"
+    lines = manifest.read_bytes().splitlines()
+    manifest.write_bytes(b"\n".join(reversed(lines)) + b"\n")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "different content: SHA256SUMS" in capsys.readouterr().err
+
+
+def test_u09_contract_verify_against_crlf_manifest_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    manifest = copy / "SHA256SUMS"
+    manifest.write_bytes(manifest.read_bytes().replace(b"\n", b"\r\n"))
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "different content: SHA256SUMS" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: documented exit codes are pinned to the code
+# --------------------------------------------------------------------------
+def test_u09_documented_exit_codes_match_the_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every concrete example in docs/error-handling.md is executed here."""
+    from upstream_sync import cli as cli_module
+
+    # exit 7: an explicit first baseline without --baseline is a refused upstream (policy).
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path)
+    assert main(["scan", "--config", str(path), "--apply"]) == 7
+    capsys.readouterr()
+
+    # exit 2: a configuration the scan cannot run (cloud scanner with local state, in Actions).
+    cloud = _write_config(
+        tmp_path,
+        _U01_CONFIG.replace('scan_owner = "local"', 'scan_owner = "cloud"'),
+        name="cloud.toml",
+    )
+    monkeypatch.setattr("upstream_sync.runtime.in_github_actions", lambda: True)
+    assert main(["scan", "--config", str(cloud), "--apply"]) == 2
+    capsys.readouterr()
+
+    # exit 6: a missing upstream ref is caught inside scan and reported as ref-missing.
+    missing_ref = _write_config(
+        tmp_path,
+        _U01_CONFIG.replace('ref = "default"', 'ref = "refs/heads/does-not-exist"'),
+        name="missing-ref.toml",
+    )
+    assert main(["scan", "--config", str(missing_ref), "--dry-run", "--json"]) == 6
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["upstreams"][0]["streams"][0]["blocked"][0]["reason"] == "ref-missing"
+
+    # exit 3: a contract violation keeps its code.
+    assert main(["contract", "verify", "--path", str(tmp_path / "missing")]) == 3
+    capsys.readouterr()
+
+    # exit 130: an interrupted command is reported as interrupted, never as success.
+    monkeypatch.setattr(cli_module, "cmd_validate", lambda args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert main(["validate", "--config", str(path)]) == 130
+    capsys.readouterr()
+
+
+def test_u09_workflow_state_token_preflight_exits_one() -> None:
+    """docs/error-handling.md says the preflight is a shell step exit 1, not CLI exit 5."""
+    text = (REPO_ROOT / ".github" / "workflows" / "watch.yml").read_text(encoding="utf-8")
+    marker = "State token preflight (fail closed)"
+    assert text.count(marker) == 2
+    for block in text.split(marker)[1:]:
+        assert "exit 1" in block[:2500], "the state-token preflight must fail closed with exit 1"

@@ -21,6 +21,9 @@ schema_version = "1.0.0"
 version = "<package-version>"
 tool_ref = "<40-character-lowercase-commit-sha>"
 workflow = "Shawlaw/UpstreamSync/.github/workflows/watch.yml@<40-character-lowercase-commit-sha>"
+# Optional: the commit whose reusable workflow was verified on GitHub, when that is not the
+# candidate `tool_ref` (it stays a separate field so the two facts are never conflated).
+# workflow_verified_at = "<40-character-lowercase-commit-sha>"
 
 [upstream_sync.contract]
 tree_sha = "<40-character-lowercase-git-tree-sha-of-contracts/issue-task/v1>"
