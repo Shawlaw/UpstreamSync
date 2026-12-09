@@ -46,14 +46,14 @@ Point events have a derived identity anchor
     so two identities for one event are impossible.
 
 Release event keys stay the frozen ``release:<id>``
-    PROTOCOL.md v1 §幂等键 defines the release event key as the *release ID*, and
+    PROTOCOL.md §幂等键 (version 1) defines the release event key as the *release ID*, and
     the contract is shared with other consumers, so taskgen does not append a
     timestamp: ``release:<id>`` is canonical again (U04 review round 2 ruling)
     and an ``@<instant>`` suffix is rejected, exactly like the raw form emitted
     by ``history.plan_events``.  Re-observing an *edited* release therefore keeps
     the same ``task_id``; the ledger then sees "same id, different payload
-    digest" and must BLOCK per PROTOCOL §幂等键 ("相同 ID 内容不一致则
-    BLOCKED").  That is the sanctioned behaviour — no second identity is
+    digest" and must BLOCK per ``PROTOCOL.md`` §幂等键 (the same id with
+    different content is BLOCKED).  That is the sanctioned behaviour — no second identity is
     invented for the edit.
 
 Display links are derived, never supplied
@@ -64,7 +64,7 @@ Display links are derived, never supplied
     commit, and only a commit range gets an actual compare URL.  A caller may
     pass ``compare_url`` in an ``upstream`` mapping, but only when it is
     byte-identical to the derived value: the field is display-only, never a
-    fetch target (PROTOCOL.md: 比较链接仅展示).
+    fetch target (the compare link is display-only).
 
 The parser is a strict, total inverse of the renderer
     ``parse_issue_body`` enforces the 64 KiB limit, exactly one envelope, a

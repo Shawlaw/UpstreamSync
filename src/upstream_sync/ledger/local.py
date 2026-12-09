@@ -716,7 +716,7 @@ class LocalLedger(Ledger):
 
         The exclusive OS lock is held at this point, so a lease row written by another session
         belongs to a process that is gone: keeping it would refuse the recovery run for the whole
-        lease TTL (``PROTOCOL.md`` §Claim: 租约超时后才能回收 would be satisfied, but the OS lock
+        lease TTL (``PROTOCOL.md`` §Claim 与证据 allows expiry-based reclamation, but the OS lock
         is a *stronger* proof, so the reclaim is immediate).
         """
         connection = self._require_connection()

@@ -18,7 +18,8 @@ stream)``:
     250 commits, and each fragment becomes one ``commit-range`` task.  A rewritten
     history (force push, rewind, tag move) produces exactly **one** ``history-reset``
     task per re-baseline decision: the cursor *sha* is deliberately **not** advanced to
-    the new head ("禁止自动快进未知历史"), and its event id records that the reset task
+    the new head (the cursor never advances past history it cannot account for), and its event id
+    records that the reset task
     exists, so later rewritten heads report the stream BLOCKED with reason
     ``rebaseline-required`` instead of opening another task.  Only an explicit
     re-baseline (``--baseline``/``--pin-head``) clears that state and resumes normal
@@ -54,7 +55,7 @@ scan never writes through it.
 First baseline and explicit re-baseline
 ---------------------------------------
 A stream with no cursor needs a recorded starting point, and the scan never guesses
-one ("不默认全历史"):
+one (a first baseline is an explicit decision, never a full-history scan):
 
 * ``--baseline <upstream id>=<40-hex sha>`` pins the commits cursor at that commit
   (verified with ``get_commit`` first) and the same scan continues from it, so the
@@ -656,7 +657,7 @@ def _refusal_result(plan: _UpstreamPlan, missing: Sequence[str]) -> UpstreamResu
         "no baseline is recorded for "
         + ", ".join(missing)
         + " and [[upstream]].baseline is 'explicit'; nothing was read from history and "
-        "nothing was written (DESIGN.md §配置: 不默认全历史)"
+        "nothing was written (a first baseline is an explicit decision; see docs/design.md)"
     )
     return UpstreamResult(
         upstream_id=upstream.id,

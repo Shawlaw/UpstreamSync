@@ -104,7 +104,7 @@ FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 TOOL_SHA_PATTERN = "^[0-9a-f]{40}$"
 VALID_TOOL_REF = "c3e645bcd0589a78684b1a1aa4e961ec21408b50"
 
-#: The pins the repository already uses in ``ci.yml`` (``AGENTS.md`` / ``SECURITY.md``).
+#: The pins the repository already uses in ``ci.yml`` (``AGENTS.md`` / ``docs/security.md``).
 PINNED_CHECKOUT = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
 PINNED_SETUP_PYTHON = "actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38"
 PIN_VERSION_COMMENTS = {PINNED_CHECKOUT: "# v4.2.2", PINNED_SETUP_PYTHON: "# v5.4.0"}
@@ -185,7 +185,7 @@ STEP_KEYS = frozenset(
 #: Contexts GitHub exposes inside ``jobs.<job_id>.if`` — and the ones it does not.
 UNAVAILABLE_IN_JOB_IF = ("secrets", "env", "matrix", "steps", "strategy", "job", "runner")
 
-#: Permissions a scan workflow must never request (``SECURITY.md``).
+#: Permissions a scan workflow must never request (``docs/security.md``).
 FORBIDDEN_PERMISSIONS = (
     "pull-requests",
     "actions",

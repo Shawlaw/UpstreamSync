@@ -46,8 +46,9 @@ All three:
 * accept `--state PATH` to read a local ledger outside `<config dir>/.upstream-sync/`. In
   `state_mode = "remote"` that option is a usage error (`2`): the state ref has one location.
 
-`reconcile` reports drift and **never repairs it** ("不擅自推进"). It is the command a cron
-job should gate on: a non-zero exit (specifically `6`) means a human has to look.
+`reconcile` reports drift and **never repairs it** (progress is only advanced by an explicit
+operator action). It is the command a cron job should gate on: a non-zero exit (specifically `6`)
+means a human has to look.
 
 ## `status --json` shape (report version 1.0.0)
 

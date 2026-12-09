@@ -40,8 +40,9 @@ absent / ``pending``          no create can have come from this ledger, so searc
 ============================  ==============================================================
 
 Why ``creating`` is a separate state
-    "崩溃重跑查 existing marker，不能盲重发" and "若 create response 丢失且无法确认，BLOCKED
-    不重试到重复" (``DESIGN.md`` §状态与幂等).  A single ``pending`` state cannot distinguish
+    A crash-rerun must find the existing marker instead of blindly resending, and a lost create
+    response that cannot be confirmed is BLOCKED rather than retried into a duplicate (see
+    ``docs/design.md``).  A single ``pending`` state cannot distinguish
     "died before the POST" from "died after the POST", and guessing wrong duplicates an issue.
     Writing ``creating`` *before* the network call is what makes the two cases distinguishable,
     at the cost of one extra durable write per event.
@@ -70,8 +71,8 @@ Executor mode is enforced in two places
     The driver refuses to be constructed against a ledger configured for the other mode
     (:class:`~upstream_sync.ledger.records.ExecutorModeError`), and each backend refuses a
     store that was created for the other mode.  ``local`` and ``cloud`` therefore cannot
-    consume the same queue even if a caller wires them up wrongly (``DESIGN.md`` §状态与幂等:
-    local/cloud mode 二选一).
+    consume the same queue even if a caller wires them up wrongly (one executor mode per
+    queue; see ``docs/design.md``).
 
 Everything is injectable
     ``clock``/``sleep`` live on the ledger (``Ledger.now``) and the driver (``sleep`` plus the
@@ -791,7 +792,7 @@ class ScanDriver:
         an event counts as accounted for when the cursor already names it with the same sha,
         or when its intent is ``verified`` *and* its disposition is recorded.  A repeated scan
         over unchanged upstream therefore produces an empty plan: no intent, no issue, no
-        cursor write (``DESIGN.md`` §状态与幂等: 若上游无变动不建 Issue).
+        cursor write (no upstream change means no issue and no state write; see ``docs/design.md``).
 
         **A re-observed identity is only "accounted for" if its content did not change.**  The
         planned payload digest is compared with the digest the ledger stored for that task id —
@@ -818,7 +819,7 @@ class ScanDriver:
                 raise ContractError("events must be a sequence of EventPlan", detail=repr(item))
             event_id = validate_event_id(item.event_id)
             task_id = validate_task_id(item.task_id)
-            # A multi-fragment catch-up (DESIGN.md: up to 250 commits per fragment) offers several
+            # A multi-fragment catch-up (see docs/design.md: up to 250 commits per fragment) offers several
             # commit-range events whose canonical id is the constant ``commit-range:range``; the
             # *task id* is what identifies a range, so uniqueness is keyed on that and a shared
             # event label is allowed.
@@ -1091,7 +1092,8 @@ class ScanDriver:
         if intent.state == "verified":
             # Already proven by an earlier run, and a verification never expires by itself:
             # re-reading would only give a lagging replica a chance to raise.  A body edited
-            # after verification is a *different* concern (PROTOCOL.md §状态机: 内容编辑后撤销原批准)
+            # after verification is a *different* concern (PROTOCOL.md §状态机: an edit revokes the
+            # previous approval)
             # — the approval stage re-reads the body and compares ``body_digest`` via
             # ``mark_intent_verified``, which refuses a changed digest.
             return intent
@@ -1268,7 +1270,7 @@ class ScanDriver:
         self._assert_executor_mode()
         # A scan with no pending event and no lost record has nothing to write, so it must not
         # take a lease either: on the remote store every lease write is a git commit, and
-        # "若上游无变动不建 Issue、不写无意义 commit" includes the state ref itself.  That early
+        # "no change means no issue and no meaningless commit" includes the state ref itself.  That early
         # return is *not* a success signal for a stuck stream, though: the blocked check below is
         # read-only and runs before it.
         probe = self.plan(repo, ref, stream, events)
@@ -1351,7 +1353,7 @@ class ScanDriver:
         """Renew the writer leases when less than a third of the TTL is left.
 
         A scan that outlives ``lease_seconds`` looks dead: another runner may take the
-        repository over (PROTOCOL.md §Claim), which is legal but wasteful.  Renewing between
+        repository over (PROTOCOL.md §Claim 与证据), which is legal but wasteful.  Renewing between
         events keeps a long scan *and* a recovered crash distinguishable; the write cost is one
         lease update per third of the TTL, not per event.
         """

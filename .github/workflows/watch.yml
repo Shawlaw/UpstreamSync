@@ -1,6 +1,6 @@
 name: watch
 
-# Reusable UpstreamSync scan workflow (U07).
+# Reusable UpstreamSync scan workflow: the scheduled scan entry point for callers.
 #
 # Call it from your own repository (see examples/workflows/scheduler-caller.yml
 # for a complete, copyable caller):
@@ -18,7 +18,7 @@ name: watch
 #       secrets:
 #         state_token: <fine-grained PAT, only for state_mode = remote + apply>
 #
-# Security model (SECURITY.md, AGENTS.md, docs/workflow.md):
+# Security model (docs/security.md, AGENTS.md, docs/workflow.md):
 # * `permissions: contents: read` at workflow level; only the apply job adds
 #   `issues: write` (the input-validation job needs no permission at all, so it
 #   declares `permissions: {}`). Nothing requests pull-requests, actions,
@@ -43,7 +43,8 @@ name: watch
 #   (`secrets.state_token`). It is handed to the two ledger steps as
 #   UPSTREAM_SYNC_STATE_TOKEN and to nothing else. If mode = apply meets a
 #   `state_mode = remote` configuration without that token, the run fails closed
-#   before anything is written ("权限无法隔离则禁用 auto apply").
+#   before anything is written (if the permissions cannot be isolated, automatic
+#   apply must stay disabled).
 # * Only summary counts and the exit code are printed unless `verbose: true`; the
 #   validated configuration and the JSON report are written to files, never
 #   echoed (they name upstreams, and a private upstream's name is private data).
@@ -119,7 +120,7 @@ permissions:
 
 # One scan at a time per repository: a queued run waits instead of cancelling the
 # running one, because an interrupted apply could leave an unconfirmed issue write
-# behind (PROTOCOL.md §状态机 / §Claim 与证据).
+# behind (PROTOCOL.md §状态机, PROTOCOL.md §Claim 与证据).
 #
 # The group is hard-baked and the caller MUST NOT reuse it. GitHub cancels a run
 # that holds a concurrency group at workflow level and then calls a reusable
@@ -281,7 +282,7 @@ jobs:
           # Mirror the CLI: a blank or whitespace-only token is absent (runtime.py).
           state_token="${UPSTREAM_SYNC_STATE_TOKEN:-}"
           if [ -z "${state_token//[[:space:]]/}" ]; then
-            echo "::error::refusing to apply with state_mode=remote and no state_token secret: a job-level GITHUB_TOKEN cannot be scoped to the upstream-state ledger write. Create a fine-grained PAT with 'Contents: Read and write' on the target repository only, store it as the repository secret 'state_token' (Settings -> Secrets and variables -> Actions), and pass it as the state_token secret of this workflow. If the permissions cannot be isolated, disable auto apply (权限无法隔离则禁用 auto apply)."
+            echo "::error::refusing to apply with state_mode=remote and no state_token secret: a job-level GITHUB_TOKEN cannot be scoped to the upstream-state ledger write. Create a fine-grained PAT with 'Contents: Read and write' on the target repository only, store it as the repository secret 'state_token' (Settings -> Secrets and variables -> Actions), and pass it as the state_token secret of this workflow. If the permissions cannot be isolated, keep auto apply disabled."
             exit 1
           fi
           echo "state token present; the value is never printed"
@@ -513,7 +514,7 @@ jobs:
           # Mirror the CLI: a blank or whitespace-only token is absent (runtime.py).
           state_token="${UPSTREAM_SYNC_STATE_TOKEN:-}"
           if [ -z "${state_token//[[:space:]]/}" ]; then
-            echo "::error::refusing to apply with state_mode=remote and no state_token secret: a job-level GITHUB_TOKEN cannot be scoped to the upstream-state ledger write. Create a fine-grained PAT with 'Contents: Read and write' on the target repository only, store it as the repository secret 'state_token' (Settings -> Secrets and variables -> Actions), and pass it as the state_token secret of this workflow. If the permissions cannot be isolated, disable auto apply (权限无法隔离则禁用 auto apply)."
+            echo "::error::refusing to apply with state_mode=remote and no state_token secret: a job-level GITHUB_TOKEN cannot be scoped to the upstream-state ledger write. Create a fine-grained PAT with 'Contents: Read and write' on the target repository only, store it as the repository secret 'state_token' (Settings -> Secrets and variables -> Actions), and pass it as the state_token secret of this workflow. If the permissions cannot be isolated, keep auto apply disabled."
             exit 1
           fi
           echo "state token present; the value is never printed"

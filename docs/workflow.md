@@ -93,7 +93,8 @@ and private repositories are unreadable.
 ## The ledger token boundary
 
 `state_mode = "remote"` keeps the ledger on a dedicated `upstream-state` ref of the target
-repository (`DESIGN.md` §状态与幂等, `PROTOCOL.md` §Claim 与证据). Writing that ref needs
+repository (see [`design.md`](design.md#state-and-idempotency) and `PROTOCOL.md` §Claim 与证据).
+Writing that ref needs
 `contents: write` **for the ledger write only** — and a GitHub Actions job cannot scope its
 `GITHUB_TOKEN` to one step: granting `contents: write` at job level would also give the
 checkout, the Python setup and `pip install` a write-capable token. That is why the workflow
@@ -128,8 +129,8 @@ Create the token like this:
    `secrets: { state_token: ${{ secrets.state_token }} }`. If your repository secret has a
    different name, map that name instead — the mapping key must stay `state_token`.
 
-The fail-closed rule (`SECURITY.md`: 权限无法隔离则禁用 auto apply — if the permissions cannot
-be isolated, disable auto apply):
+The fail-closed rule ([`security.md`](security.md#permission-separation-and-the-ledger-token):
+if the permissions cannot be isolated, disable automatic apply):
 
 * `mode: apply` + configuration `state_mode = "remote"` + no `state_token` → the job stops in
   the preflight step with exit code 1 and an explanatory `::error::`, **before** the scan runs,
@@ -255,7 +256,8 @@ Typical follow-ups:
 
 * `rebaseline-required` / a `force-push`, `history-reset` or `tag-move` anomaly: one
   `history-reset` task was created (or already existed) and the cursor deliberately stays on
-  the last processed commit ("禁止自动快进未知历史"). Resolve that task, then re-baseline
+  the last processed commit (the cursor never advances past history it cannot account for).
+  Resolve that task, then re-baseline
   explicitly with `--apply --baseline <upstream-id>=<new head sha>` or `--apply --pin-head`.
   The workflow exposes no re-baseline input: a re-baseline is an operator decision, so run it
   locally with the same configuration and a local or remote ledger, never from a schedule.
@@ -296,13 +298,15 @@ Limits — what it does **not** prove, and what needs an isolated target reposit
   shared remote state") before any read or write. That refusal is the fail-closed proof; it is
   not an issue-writing test.
 * No issue is created and no remote ledger is written, so issue creation, ledger CAS,
-  duplicate suppression on a second run ("重复 run no duplicate") and the `state_token`
+  duplicate suppression on a second run (a repeat run must never create a second task) and the
+  `state_token`
   boundary with a real PAT are only exercised by an **isolated target repository** with
   `state_mode = "remote"`, `scan_owner = "cloud"`, a fine-grained `state_token` scoped to it,
   and a configuration whose upstream is a repository you are allowed to scan.
 * A private upstream cannot be tested here: the self-test repository is public
-  (`SECURITY.md`: private upstream data must not reach a public repository, its logs or its
-  artifacts). The workflow prints only counts unless `verbose: true`, but `verbose` on a
-  public repository is still public — do not enable it with private upstreams.
+  ([`security.md`](security.md#private-to-public-data-flow): private upstream data must not reach
+  a public repository, its logs or its artifacts). The workflow prints only counts unless
+  `verbose: true`, but `verbose` on a public repository is still public — do not enable it with
+  private upstreams.
 * GitHub-hosted runners are ephemeral, so a local `state_mode` never survives between runs;
   the self-test cannot show cross-run cursor behaviour.

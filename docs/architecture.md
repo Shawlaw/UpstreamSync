@@ -10,12 +10,14 @@ same file or inventing conflicting types. The *external* authority is
 ```
 cli.py                      argument parsing, exit codes only
   └── config.py             strict TOML config → typed dataclasses
+  └── runtime.py            builds the client + ledger a command needs (and nothing else)
+  └── scan.py               scan orchestration: plan → write → verify → commit → record
   └── github/               read/write adapter for the GitHub REST API
   └── history.py            commit graph reasoning, range fragmentation
   └── taskgen.py            contract payload construction + envelope rendering
   └── ledger/               durable progress state (SQLite and state-ref ledgers)
   └── issue_writer.py       the only module allowed to create issues
-  └── report.py             status/export/JSONL projections
+  └── report.py             status/export/reconcile projections (read-only)
 contracts.py                contract files, schemas, deterministic ids (authority)
 errors.py                   error taxonomy and exit codes (authority)
 ```
@@ -29,6 +31,9 @@ Rules:
 3. No module executes upstream code, shell, git hooks or arbitrary URLs.
 4. Everything that can fail raises a subclass of `UpstreamSyncError`; nothing catches it
    except `cli.main`.
+5. A read-only command never opens a ledger for writing: `runtime.open_ledger(..., read_only=True)`
+   is the only way `status`/`export`/`reconcile` and `scan --dry-run` read durable state, and the
+   read-only ledger refuses every mutating call (see `ledger/` below).
 
 ## Exit codes
 
@@ -60,6 +65,44 @@ baseline   = "explicit"               # explicit | head
 * Dataclasses: `Config`, `WatchConfig`, `UpstreamConfig` (all frozen). `load_config(path)`
   returns `Config`; `config_path` is recorded on the object.
 * `render_example_config()` produces the template used by `init`.
+
+## `runtime.py`
+
+`runtime.py` is the composition root for the commands: it turns a validated `Config` into the
+collaborators a command needs, so `cli.py` stays argument parsing and `scan.py` stays
+orchestration.
+
+* `build_client()` resolves credentials (`GITHUB_TOKEN`, then `GH_TOKEN`, then the GitHub CLI
+  token) and constructs the one `GitHubClient`. Tests monkeypatch this single seam, which is why
+  no command has its own transport construction.
+* `open_ledger(config, state_path=None, client=None, read_only=False)` picks the backend from
+  `config.state_mode`: the SQLite ledger for `local`, the `upstream-state` document ledger for
+  `remote`. A read-only open of a missing local ledger returns `None` ("no state yet"); a
+  mutating open creates it.
+* `state_path(config)` is the only place the `<config dir>/.upstream-sync/ledger.sqlite`
+  convention lives; `--state PATH` overrides it and is rejected in `state_mode = "remote"`.
+* The remote-state token (`UPSTREAM_SYNC_STATE_TOKEN`, injected by the reusable workflow) is
+  used for the ledger client only; repository reads and issue writes keep the normal client.
+
+## `scan.py`
+
+`scan.py` owns the ordered scan protocol; it is the only caller of the ledger driver and the
+issue writer.
+
+* `run_scan(config, apply, baselines, pin_head, state_path, client=None)` returns a `ScanReport`
+  (frozen dataclasses, `as_dict()` for `--json`) and never raises for a per-stream block: a
+  `BLOCKED` stream is data in the report plus exit code `6`.
+* Order per stream: plan (read-only) → `intent(pending)` → create → verify the issue body carries
+  the exact task id → commit cursor → record disposition. `--dry-run` performs the same reads
+  (including a read-only ledger open) and reports the same plan, writing nothing.
+* `--baseline ID=SHA` and `--pin-head` are the two explicit first-baseline / re-baseline
+  decisions; an anomaly (`force-push`, `history-reset`, `tag-move`) becomes exactly one
+  `history-reset` task and the cursor deliberately does not advance.
+* Short machine reasons in the report: `repository-renamed`, `ref-missing`, `ref-unreadable`,
+  `advisory-api-inaccessible`, `unreachable`, `ref-deleted`, `rebaseline-required`, plus the
+  ledger block reasons (`content-changed`, `create-outcome-unknown`, `verify-failed`,
+  `issue-not-visible`, ...). A reason is never silently dropped: a `BLOCKED` stream keeps the
+  cursor where it was, so the next run replans the same event instead of skipping it.
 
 ## `github/`
 
@@ -131,22 +174,53 @@ baseline   = "explicit"               # explicit | head
 
 * `Ledger` protocol: cursor get/put, intent, record, find, list, writer lease.
 * `LocalLedger` — SQLite (WAL) + transaction + OS level lock; safe for repeated runs and
-  crash recovery.
+  crash recovery. Its schema is versioned (`SCHEMA_VERSION = 5`); a store written by a newer
+  build is refused and an older one is migrated forward inside one transaction.
 * `RemoteLedger` — JSON document on the `upstream-state` ref, updated only through
-  `write_state_ledger` CAS; conflicts re-read and retry a bounded number of times.
+  `write_state_ledger` CAS; conflicts re-read and retry a bounded number of times. Its document
+  schema (`DOCUMENT_SCHEMA_VERSION = "4"`) is upgraded in memory on read and written back on
+  the next mutation; unknown versions are refused instead of guessed.
+* **Read-only mode.** `LocalLedger(path, read_only=True)` opens an existing store with SQLite's
+  `mode=ro` (plus `immutable=1` only when no WAL sidecar exists), creates no directory, file or
+  lock, runs no migration and claims no session, and refuses every mutating method with
+  `StateError` (exit 6). A missing file is an error at this layer; `runtime.open_ledger`
+  translates it to the "no state yet" semantics the read-only commands document. This is what
+  lets `scan --dry-run`, `status`, `export` and `reconcile` share the writer's ledger without
+  disturbing it.
 * Ordering invariant for a scan: `intent(pending)` → create issue → `verify` issue body contains
   the exact `task_id` → `commit_cursor`. A lost response leaves the intent pending; the next
   run must find the existing marker instead of re-creating.
+* `docs/upgrading.md` is the operator-facing companion: schema versions, what each migration
+  added, and what is refused instead of migrated.
 
 ## `issue_writer.py`
 
-Only module that performs writes. It requires an explicit target equal to `config.repository`,
-re-validates the payload against the contract, and derives labels from `task.type`.
+The only module that performs writes. It requires an explicit target equal to
+`config.repository`, re-validates the payload against the contract, derives labels from
+`task.type`, searches for an existing marker before creating (closed issues and pagination
+included), and reads the new issue back to prove the exact `task_id` is present. An ambiguous
+create outcome is reported `BLOCKED` (`create-outcome-unknown`) instead of retried, because a
+blind resend duplicates an issue.
 
 ## `report.py`
 
-`status(config)` → dict for `--json`; `export_jsonl(config)` → iterable of contract tasks read
-from the ledger/issue index. Read-only, no writes.
+The read-only local-consumer projections.
+
+* `status(config, ledger)` → dict (`status --json`): cursors, intents by state, records, every
+  BLOCKED task with a reason and a suggested next action, the lease facts that are observable,
+  the ledger revision and the configured-but-unobserved state.
+* `export_tasks(config, ledger)` → recorded contract tasks (JSONL or JSON envelope). Only
+  verified intents with a disposition record are exported; every payload is re-validated and its
+  identity recomputed. Maintainer tasks, foreign-repository payloads and unverified intents are
+  reported as skipped, never silently dropped.
+* `reconcile(config, ledger, client)` → drift findings (`issue-without-record`,
+  `record-issue-missing`, `record-envelope-invalid`, `record-without-issue-reference`,
+  `record-issue-mismatch`, `task-id-duplicated`, `cursor-without-record`), each with a suggested
+  action. It exits `6` on drift and never repairs it.
+
+All three are read-only: they open the ledger through `runtime.open_ledger(..., read_only=True)`,
+make no GitHub write, and never take a writer lease (a projection must not make a concurrent
+`scan --apply` fail).
 
 ## Testing conventions
 
@@ -156,24 +230,42 @@ from the ledger/issue index. Read-only, no writes.
   synthetic commit DAG on top of it.
 * Repository-wide hygiene is asserted by tests, not by convention alone:
   `tests/test_repo_hygiene.py` (contract files must have `git check-attr text = unset`, no
-  private material tracked, `.agent-local/` ignored), `tests/test_workflows.py` (workflow YAML
-  parses, jobs declare `runs-on`/`steps`, `permissions` explicit, actions pinned to full
-  commit SHAs) and `tests/test_secrets_hygiene.py` (no credential-shaped string anywhere in
-  the Python tree).
-* Every acceptance criterion in the task list maps to at least one test whose name starts
-  with `test_<taskid>_` (for example `test_u03_force_push_detected`) so evidence is greppable.
+  private scratch material tracked, the local scratch directory ignored),
+  `tests/test_workflows.py` (workflow YAML parses, jobs declare `runs-on`/`steps`,
+  `permissions` explicit, actions pinned to full commit SHAs) and
+  `tests/test_secrets_hygiene.py` (no token-shaped string anywhere in the Python tree).
+* `tests/test_public_docs.py` fails CI on internal material. Hard markers (private task files,
+  agent names, model/route names, host paths and notes meant only for the operator) are checked
+  in every scanned file — `docs/`, `examples/`, `src/`, `tests/`, the workflow files and the root
+  documents — while internal task ids and review labels are forbidden only in the public-facing
+  set (`README.md`, `CHANGELOG.md`, `AGENTS.md`, `docs/**`, `examples/**`,
+  `.github/workflows/**`). Source and test modules keep their historical task-label comments;
+  the marker list, the two hygiene guards and the CI audit step are exempt from the hard markers
+  because their job is to name that material.
+* Packaging is asserted by `tests/test_release_tools.py` (deterministic SBOM, clean-tree rule,
+  pin block and lock validation); the fresh-install proof is `python tools/release.py verify
+  --dir dist`, run by the `release` job in CI and documented in `docs/PINS.md`.
+* Emphasis is on behaviour-level test names (`test_force_push_detected`,
+  `test_scan_apply_records_before_cursor`), so the coverage of a rule is greppable from the test
+  name alone; no private tracker is needed to read the suite.
 
 ## File ownership map
 
-| Task | Owned paths |
+Every path below has exactly one owner, so a change can be reviewed against the module it
+belongs to instead of against a person. "Owner" means the component that must be consulted, not
+an access restriction.
+
+| Component | Owned paths |
 |---|---|
-| U00 | `contracts/`, `src/upstream_sync/{__init__,errors,contracts,cli,__main__}.py`, `.github/workflows/ci.yml`, `pyproject.toml`, `LICENSE`, `README.md`, `AGENTS.md`, `docs/architecture.md`, `tests/test_repo_hygiene.py`, `tests/test_workflows.py` |
-| U01 | `src/upstream_sync/config.py`, `cli.py`, `tests/test_config.py`, `tests/test_cli.py`, `examples/` |
-| U02 | `src/upstream_sync/github/`, `tests/support/fake_github.py`, `tests/test_github_*.py`, `tests/test_secrets_hygiene.py` |
-| U03 | `src/upstream_sync/history.py`, `tests/support/gitgraph.py`, `tests/test_history.py` |
-| U04 | `src/upstream_sync/taskgen.py`, `tests/test_taskgen.py`, `tests/support/taskgen_fixtures.py` |
-| U05 | `src/upstream_sync/ledger/`, `tests/test_ledger_*.py` |
-| U06 | `src/upstream_sync/issue_writer.py`, `tests/test_issue_writer.py` |
-| U07 | `.github/workflows/watch.yml`, `.github/workflows/scheduler-example.yml`, `docs/workflow.md`, `tests/test_workflow_contract.py` |
-| U08 | `src/upstream_sync/report.py`, `docs/local-consumer.md`, `examples/local-consumer/`, `tests/test_report.py` |
-| U09 | `docs/runbook.md`, `CHANGELOG.md`, packaging metadata, `tools/`, `examples/` (docs only) |
+| Contract authority | `contracts/`, `src/upstream_sync/{errors,contracts}.py`, `tests/test_contracts.py` |
+| Repository governance | `.github/workflows/ci.yml`, `pyproject.toml`, `uv.lock`, `LICENSE`, `AGENTS.md`, `docs/architecture.md`, `tests/test_repo_hygiene.py`, `tests/test_workflows.py` |
+| Configuration and CLI | `src/upstream_sync/{__init__,__main__,cli,config}.py`, `tests/test_config.py`, `tests/test_cli.py`, `examples/upstream-sync.toml` |
+| GitHub adapter | `src/upstream_sync/github/`, `tests/support/fake_github.py`, `tests/test_github_*.py`, `tests/test_secrets_hygiene.py` |
+| History | `src/upstream_sync/history.py`, `tests/support/gitgraph.py`, `tests/test_history.py` |
+| Task generation | `src/upstream_sync/taskgen.py`, `tests/test_taskgen.py`, `tests/support/taskgen_fixtures.py` |
+| Ledger | `src/upstream_sync/ledger/`, `tests/test_ledger_local.py`, `tests/test_ledger_readonly.py`, `tests/test_ledger_recovery.py`, `tests/test_ledger_remote.py` |
+| Issue writer | `src/upstream_sync/issue_writer.py`, `tests/test_issue_writer.py` |
+| Scan pipeline and runtime | `src/upstream_sync/scan.py`, `src/upstream_sync/runtime.py`, `tests/test_scan.py`, `tests/test_runtime.py` |
+| Workflow | `.github/workflows/watch.yml`, `.github/workflows/self-test.yml`, `examples/workflows/scheduler-caller.yml`, `examples/self-test.toml`, `docs/workflow.md`, `tests/test_workflow_contract.py` |
+| Local consumer | `src/upstream_sync/report.py`, `docs/local-consumer.md`, `examples/local-consumer/`, `tests/test_report.py`, `tests/test_local_consumer.py` |
+| Release readiness | `README.md`, `CHANGELOG.md`, `docs/{runbook,upgrading,error-handling,PINS,design,security}.md`, `examples/tools.lock.toml`, `tools/`, `tests/test_release_tools.py`, `tests/test_public_docs.py`, `tests/test_documented_commands.py`, the `version` field of `pyproject.toml`, the `release` job in `.github/workflows/ci.yml`, and `contract verify --against` in `cli.py` |

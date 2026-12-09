@@ -40,7 +40,8 @@ package) and `python -m upstream_sync` are equivalent; the commands below use
 
 Authentication: use the GitHub CLI (`gh auth login`) or a fine-grained token that can read the
 upstream and write issues on the **private** target. Keep it in the environment, never on a
-command line (`SECURITY.md`). The commands need credentials as follows:
+command line (see [`../../docs/security.md`](../../docs/security.md#credentials-and-token-handling)).
+The commands need credentials as follows:
 
 | command | credentials |
 |---|---|
@@ -291,7 +292,8 @@ the same time, and a migration is an ordered, evidence-backed operation. The pro
 3. **Save state.** With every writer stopped, copy the ledger (`ledger.sqlite` **and** its
    `-wal`/`-shm` sidecars, or use `sqlite3 ledger.sqlite ".backup ledger.backup.sqlite"`) and
    the claim store (`claims.sqlite`, plus its `.lock` file may be dropped). Keep the copies
-   next to the old executor's logs for the audit trail (`DESIGN.md` §状态与幂等).
+   next to the old executor's logs for the audit trail (the ledger is the durable record of what
+   was already processed; see [`../../docs/design.md`](../../docs/design.md#state-and-idempotency)).
 4. **Enable the new executor.** Only one `execution_owner` per repository: if the new executor
    is this local consumer, the old cloud workflow must be disabled (and vice versa). Move (do
    not copy-and-keep-both) the claim store to the new machine, start the scheduler with the new

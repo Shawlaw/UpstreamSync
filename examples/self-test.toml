@@ -1,4 +1,4 @@
-# UpstreamSync configuration — sandbox self-test (U07).
+# UpstreamSync configuration — sandbox self-test.
 #
 # This configuration exists to run the reusable workflow in this repository and
 # prove the end-to-end path (pinned install -> contract verify -> validate ->

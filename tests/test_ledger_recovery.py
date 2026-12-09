@@ -2,7 +2,7 @@
 
 Every test here runs against **both** backends (``local`` SQLite and ``remote`` CAS document)
 because the ordering invariant and its recovery table must hold identically in both modes
-(``DESIGN.md`` §状态与幂等: local/cloud mode 二选一, same protocol).
+(``docs/design.md``: one executor mode per queue, same protocol).
 
 The kill points are injected at the ledger boundary — one per durable step — so the tests can
 prove the exact next-run behaviour rather than a general "it seems to recover":
@@ -1481,7 +1481,7 @@ def _two_fragments(descriptive: bool) -> tuple[EventPlan, EventPlan]:
 def test_u05_multi_fragment_range_scan_processes_every_fragment(
     workspace: Any, backend: str, descriptive: bool
 ) -> None:
-    """>250 commits arrive as two <=250 fragments (DESIGN.md): both must be planned and created."""
+    """>250 commits arrive as two <=250 fragments (docs/design.md): both must be planned and created."""
     space = workspace(backend)
     tracker = FakeBackend()
     driver = _driver(space.open(), tracker)

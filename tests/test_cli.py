@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -155,8 +156,8 @@ baseline = "explicit"
 """
 
 
-def _write_config(tmp_path: Path, text: str = _U01_CONFIG) -> Path:
-    path = tmp_path / "upstream-sync.toml"
+def _write_config(tmp_path: Path, text: str = _U01_CONFIG, *, name: str = "upstream-sync.toml") -> Path:
+    path = tmp_path / name
     path.write_text(text, encoding="utf-8")
     return path
 
@@ -915,3 +916,189 @@ def test_u08_export_jsonl_writes_one_task_per_line(
     assert len(out.splitlines()) == 2
     parsed = taskgen.parse_jsonl(out)  # the strict parser is what the consumer runs
     assert [task["task_id"] for task in parsed] == [first["task_id"], second["task_id"]]
+
+
+# --------------------------------------------------------------------------
+# U09: contract verify --against proves consumer compatibility (or names every difference)
+# --------------------------------------------------------------------------
+def _vendored_copy(tmp_path: Path) -> Path:
+    destination = tmp_path / "vendored" / "issue-task" / "v1"
+    shutil.copytree(CONTRACT, destination)
+    return destination
+
+
+def _rewrite_sums_for(copy: Path, name: str) -> None:
+    """Make the copy internally consistent after changing ``name`` (updated SHA256SUMS)."""
+    sums_path = copy / "SHA256SUMS"
+    digest = hashlib.sha256((copy / name).read_bytes()).hexdigest()
+    lines = sums_path.read_bytes().split(b"\n")
+    for index, line in enumerate(lines):
+        if line.endswith(b"  " + name.encode()):
+            lines[index] = digest.encode() + b"  " + name.encode()
+    sums_path.write_bytes(b"\n".join(lines))
+
+
+def test_u09_contract_verify_against_identical_copy_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    assert main(["contract", "verify", "--against", str(copy)]) == 0
+    out = capsys.readouterr().out
+    assert "contract OK" in out
+    assert "against OK" in out
+
+
+def test_u09_contract_verify_against_identical_copy_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    assert main(["contract", "verify", "--against", str(copy), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["against"]["identical"] is True
+    assert payload["against"]["file_count"] == payload["file_count"]
+    assert payload["against"]["contract_dir"] == str(copy)
+
+
+def test_u09_contract_verify_against_changed_byte_exits_three_and_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A changed byte with a stale SHA256SUMS must name the tampered file."""
+    copy = _vendored_copy(tmp_path)
+    protocol = copy / "PROTOCOL.md"
+    protocol.write_bytes(protocol.read_bytes() + b"\n")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    err = capsys.readouterr().err
+    assert "PROTOCOL.md" in err
+    assert "mismatch" in err
+
+
+def test_u09_contract_verify_against_consistent_but_different_copy_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A copy that verifies internally but differs from the authority must still be exit 3."""
+    copy = _vendored_copy(tmp_path)
+    protocol = copy / "PROTOCOL.md"
+    protocol.write_bytes(protocol.read_bytes() + b"\n")
+    _rewrite_sums_for(copy, "PROTOCOL.md")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    err = capsys.readouterr().err
+    assert "different content: PROTOCOL.md" in err
+
+
+def test_u09_contract_verify_against_missing_file_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    (copy / "PROTOCOL.md").unlink()
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "PROTOCOL.md" in capsys.readouterr().err
+
+
+def test_u09_contract_verify_against_extra_file_names_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    (copy / "UNEXPECTED.txt").write_text("planted\n", encoding="utf-8")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "UNEXPECTED.txt" in capsys.readouterr().err
+
+
+def test_u09_contract_verify_against_without_the_flag_still_works(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The compatibility flag is optional: the original command surface is unchanged."""
+    assert main(["contract", "verify"]) == 0
+    out = capsys.readouterr().out
+    assert "against OK" not in out
+
+
+def test_u09_contract_verify_help_documents_against(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["contract", "verify", "--help"])
+    assert excinfo.value.code == 0
+    assert "--against" in " ".join(capsys.readouterr().out.split())
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: SHA256SUMS is compared byte-for-byte by --against
+# --------------------------------------------------------------------------
+def test_u09_contract_verify_against_reordered_manifest_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    manifest = copy / "SHA256SUMS"
+    lines = manifest.read_bytes().splitlines()
+    manifest.write_bytes(b"\n".join(reversed(lines)) + b"\n")
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "different content: SHA256SUMS" in capsys.readouterr().err
+
+
+def test_u09_contract_verify_against_crlf_manifest_exits_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_copy(tmp_path)
+    manifest = copy / "SHA256SUMS"
+    manifest.write_bytes(manifest.read_bytes().replace(b"\n", b"\r\n"))
+    assert main(["contract", "verify", "--against", str(copy)]) == 3
+    assert "different content: SHA256SUMS" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# U09 review round 2: documented exit codes are pinned to the code
+# --------------------------------------------------------------------------
+def test_u09_documented_exit_codes_match_the_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every concrete example in docs/error-handling.md is executed here."""
+    from upstream_sync import cli as cli_module
+
+    # exit 7: an explicit first baseline without --baseline is a refused upstream (policy).
+    fake, client = _fake_client()
+    _patch_client(monkeypatch, client)
+    path = _write_config(tmp_path)
+    assert main(["scan", "--config", str(path), "--apply"]) == 7
+    capsys.readouterr()
+
+    # exit 2 inside Actions: a cloud scanner configured with local state (no shared ledger).
+    cloud = _write_config(
+        tmp_path,
+        _U01_CONFIG.replace('scan_owner = "local"', 'scan_owner = "cloud"'),
+        name="cloud.toml",
+    )
+    monkeypatch.setattr("upstream_sync.runtime.in_github_actions", lambda: True)
+    assert main(["scan", "--config", str(cloud), "--apply"]) == 2
+    capsys.readouterr()
+
+    # exit 7 outside Actions: the same cloud scan must run through the reusable workflow.
+    monkeypatch.setattr("upstream_sync.runtime.in_github_actions", lambda: False)
+    assert main(["scan", "--config", str(cloud), "--apply"]) == 7
+    assert "must run through the reusable workflow" in capsys.readouterr().err
+
+    # exit 6: a missing upstream ref is caught inside scan and reported as ref-missing.
+    missing_ref = _write_config(
+        tmp_path,
+        _U01_CONFIG.replace('ref = "default"', 'ref = "refs/heads/does-not-exist"'),
+        name="missing-ref.toml",
+    )
+    assert main(["scan", "--config", str(missing_ref), "--dry-run", "--json"]) == 6
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["upstreams"][0]["streams"][0]["blocked"][0]["reason"] == "ref-missing"
+
+    # exit 3: a contract violation keeps its code.
+    assert main(["contract", "verify", "--path", str(tmp_path / "missing")]) == 3
+    capsys.readouterr()
+
+    # exit 130: an interrupted command is reported as interrupted, never as success.
+    monkeypatch.setattr(cli_module, "cmd_validate", lambda args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert main(["validate", "--config", str(path)]) == 130
+    capsys.readouterr()
+
+
+def test_u09_workflow_state_token_preflight_exits_one() -> None:
+    """docs/error-handling.md says the preflight is a shell step exit 1, not CLI exit 5."""
+    text = (REPO_ROOT / ".github" / "workflows" / "watch.yml").read_text(encoding="utf-8")
+    marker = "State token preflight (fail closed)"
+    assert text.count(marker) == 2
+    for block in text.split(marker)[1:]:
+        assert "exit 1" in block[:2500], "the state-token preflight must fail closed with exit 1"

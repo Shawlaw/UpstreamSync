@@ -19,14 +19,14 @@ Merge commits are part of the range
     account for every upstream commit; a merge is not "double counting" its
     parents because the range is a *set* of commits, and each commit is emitted
     once.  Filtering merges is a presentation decision for ``taskgen.py``, not a
-    reason to lose them here (``DESIGN.md`` §配置: 不漏提交).  Coverage is proved
+    reason to lose them here (no commit may be missed: see ``docs/design.md``).  Coverage is proved
     in the tests against a ``git rev-list``-equivalent walk of the same graph.
 
 Range order is topological, never by date
     ``commits`` is ordered parents-before-children (``git rev-list
     --topo-order --reverse``-style), derived from the parent links the API
     returns.  Commit dates are forgeable and skew across forks, so they are
-    never used for ordering (``DESIGN.md`` §配置: 扫描顺序按拓扑/祖先关系而非日期).
+    never used for ordering (ordering is topological, not by date: see ``docs/design.md``).
 
 Fragment rule: consecutive greedy chunks
     The ordered commit list is cut into consecutive chunks of at most
@@ -60,8 +60,8 @@ Tags move differently from branches
     head is an ancestor of the old head is ``history-reset``; a diverged branch
     is ``force-push``.  A tag that moves at all is suspicious: a descendant move
     is a ``fast-forward`` (still reported), and any non-descendant move —
-    backwards or sideways — is ``tag-move`` (``DESIGN.md`` §配置: tag move 需
-    history-reset issue).  A brand new ref is ``first-baseline`` and must be
+    backwards or sideways — is ``tag-move`` (a moved tag requires a history-reset task;
+    see ``docs/design.md``).  A brand new ref is ``first-baseline`` and must be
     confirmed by the configured baseline policy; it is never treated as a
     fast-forward.
 
@@ -165,7 +165,7 @@ class HistoryResetRequiredError(HistoryError):
     """The stored baseline is not an ancestor of the new head.
 
     Callers must open a ``history-reset`` task (or BLOCK) instead of advancing
-    the cursor past history that was rewritten (``DESIGN.md`` §配置).
+    the cursor past history that was rewritten (see ``docs/design.md``).
     """
 
 
@@ -475,7 +475,8 @@ def classify_paths(paths: Iterable[str]) -> Classification:
     bump dependencies.  Categories only inform which task gets looked at first.
 
     Every input path is reported exactly once; ``unknown`` lists everything that
-    matched no rule (``DESIGN.md`` §配置: 路径初分类仅 hint，不能把未知自动忽略).
+    matched no rule (classification is a hint only; an unknown path is never silently ignored:
+    see ``docs/design.md``).
     """
     if isinstance(paths, str):
         raise ConfigError("classify_paths expects an iterable of paths, not a single string")
@@ -724,7 +725,8 @@ def plan_fragments(
 
     ``baseline_sha=None`` also yields ``[]``: a first baseline is an explicit
     configuration decision (``baseline = "head"``), and this function never
-    defaults to scanning the whole history (``DESIGN.md`` §配置: 不默认全历史).
+    defaults to scanning the whole history (a first baseline is an explicit policy, never a
+    full-history scan: see ``docs/design.md``).
 
     Raises :class:`HistoryResetRequiredError` when ``baseline_sha`` is not an
     ancestor of ``head_sha`` (rewritten or diverged history) and
@@ -1130,7 +1132,8 @@ def plan_events(
     a commit-range fragment, or an advisory was published after one of the
     fragment's commits, **both** events are kept and the overlap is recorded on
     each side via ``related_event_keys`` — overlaps are reported, never
-    deduplicated away (``DESIGN.md`` §配置: 跨类型重复允许独立事件但记录关联).
+    deduplicated away (cross-type duplicates are allowed as independent events, with the
+    association recorded on both: see ``docs/design.md``).
 
     Ordering is deterministic: commit ranges oldest → newest, then releases
     (anchor position, then release id), then advisories (GHSA id, then

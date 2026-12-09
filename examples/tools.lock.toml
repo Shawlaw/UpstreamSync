@@ -1,0 +1,46 @@
+# UpstreamSync pin lock — the machine-readable file a DOWNSTREAM project keeps in its
+# own repository (usually at `tools/tools.lock.toml`).
+#
+# This is a template, not a real pin: every value in angle brackets must be replaced with the
+# numbers printed by `python tools/pins.py --repo-sha <full-commit-sha>` in the UpstreamSync
+# checkout you intend to consume.  `python tools/pins.py --check-example examples/tools.lock.toml`
+# accepts this template; `--check tools.lock.toml` refuses it, because a placeholder is not a pin.
+#
+# Rules of the road:
+#   * pin ONE full 40-character commit SHA and use it everywhere — never `main`, a tag or `latest`;
+#   * `workflow` must reference the same commit as `tool_ref`;
+#   * keep `contract.files` byte-for-byte as generated — it is your copy of the frozen contract;
+#   * `pin.block_sha256` detects an edited block; regenerate the block instead of editing it.
+#
+# After a real release is authorized, `docs/PINS.md` shows the same block with the released
+# numbers, and the release notes carry the checksum to compare against.
+
+schema_version = "1.0.0"
+
+[upstream_sync]
+version = "<package-version>"
+tool_ref = "<40-character-lowercase-commit-sha>"
+workflow = "Shawlaw/UpstreamSync/.github/workflows/watch.yml@<40-character-lowercase-commit-sha>"
+# Optional: the commit whose reusable workflow was verified on GitHub, when that is not the
+# candidate `tool_ref` (it stays a separate field so the two facts are never conflated).
+# workflow_verified_at = "<40-character-lowercase-commit-sha>"
+
+[upstream_sync.contract]
+tree_sha = "<40-character-lowercase-git-tree-sha-of-contracts/issue-task/v1>"
+
+[upstream_sync.contract.files]
+"INTEGRATION.md" = "<64-character-lowercase-sha256>"
+"PROTOCOL.md" = "<64-character-lowercase-sha256>"
+"REFERENCES.md" = "<64-character-lowercase-sha256>"
+"fixtures/state.valid.json" = "<64-character-lowercase-sha256>"
+"fixtures/task.invalid.json" = "<64-character-lowercase-sha256>"
+"fixtures/task.valid.json" = "<64-character-lowercase-sha256>"
+"fixtures/verdict.invalid.json" = "<64-character-lowercase-sha256>"
+"fixtures/verdict.valid.json" = "<64-character-lowercase-sha256>"
+"state.schema.json" = "<64-character-lowercase-sha256>"
+"task.schema.json" = "<64-character-lowercase-sha256>"
+"verdict.schema.json" = "<64-character-lowercase-sha256>"
+"verify_contract.py" = "<64-character-lowercase-sha256>"
+
+[upstream_sync.pin]
+block_sha256 = "<64-character-lowercase-sha256-of-the-block-without-this-line>"

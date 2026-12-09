@@ -64,7 +64,7 @@ A *mutating* scan still writes leases; an idle one writes nothing
     double-run.
 
 A takeover needs a liveness answer, not just a clock
-    An expired lease *may* be reclaimed, but ``PROTOCOL.md`` §Claim requires checking whether the
+    An expired lease *may* be reclaimed, but ``PROTOCOL.md`` §Claim 与证据 requires checking whether the
     owner is actually gone.  ``lease_reclaimer`` is that check: a callable that receives the
     :class:`~upstream_sync.ledger.records.WriterLease` and answers "is this owner still alive?".
     Configure it (a runner that knows its own run ids can answer it) and the ledger both
@@ -1341,7 +1341,7 @@ class RemoteLedger(Ledger):
             existing = None if entry is None else self._lease_from_entry(scope, entry)
             moment = self.now()
             decision = decide_lease(existing, scope=scope, owner=owner, now=moment)
-            # PROTOCOL.md §Claim: a takeover has to check liveness, not only a clock.  The check
+            # PROTOCOL.md §Claim 与证据: a takeover has to check liveness, not only a clock.  The check
             # also runs for a lease with the *same* owner string: a workflow re-run naturally
             # reuses its run id, and a dead owner must be reclaimed immediately rather than
             # after the TTL.  Same owner + alive is still a conflict (two live writers).
