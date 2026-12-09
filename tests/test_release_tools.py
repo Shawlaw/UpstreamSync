@@ -3,8 +3,8 @@
 These are deliberately unit-level: they exercise the SBOM generator, the clean-tree rule, the
 pin block and the lock validator without building a wheel or touching the network (the
 fresh-install proof itself is ``tools/release.py verify``, run by the DoD and by CI's release
-job).  The ``contract verify --against`` command surface is covered in ``tests/test_cli.py``,
-next to every other CLI contract.
+job).  The ``contract verify --against`` cases appear both here (next to the release tooling that
+depends on compatibility) and in ``tests/test_cli.py`` (next to every other CLI contract).
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -392,8 +393,55 @@ def test_pins_check_cli_rejects_the_template() -> None:
 
 
 # --------------------------------------------------------------------------
-# small helpers used by `verify`
+# contract verify --against (the compatibility surface the release tooling relies on)
 # --------------------------------------------------------------------------
+def _vendored_contract(tmp_path: Path) -> Path:
+    copy = tmp_path / "vendored" / "v1"
+    shutil.copytree(CONTRACT, copy)
+    return copy
+
+
+def _cli(args: list[str]) -> int:
+    from upstream_sync.cli import main
+
+    return main(args)
+
+
+def test_contract_verify_against_identical_copy_is_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _cli(["contract", "verify", "--against", str(_vendored_contract(tmp_path))]) == 0
+    assert "against OK" in capsys.readouterr().out
+
+
+def test_contract_verify_against_changed_byte_is_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_contract(tmp_path)
+    protocol = copy / "PROTOCOL.md"
+    protocol.write_bytes(protocol.read_bytes() + b"\n")
+    assert _cli(["contract", "verify", "--against", str(copy)]) == 3
+    assert "PROTOCOL.md" in capsys.readouterr().err
+
+
+def test_contract_verify_against_missing_file_is_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_contract(tmp_path)
+    (copy / "PROTOCOL.md").unlink()
+    assert _cli(["contract", "verify", "--against", str(copy)]) == 3
+    assert "PROTOCOL.md" in capsys.readouterr().err
+
+
+def test_contract_verify_against_extra_file_is_three(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copy = _vendored_contract(tmp_path)
+    (copy / "UNEXPECTED.txt").write_text("planted\n", encoding="utf-8")
+    assert _cli(["contract", "verify", "--against", str(copy)]) == 3
+    assert "UNEXPECTED.txt" in capsys.readouterr().err
+
+
 def test_parse_sums_rejects_a_malformed_manifest(tmp_path: Path) -> None:
     manifest = tmp_path / "SHA256SUMS"
     manifest.write_text("not-a-digest  file.txt\n", encoding="utf-8")
