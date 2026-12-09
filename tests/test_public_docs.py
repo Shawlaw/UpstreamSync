@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import re
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import pytest
@@ -197,12 +197,51 @@ def _guess_wide_encoding(data: bytes) -> str | None:
     return None
 
 
-def decode_text(data: bytes) -> str | None:
-    """Decode a tracked file as text, or return ``None`` for binary content.
+WIDE_ENCODINGS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
 
-    UTF-16/32 bodies are decoded whether or not they carry a BOM: a file cannot evade the marker
-    scan by being saved in another encoding.  BOM-less wide encodings are recognised by their
-    NUL-byte pattern (ASCII text in those encodings is mostly NULs at fixed positions).
+
+def _plausible_text(text: str) -> bool:
+    """True for a decoding that looks like real line-oriented text, not decoded binary.
+
+    Used to choose between competing wide-encoding candidates and to gate the CJK rule on raw
+    bytes.  A newline is required so a run of random bytes cannot be mistaken for a document; the
+    printable ratio keeps control-character noise out, and the ASCII-or-CJK ratio keeps a text
+    made mostly of codepoints that are neither (decoded binary) out.
+    """
+    if not text or "\x00" in text or "\n" not in text:
+        return False
+    total = len(text)
+    printable = sum(1 for char in text if char.isprintable() or char in "\r\n\t")
+    if printable / total < 0.95:
+        return False
+    ascii_ratio = sum(1 for char in text if ord(char) < 128) / total
+    cjk_ratio = (
+        sum(
+            1
+            for char in text
+            if "\u3400" <= char <= "\u4dbf" or "\u4e00" <= char <= "\u9fff" or "\uff00" <= char <= "\uffef"
+        )
+        / total
+    )
+    return ascii_ratio >= 0.5 or cjk_ratio >= 0.5
+
+
+def _wide_decodings(data: bytes) -> Iterator[tuple[str, str]]:
+    for encoding in WIDE_ENCODINGS:
+        try:
+            yield encoding, data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+
+
+def decode_text(data: bytes) -> str | None:
+    """Decode a file when a text encoding can be established; ``None`` means "not recognizable text".
+
+    UTF-16/32 bodies are decoded whether or not they carry a BOM (a BOM-less wide encoding is
+    recognised by its NUL pattern, or by a clean decode that looks like line-oriented text or
+    contains a marker).  Returning ``None`` never skips a file: :func:`scan_file` then scans the
+    **raw bytes** in ASCII and all four wide encodings for markers and labels, so an undecodable
+    or oddly-encoded body can still fail the guard.
     """
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig", errors="replace")
@@ -222,15 +261,35 @@ def decode_text(data: bytes) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
-    if data.count(b"\x00") > max(1, len(data) // 8):
-        for encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
-            try:
-                decoded = data.decode(encoding)
-            except UnicodeDecodeError:
-                continue
-            if "\x00" not in decoded:
-                return decoded
+    for _, decoded in _wide_decodings(data):
+        if "\x00" in decoded:
+            continue
+        if scan_hard_markers(decoded) or scan_labels(decoded) or _plausible_text(decoded):
+            return decoded
     return None
+
+
+def scan_undecodable(data: bytes, label: str) -> list[str]:
+    """Raw-byte fallback for a file whose text encoding could not be established.
+
+    Every marker and label is searched in ASCII and in all four wide encodings, so the scan can
+    never be silenced by choosing an exotic encoding.  The CJK rule runs only on a decoding that
+    :func:`_plausible_text` accepts, which keeps small binaries from producing false CJK hits.
+    """
+    violations: list[str] = []
+    for encoding in ("ascii", *WIDE_ENCODINGS):
+        text = data.decode(encoding, errors="replace")
+        for _, marker in scan_hard_markers(text):
+            violations.append(f"{label}: raw {encoding}: forbidden marker {marker!r}")
+        if is_public_facing(label):
+            for _, found in scan_labels(text):
+                violations.append(f"{label}: raw {encoding}: forbidden internal label {found!r}")
+    for encoding, decoded in _wide_decodings(data):
+        if not _plausible_text(decoded):
+            continue
+        for _, run in scan_cjk(decoded):
+            violations.append(f"{label}: raw {encoding}: CJK text outside a PROTOCOL.md citation: {run!r}")
+    return list(dict.fromkeys(violations))
 
 
 # --------------------------------------------------------------------------
@@ -429,7 +488,8 @@ def scan_file(path: Path, *, root: Path | None = None, tracked: set[str] | None 
         return violations + [f"{label}: unreadable ({exc})"]
     text = decode_text(data)
     if text is None:
-        return violations  # binary content cannot carry a textual marker
+        # Never skip a file: scan the raw bytes in every supported encoding instead.
+        return violations + scan_undecodable(data, label)
 
     for line_number, marker in scan_hard_markers(text):
         line = text.splitlines()[line_number - 1]
@@ -567,6 +627,49 @@ def test_bomless_wide_encoding_is_decoded_and_scanned(tmp_path: Path, encoding: 
     planted.write_bytes("harmless\nplanted codex marker\n".encode(encoding))
     violations = scan_file(planted, root=tmp_path)
     assert any("codex" in violation for violation in violations), (encoding, violations)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_low_nul_ratio_wide_body_cannot_hide_a_marker(tmp_path: Path, encoding: str) -> None:
+    """Reproduces the evasion: mostly CJK UTF-16 text leaves too few NULs for the pattern heuristic."""
+    body = "\u666e\u901a\u6587\u672c" * 100 + "\ncodex\n"
+    planted = tmp_path / "docs" / f"low-nul-{encoding}.md"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_bytes(body.encode(encoding))
+    violations = scan_file(planted, root=tmp_path)
+    assert any("codex" in violation for violation in violations), (encoding, violations)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_low_nul_ratio_wide_body_cannot_hide_cjk(tmp_path: Path, encoding: str) -> None:
+    body = "\u666e\u901a\u6587\u672c" * 100 + "\n内部样例文本，仅用于规则测试\n"
+    planted = tmp_path / "docs" / f"low-nul-cjk-{encoding}.md"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_bytes(body.encode(encoding))
+    violations = scan_file(planted, root=tmp_path)
+    assert any("CJK text" in violation for violation in violations), (encoding, violations)
+
+
+def test_harmless_sparse_nul_and_small_binaries_stay_clean(tmp_path: Path) -> None:
+    """The never-skip rule must not turn incidental NULs or small binaries into findings."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    bodies: list[bytes] = []
+    for index in range(130):
+        data = (f"harmless line {index} " + "x" * index).encode("ascii")
+        position = len(data) // 2
+        bodies.append(data[:position] + b"\x00" + data[position:])
+    fixed_binaries = [bytes(range(256)), b"\x89PNG\r\n\x1a\n" + bytes(range(64))]
+    for binary in fixed_binaries:
+        for index in range(65):
+            bodies.append(binary + bytes(((index * 37 + offset * 11) % 256) for offset in range(24)))
+    assert len(bodies) == 260
+
+    for index, body in enumerate(bodies):
+        planted = docs / f"harmless-{index}.dat"
+        planted.write_bytes(body)
+        violations = scan_file(planted, root=tmp_path)
+        assert violations == [], (index, violations)
 
 
 def test_line_exemptions_are_narrow(tmp_path: Path) -> None:
