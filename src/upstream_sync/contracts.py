@@ -14,6 +14,11 @@ Design notes
 * Verification never trusts a locally modified file: ``SHA256SUMS`` pins every
   file listed in it, and verification fails if the directory contains files the
   manifest does not list (that is how a hand edit gets caught).
+* The one exception is *installer artefacts*: ``pip`` byte-compiles the embedded
+  copy when the wheel is installed, so a ``__pycache__`` directory of ``.pyc``
+  files can appear inside the contract directory that was never in git.  Those
+  are ignored (see :func:`_is_installer_artifact`); every other unlisted file is
+  still an error, so the "unlisted file" rule keeps its force.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ import json
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
@@ -171,10 +176,39 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+#: Directory name an installer (``pip``, ``compileall``) uses for bytecode caches.
+BYTECODE_CACHE_DIR = "__pycache__"
+#: Byte-compiled file suffixes an installer may leave behind.
+BYTECODE_SUFFIXES = (".pyc", ".pyo")
+
+
+def _is_installer_artifact(relative: PurePosixPath) -> bool:
+    """Whether ``relative`` is an installer artefact rather than contract content.
+
+    The exemption is deliberately narrow and covers only what a byte-compiling
+    installer writes:
+
+    * the file sits **inside** a directory named ``__pycache__`` (a path component
+      other than the file name itself), or
+    * the file's suffix is ``.pyc`` or ``.pyo``.
+
+    A regular *file* literally named ``__pycache__`` is therefore still an
+    unexpected file, and any other extra file — including one named like a
+    contract file — is rejected exactly as before.
+    """
+    if relative.suffix in BYTECODE_SUFFIXES:
+        return True
+    return BYTECODE_CACHE_DIR in relative.parts[:-1]
+
+
 def _iter_manifest_files(root: Path) -> Iterable[str]:
     for path in sorted(root.rglob("*")):
-        if path.is_file():
-            yield path.relative_to(root).as_posix()
+        if not path.is_file():
+            continue
+        relative = PurePosixPath(path.relative_to(root).as_posix())
+        if _is_installer_artifact(relative):
+            continue
+        yield relative.as_posix()
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,45 @@ jobs:
           python -m pip install --disable-pip-version-check -e . --no-deps
           python -m upstream_sync contract verify
 
+  installed-wheel:
+    name: installed wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+      - name: Build the wheel
+        run: |
+          python -m pip install --disable-pip-version-check build
+          python -m build --wheel
+      # pip (unlike the editable/uv installs the other jobs use) byte-compiles every
+      # module it installs, including the embedded contract's verify_contract.py.
+      - name: Install the wheel with pip
+        run: python -m pip install --disable-pip-version-check dist/*.whl
+      - name: The installer really byte-compiled the embedded contract
+        run: |
+          python - <<'PY'
+          import pathlib
+          import sysconfig
+          import upstream_sync
+
+          root = pathlib.Path(sysconfig.get_paths()["purelib"]) / "upstream_sync"
+          embedded = root / "_contracts" / "issue-task" / "v1"
+          caches = sorted(embedded.rglob("__pycache__/*.pyc"))
+          assert embedded.is_dir(), f"the wheel does not embed the contract at {embedded}"
+          assert caches, f"pip did not byte-compile the embedded contract under {embedded}"
+          print("installed package:", root)
+          print("byte-compiled installer artefacts:", *(str(path) for path in caches), sep="\n  ")
+          PY
+      # Run from outside the checkout: the verified copy must be the installed one.
+      - name: Contract verify on the installed copy
+        working-directory: ${{ runner.temp }}
+        run: upstream-sync contract verify
+      - name: CLI entry point works
+        working-directory: ${{ runner.temp }}
+        run: upstream-sync --help
+
   test:
     name: test (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
