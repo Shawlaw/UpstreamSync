@@ -141,3 +141,16 @@ jobs:
                   sys.exit(f'hash mismatch: {name}')
           print('contract bundle hashes match')
           PY
+
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+      - name: Build the sdist, wheel and SBOM from the committed tree
+        run: python tools/release.py build --out dist
+      - name: Fresh-install proof (pip install, contract, --help, SBOM)
+        run: python tools/release.py verify --dir dist
