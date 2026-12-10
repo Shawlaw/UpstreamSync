@@ -94,15 +94,18 @@ The tool needs three capabilities, and they should not be one all-powerful token
 
 1. **read** upstream repositories and the target's issues;
 2. **write issues** in the target repository;
-3. **write the ledger**, which for remote state means pushing commits to the dedicated
-   `upstream-state` ref.
+3. **read** the ledger (for remote state: the `upstream-state` document) and, for a remote
+   `export`, the target's issues; **write the ledger**, which for remote state means pushing
+   commits to the dedicated `upstream-state` ref.
 
 The reusable workflow requests only `contents: read` at workflow level and adds `issues: write`
 only in the separate apply job, so the read/install steps never hold an issue-writing token. A
 GitHub Actions job token cannot be scoped to one step, so `contents: write` is never granted at job
 level; instead the caller supplies a dedicated fine-grained token as `state_token`, which is handed
 only to the preflight and scan steps and is used only by the ledger client. The remote state ref
-should be writable only by that trusted control layer.
+should be writable only by that trusted control layer. The read-only projections — `status`,
+`export`, `reconcile` and the consumer — need capability 1 only: they never require or read
+`state_token`, and a remote `export` is pinned to `GET` requests by the test suite.
 
 If the permissions cannot be isolated this way, **disable automatic apply** rather than broadening
 the job token. The workflow enforces this: `mode: apply` with remote state and no `state_token`
@@ -126,10 +129,12 @@ The boundary is enforced before any write, not after:
 * the remote state document stores public metadata only — cursors, intent bookkeeping and
   disposition records, with task payloads reduced to digests — and the write is refused if a
   forbidden key, a token-shaped value, an over-long string or a non-allowlisted URL appears.
+  A remote `export` recovers a payload from the allowlisted target's own issue and never copies
+  it back into the document;
 
-A local consumer adds its own boundary: `status`/`export`/`reconcile` read only the local ledger or
-the configured target and write no issue, artifact or public state (see
-[`local-consumer.md`](local-consumer.md)).
+A local consumer adds its own boundary: `status`/`export`/`reconcile` read only the configured
+ledger (the local SQLite file or the target's `upstream-state` ref) and the target, and write no
+issue, artifact or public state (see [`local-consumer.md`](local-consumer.md)).
 
 ## The issue is not an authorization token
 

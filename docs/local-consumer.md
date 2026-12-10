@@ -16,7 +16,7 @@ model/execution step is explicitly **out of scope** for this tool.
 | command | purpose | writes | exit codes |
 |---|---|---|---|
 | `upstream-sync status --config PATH [--json] [--state PATH]` | project the recorded state (cursors, intents, records, blocks, revision) | nothing | `0`; `2` bad config/usage; `4`/`5` network/auth while reading the remote state ref (`state_mode = "remote"`); `6` unreadable/corrupt ledger |
-| `upstream-sync export --config PATH --format jsonl\|json [--state PATH]` | emit the recorded contract tasks for a consumer | nothing | `0`; `2` bad config/format; `3` a recorded payload fails the contract; `4`/`5` network/auth while reading the remote state ref; `6` a recorded payload is unavailable (remote state) or the ledger is unreadable/corrupt |
+| `upstream-sync export --config PATH --format jsonl\|json [--state PATH]` | emit the recorded contract tasks for a consumer | nothing | `0` (skip categories are reported on stderr/`skipped`); `2` bad config/format; `3` a recorded issue/payload/envelope/identity/digest fails a contract check; `4`/`5` network/auth while reading the remote state ref or the target's issues; `6` a recorded issue is missing, the ledger changed under the export, or the ledger is unreadable/corrupt |
 | `upstream-sync reconcile --config PATH [--json] [--state PATH]` | compare the target repository's issues with the ledger, report drift | nothing | `0` no drift; `2` bad config/usage; `4`/`5` network/auth; `6` drift found, or an unreadable/corrupt ledger |
 
 Exit codes are the `upstream_sync.errors` taxonomy: `0` ok, `2` usage/config, `3` contract,
@@ -27,22 +27,25 @@ Credentials, per command:
 | command | what it needs |
 |---|---|
 | `status`, `export` (`state_mode = "local"`) | nothing — they read the local SQLite ledger |
-| `status`, `export` (`state_mode = "remote"`) | read access to the target (the state ref is fetched) |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`) |
 | `reconcile` | **read** access to the target's issues (all states, paginated) |
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 
-A local consumer therefore needs no token for `status`/`export`, but the drift gate and the
-scanner do: a private target needs read credentials for `reconcile`.
+A local consumer therefore needs no token for `status`/`export` in `state_mode = "local"`, but the
+drift gate, the scanner and every remote-state command do. No read-only command ever needs (or
+reads) the dedicated `UPSTREAM_SYNC_STATE_TOKEN`: that token only authorizes the
+`upstream-state` **writes** of a scan.
 
 All three:
 
-* open the local ledger with `read_only=True` and treat a missing file as **"no state yet"**
-  (exit `0`, nothing created) — they never create a ledger, a cursor, an issue or a lock;
-* make no GitHub write at all; `reconcile` only performs `GET`s (one fully paginated
-  `GET /repos/<target>/issues?state=all`);
+* open the configured ledger with `read_only=True` and treat a missing local file as **"no state
+  yet"** (exit `0`, nothing created) — they never create a ledger, a cursor, an issue or a lock;
+  a remote ledger is read through `GET` requests only;
+* make no GitHub write at all; `reconcile` and a remote `export` only perform `GET`s (one fully
+  paginated `GET /repos/<target>/issues?state=all`, plus the `upstream-state` read);
 * print machine-readable JSON with `--json` (or `--format json`) and a short human summary
   otherwise. Human output goes to stdout; diagnostics and export skip notices go to stderr, so
-  `export --format jsonl` stays pipeable;
+  `export --format jsonl` stays pipeable. A failed export prints **no task at all**;
 * accept `--state PATH` to read a local ledger outside `<config dir>/.upstream-sync/`. In
   `state_mode = "remote"` that option is a usage error (`2`): the state ref has one location.
 
@@ -171,26 +174,66 @@ What "recorded" means here — deliberately narrow:
 1. a **disposition record** exists for the task id (the scan wrote it after the issue was
    created and verified), **and**
 2. the intent it belongs to is still `verified`, **and**
-3. the payload stored in the ledger still hashes to the digest the intent recorded.
+3. the payload still hashes to the digest the intent recorded — for a local ledger the payload
+   is the stored one; for a remote ledger it is recovered from the recorded issue and the whole
+   chain below must pass.
 
 Only then is the payload re-validated against
 `contracts/issue-task/v1/task.schema.json` and re-identified with
 `contracts.verify_task_identity` (the id is recomputed from the payload, never trusted from the
 store), and emitted. A payload that fails either check is an error (exit `3`), never a silent
-skip.
+skip. Everything is fetched and verified **into memory first**: a failure prints no task on
+stdout, so a downstream never sees a partial stream it could mistake for a complete success.
 
-Two (well, three) recorded tasks are reported in `skipped` instead of exported:
+Four recorded tasks are reported in `skipped` instead of exported (exit code unchanged, and
+reported on stderr / in the JSON `skipped` list — never silently):
 
 | skip reason | meaning |
 |---|---|
 | `maintainer-source` | a manually filed task: its identity needs a trusted key this milestone does not have. The limitation is documented, not hidden. |
 | `foreign-repository` | the payload targets another repository than `config.repository`; handing it to this consumer would cross a repository boundary. |
 | `intent-not-verified` | the record's intent is no longer `verified` (for example a `content-changed` block). Handing it off would bypass the block. |
+| `issue-closed` | the recorded issue is closed. A closed task is not re-executed (the issue writer never closes issues itself, so a human closed it). |
 
-`export` needs a **local** ledger: the remote `upstream-state` document stores payload
-*digests* only (public metadata), so a recorded intent carries no payload there. In
-`state_mode = "remote"` export fails closed with exit `6` instead of emitting tasks it cannot
-re-verify.
+### `export` from `state_mode = "remote"`
+
+The remote `upstream-state` document stores public metadata only — per intent: `task_id`,
+`event_id`, `payload_digest`, `state`, `created_at`, `issue_number`, `issue_url`, `verified_at`
+and `body_digest` (`digest_text` of the issue body the trusted scanner verified). **No payload is
+copied into the remote document.** `export` recovers each payload from the target repository
+issue the trusted record points at and proves the following chain, in order; any failure is
+fatal for the export (never a skipped line):
+
+1. the record's intent exists, is `verified` and carries `verified_at` and `body_digest`;
+2. the issue number the record points at exists in a **complete** issue walk of the target (all
+   states, every page, pull requests excluded) — a **missing issue is an error**, not a skip;
+3. the issue's URL names `config.repository` exactly (API-canonical);
+4. `digest_text(issue.body)` equals the recorded `body_digest` — this detects every edit and
+   tamper of the body, inside or outside the envelope;
+5. the body parses with `taskgen.parse_issue_body` (one envelope, 64 KiB limit, duplicate keys
+   rejected);
+6. the source/repository filters of the local path apply (`maintainer-source` and
+   `foreign-repository` skip, an unknown source is an error);
+7. `payload_digest(payload)` equals the recorded `payload_digest`;
+8. `contracts.validate(payload, "task")`, `contracts.verify_task_identity(payload)` and
+   `payload["task_id"] == record.task_id` hold.
+
+Failure classes: exit `6` (`StateError`) for a missing/moved issue, an issue of another
+repository, or a ledger that changed under the export; exit `3` (`ContractError`) for an
+envelope, schema, identity or digest mismatch. Error details name the task id and the failed
+check and never echo an issue body.
+
+A record whose issue is closed is the `issue-closed` skip; a second issue that happens to carry
+the same task id, or a forged envelope nobody recorded, is **ignored** by `export` (reporting it
+is `reconcile`'s job). The remote document is one snapshot: if its `revision` moves while the
+export reads (`list_records`/intents, the issue walk, then the revision again), the export
+restarts and proves everything against the new revision — at most three attempts, then a
+retryable exit `6` ("the ledger changed during export; run again"). Two revisions are never
+mixed.
+
+A remote export needs only **read** access (`GITHUB_TOKEN`): the target's state ref and its
+issues. It never requires, and never reads, `UPSTREAM_SYNC_STATE_TOKEN`; a recording transport
+in the test suite pins the request methods to `GET`.
 
 ## `reconcile` shape
 
@@ -301,17 +344,26 @@ network.
 ## Claim authorization: `execution_owner` only
 
 `scan_owner` and `execution_owner` are independent roles. The example consumer claims a task
-only when `execution_owner = "local"`; it never consults `scan_owner`, so a **cloud scanner +
-local executor** configuration claims exactly like a fully local one.
+only when `execution_owner = "local"`, evaluated **at claim time from the configuration the
+consumer loads itself**; it never consults `scan_owner`, and it never infers an authorization
+from a successful `export`. A cloud scanner with a local executor therefore claims exactly like
+a fully local one, and a queue that an operator switches to `cloud`/`disabled` between the export
+and the claim is refused.
 
 | configured `execution_owner` | `consumer.py` claim | exit code |
 |---|---|---|
-| `local` | allowed (with `state_mode = "local"`) | `0` |
+| `local` | allowed (with a local **or** remote ledger) | `0` |
 | `cloud` | refused: the cloud executor owns the queue | `7` |
 | `disabled` | refused: `disabled` is not an authorization to auto-execute | `7` |
 
-`state_mode = "local"` is still required: the example verifies every payload against the local
-SQLite ledger. `scan_owner = "cloud"` changes nothing here (the scanner role is independent);
+`state_mode` is not an authorization either: it only selects where the trusted ledger lives.
+The consumer opens that ledger read-only and verifies each task the same way in both modes (a
+`verified` intent, a recorded disposition, the recorded payload digest, the recorded stream and
+the issue number). With `state_mode = "remote"` that ledger is the `upstream-state` document,
+read with ordinary `GET` requests and an ordinary read token; the dedicated
+`UPSTREAM_SYNC_STATE_TOKEN` is never consulted by the consumer.
+
+`scan_owner = "cloud"` changes nothing here (the scanner role is independent);
 `scan_owner = "disabled"` does not revoke an execution authorization either.
 
 The old documented local deployment (`scan_owner = "local"` with
@@ -320,13 +372,24 @@ The old documented local deployment (`scan_owner = "local"` with
 nothing is authorized to execute until an operator says so — not because a scanner role could
 stand in for it.
 
-**Known limit (stated, not hidden).** With a cloud scanner the durable state is the remote
-`upstream-state` document, which stores payload *digests* only. `export` from remote state
-fails closed (exit `6`) and the example consumer refuses `state_mode = "remote"` (exit `7`).
-A real local executor consumes the queue from the repository's issues, whose envelope carries
-the task payload, so "cloud scanner + local executor" is a valid configuration; making *this
-example* verify an export from remote state (a digest-checked export through the target's
-issues) is a separate follow-up, not a reason to weaken the payload check.
+### The four supported topologies
+
+| scanner | state | executor | expected |
+|---|---|---|---|
+| local | local SQLite | local | `scan --apply`, `export` and the consumer all run here |
+| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer verifies against the same document and claims |
+| cloud | remote `upstream-state` | cloud | `export` succeeds for cloud-side tooling; the **local** consumer refuses with exit `7` |
+| cloud | remote `upstream-state` | disabled | `export` succeeds (a read-only projection); the local consumer refuses with exit `7` |
+
+Every topology is exercised end to end with the real CLI and a real consumer subprocess against
+an in-memory transport (no network); see `tests/test_export_remote.py` and
+`tests/test_local_consumer.py`.
+
+**Scope of the queue, stated plainly.** This version supports **one authoritative local
+Dispatcher with its shared claim store** (one claim store per repository, one row per task id,
+one OS lock at a time). It does **not** provide a cross-machine distributed lease: moving the
+claim store to another machine is an executor migration, and two stores for one repository would
+each hold a valid claim for the same task.
 
 ## Claiming, leases and the single-owner rule
 
@@ -359,13 +422,17 @@ with the executor, or the old claims must be released first.
 ## Security boundaries
 
 * **Private data stays private.** These commands write no issue, no artifact and no public
-  state. `reconcile` reads `config.repository` only; `status`/`export` read the local ledger
-  only. Nothing here can publish private upstream data, and there is no code path that writes
-  to a public repository.
+  state. `reconcile`, and `export` with remote state, read `config.repository` only;
+  `status`/`export` read the configured ledger only (the local SQLite file or the
+  `upstream-state` document). Nothing here can publish private upstream data, and there is no
+  code path that writes to a public repository.
 * **The consumer verifies; it does not trust the pipe.** A JSONL line is only a hint. The
-  example checks the contract schema, recomputes the task identity, compares the payload
-  digest against the *trusted local ledger*, and refuses a task whose target repository or
-  upstream is not in the configuration. An edited export file cannot smuggle a task in.
+  example checks the contract schema, recomputes the task identity, compares the payload digest
+  against the *trusted ledger it loads itself* (local SQLite or the remote `upstream-state`
+  document) and refuses a task whose target repository or upstream is not in the configuration.
+  An edited export file cannot smuggle a task in. A remote export's recovery chain (body digest,
+  issue association, payload digest, identity) is the ledger authority for that mode and is
+  documented above; the consumer still re-reads the same document at claim time.
 * **Issue bodies are hostile data.** Reconcile parses only the machine envelope with the
   authoritative parser and never treats prose, labels, authors or links as instructions,
   permissions or a target. If you extend a consumer to fetch issue bodies from GitHub, verify

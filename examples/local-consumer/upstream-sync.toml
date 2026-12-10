@@ -12,11 +12,12 @@
 #
 # `scan_owner` and `execution_owner` are independent roles: `scan_owner` decides who scans the
 # upstreams, `execution_owner` decides who may claim the task queue. Both are `"local"` here
-# because this one machine does both. A cloud scanner with a local executor is supported (set
-# `scan_owner = "cloud"` and keep `state_mode = "remote"` for the workflow; the example
-# consumer then refuses, because it can only verify payloads against a local ledger).
+# because this one machine does both. A cloud scanner with a local executor is supported: set
+# `scan_owner = "cloud"` and `state_mode = "remote"`; the consumer then reads and verifies the
+# remote `upstream-state` document (read-only GET requests) and still claims only because
+# `execution_owner = "local"`.
 # The consumer enforces the executor side itself: one claim store per repository, one row per
-# task id, one OS lock at a time.
+# task id, one OS lock at a time (one authoritative local Dispatcher; no cross-machine lease).
 
 schema_version = "1.0.0"
 

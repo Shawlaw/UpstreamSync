@@ -48,11 +48,12 @@ The commands need credentials as follows:
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 | `reconcile` | **read** access to the target's issues (it compares them with the ledger) |
 | `status`, `export` (local state) | none — they read the local ledger only |
-| `status`, `export` (`state_mode = "remote"`) | read access to the target (the state ref is fetched) |
-| `consumer.py` | none — it reads the trusted ledger and writes only local files |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the state ref and, for `export`, its issues |
+| `consumer.py` | none for local state; **read** access to the target's `upstream-state` ref for remote state |
 
-A local consumer therefore needs no token for `export`/`status`, but the drift gate
-(`reconcile`) and the scanner do: a private target needs read credentials for `reconcile`.
+A local consumer therefore needs no token for `export`/`status` in `state_mode = "local"`, but
+the drift gate, the scanner and every remote-state command do. No read-only command ever needs
+the dedicated `UPSTREAM_SYNC_STATE_TOKEN`: that token only authorizes a scan's state-ref writes.
 
 ## 2. Configure a private repository
 
@@ -73,14 +74,17 @@ state_mode      = "local"                     # SQLite ledger next to the config
 
 `scan_owner` and `execution_owner` are **independent roles**: `scan_owner` decides who scans
 the upstreams, `execution_owner` decides who may claim the queue. This machine does both, so
-both are `"local"`. A cloud scanner with a local executor is supported (set
-`scan_owner = "cloud"` and let the reusable workflow scan); `execution_owner = "local"` is what
-authorizes `consumer.py` to claim, and `"disabled"` (the `init` default) authorizes nothing to
-execute. The consumer enforces the executor single-owner rule that matters for correctness
-itself: **one claim store per repository, one row per task id, one OS lock at a time** (see
-§6).
+both are `"local"`. A cloud scanner with a local executor is supported: set
+`scan_owner = "cloud"`, let the reusable workflow scan, and use `state_mode = "remote"` — the
+consumer then reads and verifies the remote `upstream-state` document (read-only `GET`s); it
+claims only with `execution_owner = "local"`. `"disabled"` (the `init` default) authorizes
+nothing to execute. The consumer enforces the executor single-owner rule that matters for
+correctness itself: **one claim store per repository, one row per task id, one OS lock at a
+time** (see §6). There is no cross-machine distributed lease in this version: one authoritative
+local Dispatcher with its shared claim store.
 
-State lives in `<config dir>/.upstream-sync/ledger.sqlite` (plus `-wal`/`-shm` sidecars).
+State lives in `<config dir>/.upstream-sync/ledger.sqlite` (plus `-wal`/`-shm` sidecars) for
+`state_mode = "local"`, or on the target's `upstream-state` ref for `state_mode = "remote"`.
 The consumer's claim store defaults to `<config dir>/.local-consumer/claims.sqlite`; the
 hand-off artefacts go to `<config dir>/handoff/`. Back both up before a migration.
 
@@ -174,7 +178,10 @@ upstream-sync.exe status --config C:\work\upstream-sync.toml                    
 
 `export` writes only tasks whose issue is recorded and still verified, one canonical contract
 task per line, in ledger order. A payload that no longer validates is an error (exit `3`), not a
-silent skip. Maintainer tasks and foreign-repository tasks are reported on stderr and never
+silent skip; a recorded task that cannot be proven makes the command exit non-zero and print no
+task at all. With `state_mode = "remote"` the payload is recovered from the issue the verified
+record points at and the body digest, payload digest, identity and ledger revision are re-proven.
+Maintainer tasks, foreign-repository tasks and closed issues are reported on stderr and never
 exported (see `docs/local-consumer.md`).
 
 ### 4b. Verify, claim and hand off
@@ -194,19 +201,23 @@ For each task the consumer:
    id (`contracts.verify_task_identity`);
 2. checks `payload["repository"] == config.repository` and that
    `payload["upstream"]["repository"]` is an allow-listed upstream;
-3. verifies the task against the **trusted local ledger** (a verified intent, a recorded
-   disposition, the recorded payload digest, the recorded upstream/ref and the issue number);
+3. verifies the task against the **trusted ledger** (a verified intent, a recorded disposition,
+   the recorded payload digest, the recorded upstream/ref and the issue number) — the local
+   SQLite file or, with `state_mode = "remote"`, the `upstream-state` document read with
+   ordinary `GET` requests;
 4. claims it: one SQLite row per task id, `BEGIN IMMEDIATE` plus an exclusive OS lock, a lease
    bounded by the ledger's `0 < seconds <= 86400` rule, a monotone revision;
 5. writes the two hand-off artefacts and **stops**.
 
-Claiming is authorized by `execution_owner` **only**: `execution_owner = "local"` allows it,
-`"cloud"` means the cloud executor owns the queue (exit `7`), and `"disabled"` is not an
-authorization to auto-execute (exit `7`). `scan_owner` is never consulted for claiming, so a
-cloud scanner with a local executor claims normally. The consumer also requires
-`state_mode = "local"`, because it verifies each payload against the local ledger; from remote
-state it refuses (exit `7`) — see the known limit in
-[`../../docs/local-consumer.md`](../../docs/local-consumer.md#claim-authorization-execution_owner-only).
+Claiming is authorized by `execution_owner` **only**, evaluated at claim time from the
+configuration this process loads itself: `execution_owner = "local"` allows it, `"cloud"` means
+the cloud executor owns the queue (exit `7`), and `"disabled"` is not an authorization to
+auto-execute (exit `7`). `scan_owner` is never consulted for claiming, so a cloud scanner with a
+local executor claims normally. A successful `export` is never an authorization: switching
+`execution_owner` between the export and the claim refuses the claim. `state_mode` selects where
+the ledger lives (local SQLite or the remote document) and is verified in both modes; it is not
+an authorization either. See the four supported topologies in
+[`../../docs/local-consumer.md`](../../docs/local-consumer.md#the-four-supported-topologies).
 
 ```text
 C:\work\handoff\task-<64 hex>.task.json    # the contract task payload (task.schema.json)
@@ -233,7 +244,7 @@ Useful flags:
 Exit codes: `0` ok, `2` usage/config, `3` contract violation (bad line, schema, identity), `6`
 state conflict (live lease, unproven liveness, ledger disagrees, hand-off IO failure), `7`
 policy refusal (maintainer task, foreign target, upstream not allow-listed, a queue this
-machine may not claim: `execution_owner` is `cloud`/`disabled`, or `state_mode = "remote"`).
+machine may not claim: `execution_owner` is `cloud`/`disabled`).
 A scheduler rule should treat `6`/`7` as "a human must look", never retry blindly.
 
 ### 4c. Worktree and implementation (your executor)
@@ -324,16 +335,17 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 ## 6. Security notes
 
 * **Private data never leaves the machine.** The scanner writes issues only to
-  `config.repository` (the private target), the ledger is local SQLite, and the projections
-  write nothing. UpstreamSync refuses private→public writes as a hard policy (`exit 7`), and
-  there is no code path in `status`/`export`/`reconcile` or in this consumer that writes to a
-  public repository.
+  `config.repository` (the private target), the ledger is the local SQLite file or the target's
+  private `upstream-state` ref, and the projections write nothing. UpstreamSync refuses
+  private→public writes as a hard policy (`exit 7`), and there is no code path in
+  `status`/`export`/`reconcile` or in this consumer that writes to a public repository.
 * **The consumer verifies three things before handing anything off.** The **target** (the
   payload's `repository` must be the configured one), the **allow-list** (`upstream.repository`
-  must be a configured upstream) and the **trusted ledger** (a verified intent with a
-  disposition record, the recorded payload digest, the recorded stream). A tampered export file
-  fails the digest check; a task for another repository or another upstream is refused with
-  `exit 7`; a task the ledger does not know is refused with `exit 6`.
+  must be a configured upstream) and the **trusted ledger** it loads itself (a verified intent
+  with a disposition record, the recorded payload digest, the recorded stream) — a local SQLite
+  file or the remote `upstream-state` document. A tampered export file fails the digest check;
+  a task for another repository or another upstream is refused with `exit 7`; a task the ledger
+  does not know is refused with `exit 6`.
 * **Author/trusted-run verification is the scanner's job.** The scanner writes the issue and
   the ledger entry after verifying the envelope; the consumer pins that ledger entry. If you
   extend the loop to fetch issue bodies from GitHub, verify the author and the specific trusted
@@ -359,7 +371,9 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 | `scan --apply` exits `6`, `status` shows `blocked` | a BLOCKED intent: resolve it explicitly (operator decision), never delete the ledger |
 | `status` says `no state yet` | no ledger file at the expected path: check `--state`, or run the first `--apply` |
 | `status` shows `not-observable` for a cursor | `ref = "default"`: run `scan --dry-run` to observe the resolved branch |
-| `export` exits `6` "payload is not available" | `state_mode = "remote"` stores digests only; a local export needs `state_mode = "local"` |
+| `export` exits `6` "recorded issue is missing" | `state_mode = "remote"`: the ledger records an issue the target's issue walk does not return (deleted/transferred). Inspect it; never re-create blindly |
+| `export` exits `3` "body no longer matches its verified digest" | `state_mode = "remote"`: the recorded issue was edited after it was verified, so its payload cannot be trusted. Inspect the issue and resolve it by hand |
+| `export` exits `6` "ledger changed during export" | a scan wrote the `upstream-state` document while the export read it; nothing was printed. Run the export again |
 | `reconcile` exits `6` | drift between the ledger and the tracker: read the finding's `suggested_action`, fix by hand, re-run |
 | `reconcile` exit `6` with a `warning`: "no disposition record" | the crash window between verify and record: run `scan --apply`, which recovers the record |
 | `consumer.py` exits `6`, "already claimed ... lease is live" | another run (or an earlier one) holds the claim: wait for the lease or release it |
@@ -367,7 +381,8 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 | `consumer.py` exits `6`, "hand-off directory" / "hand-off artefacts" | `--handoff-dir` is unusable (a file, an uncreatable parent, no permission): fix it and re-run; nothing was claimed, or the claim was released for you |
 | `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor (`execution_owner = "cloud"`); only `status`/`export`/`reconcile` may run here |
 | `consumer.py` exits `7`, "does not authorize execution" | `execution_owner` is `disabled` (or otherwise not `local`): set `execution_owner = "local"` before the consumer may claim |
-| `consumer.py` exits `7`, "without a local ledger" | `state_mode = "remote"`: the example consumer verifies payloads against the local ledger; see the known limit in `docs/local-consumer.md` |
+| `consumer.py` exits `5`, authentication | `state_mode = "remote"`: the consumer needs read access to the target's `upstream-state` ref. Never pass the write token on the command line |
+| `consumer.py` exits `6`, "ledger is missing" | a local ledger file does not exist yet (run a first `scan --apply`), or a remote ledger read failed |
 
 
 

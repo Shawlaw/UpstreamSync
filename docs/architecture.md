@@ -220,18 +220,23 @@ The read-only local-consumer projections.
 * `status(config, ledger)` → dict (`status --json`): cursors, intents by state, records, every
   BLOCKED task with a reason and a suggested next action, the lease facts that are observable,
   the ledger revision and the configured-but-unobserved state.
-* `export_tasks(config, ledger)` → recorded contract tasks (JSONL or JSON envelope). Only
-  verified intents with a disposition record are exported; every payload is re-validated and its
-  identity recomputed. Maintainer tasks, foreign-repository payloads and unverified intents are
-  reported as skipped, never silently dropped.
+* `export_tasks(config, ledger, client=None)` → recorded contract tasks (JSONL or JSON
+  envelope). Only verified intents with a disposition record are exported; every payload is
+  re-validated and its identity recomputed. A local ledger supplies the payload from the intent;
+  a remote ledger supplies only digests, so the payload is recovered from the recorded issue and
+  the whole chain (issue association, body digest, envelope, digest, identity, one ledger
+  revision) is re-proven — any failure is fatal and prints no task stream. Maintainer tasks,
+  foreign-repository payloads, unverified intents and closed issues are reported as skipped,
+  never silently dropped.
 * `reconcile(config, ledger, client)` → drift findings (`issue-without-record`,
   `record-issue-missing`, `record-envelope-invalid`, `record-without-issue-reference`,
   `record-issue-mismatch`, `task-id-duplicated`, `cursor-without-record`), each with a suggested
   action. It exits `6` on drift and never repairs it.
 
-All three are read-only: they open the ledger through `runtime.open_ledger(..., read_only=True)`,
-make no GitHub write, and never take a writer lease (a projection must not make a concurrent
-`scan --apply` fail).
+All three are read-only: they open the ledger through `runtime.open_ledger(..., read_only=True)`
+(or, for a remote export, the same `RemoteLedger` on the ordinary read client so the state
+**write** token is never touched), make no GitHub write, and never take a writer lease (a
+projection must not make a concurrent `scan --apply` fail).
 
 ## Testing conventions
 

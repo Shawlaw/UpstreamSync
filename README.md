@@ -146,7 +146,11 @@ every blocked reason.
 
 `status`, `export` and `reconcile` are read-only and never create a ledger, an issue or a lock:
 `reconcile` compares the ledger with the target's issues and exits `6` on drift without repairing
-it. The local consumer and executor-migration guide is
+it. `export` emits only recorded tasks whose consistency it can prove — from the local SQLite
+payload, or, with `state_mode = "remote"`, from the target issue the trusted record points at,
+after re-checking the body digest, payload digest, identity and ledger revision; a task that
+cannot be proven prints no line and exits non-zero. The local consumer (including the
+cloud-scanner + remote-state topology) and executor-migration guide is
 [`docs/local-consumer.md`](docs/local-consumer.md).
 
 ## Exit codes
