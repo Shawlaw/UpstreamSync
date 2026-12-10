@@ -211,6 +211,13 @@ document is committed to a dedicated `upstream-state` ref, never to the default 
 * a document schema version that older builds can read and upgrade in memory, and unknown
   versions are refused rather than guessed.
 
+A projection (and a remote `export`) reads that document through independent `GET`s, so its
+snapshot is bracketed by the monotonic `revision` — which moves on every ledger content mutation —
+rather than by a transaction; a writer that committed in between is detected and the projection
+restarts. A writer **lease** taken while a read-only projection runs does not move the revision and
+is therefore not claimed to be observable: the consumer re-verifies task state, the claim store and
+the lease at claim time.
+
 Writing that ref needs `contents: write` for the ledger write only. A GitHub Actions job cannot
 scope its job token to a single step, so the workflow does not grant it; the caller supplies a
 dedicated fine-grained token (see [`workflow.md`](workflow.md)).

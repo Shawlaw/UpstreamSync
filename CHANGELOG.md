@@ -18,10 +18,11 @@ require the operator's explicit authorization.
   payload is recovered from the target repository issue the trusted record points at, and the
   full chain is re-proven — intent `verified` with `verified_at`/`body_digest`, the recorded
   issue present in a complete all-states issue walk (a missing issue is an error, never a skip),
-  the issue URL naming `config.repository`, `digest_text(body)` equal to the recorded
-  `body_digest` (every body edit is detected), the authoritative envelope parse, the local
-  source/repository filters, `payload_digest` equal to the recorded digest, the task schema,
-  `verify_task_identity` and `payload["task_id"] == record.task_id`. Anything that cannot be
+  the issue URL being exactly `https://github.com/<target>/issues/<recorded number>`,
+  `digest_text(body)` equal to the recorded `body_digest` (every body edit is detected), the
+  authoritative envelope parse, the local source/repository filters, `payload_digest` equal to the
+  recorded digest, the task schema, `verify_task_identity` and
+  `payload["task_id"] == record.task_id`. Anything that cannot be
   proven makes the command exit non-zero (`6` for a missing issue / moved ledger, `3` for an
   envelope/schema/identity/digest mismatch) and print **no task at all** — never a skipped line
   and never a partial stream. The remote document is one snapshot: if its revision moves during
@@ -38,8 +39,19 @@ require the operator's explicit authorization.
   real consumer subprocess against an in-memory transport. One authoritative local Dispatcher
   with its shared claim store is supported; cross-machine distributed leases are not claimed.
 
-### Changed
+### Fixed
 
+- **A missing remote ledger is not an empty one when the token cannot read contents.** A `404` on
+  the `upstream-state` document path used to be resolved by a repository read alone, so a visible
+  repository whose contents the token could not read looked like "no ledger yet": a read-only
+  projection reported zero tasks and a consumer saw an empty queue. The read-only path now proves
+  the repository is empty (`size == 0`, no commits — no state ref can exist) or that the contents
+  root of the default branch is readable; a `403`/`404` there is an authentication error (exit
+  `5`) that names the missing `Contents: read` permission (GitHub answers `403` or `404` here
+  depending on the token type, so both are treated as "cannot read"). The write path is unchanged
+  and the extra read only happens while the ledger is absent.
+
+### Changed
 - **`scan_owner` and `execution_owner` are independent roles.** The scanner of the upstreams and
   the consumer of the task queue are configured separately, each `local`, `cloud` or `disabled`;
   every one of the nine combinations is a valid configuration, including **cloud scanner + local

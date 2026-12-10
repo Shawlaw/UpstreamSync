@@ -27,7 +27,7 @@ Credentials, per command:
 | command | what it needs |
 |---|---|
 | `status`, `export` (`state_mode = "local"`) | nothing — they read the local SQLite ledger |
-| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`) |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`). The token needs `Contents: read`: if the state document is absent and the contents root is unreadable, the command exits `5` instead of reporting an empty ledger |
 | `reconcile` | **read** access to the target's issues (all states, paginated) |
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 
@@ -206,8 +206,13 @@ fatal for the export (never a skipped line):
 
 1. the record's intent exists, is `verified` and carries `verified_at` and `body_digest`;
 2. the issue number the record points at exists in a **complete** issue walk of the target (all
-   states, every page, pull requests excluded) — a **missing issue is an error**, not a skip;
-3. the issue's URL names `config.repository` exactly (API-canonical);
+   states, every page, pull requests excluded) — a **missing issue is an error**, not a skip.
+   The record's evidence is the carrier; the intent's issue fields are bookkeeping and are never
+   used to locate the issue;
+3. the issue's URL is exactly `https://github.com/<target>/issues/<recorded number>` (fixed host,
+   `/issues/` segment, the recorded number, no query/fragment; the repository is compared
+   case-insensitively like GitHub's own canonical name). A foreign host or a `/pull/<n>` URL is a
+   fatal association error;
 4. `digest_text(issue.body)` equals the recorded `body_digest` — this detects every edit and
    tamper of the body, inside or outside the envelope;
 5. the body parses with `taskgen.parse_issue_body` (one envelope, 64 KiB limit, duplicate keys
@@ -218,9 +223,9 @@ fatal for the export (never a skipped line):
 8. `contracts.validate(payload, "task")`, `contracts.verify_task_identity(payload)` and
    `payload["task_id"] == record.task_id` hold.
 
-Failure classes: exit `6` (`StateError`) for a missing/moved issue, an issue of another
-repository, or a ledger that changed under the export; exit `3` (`ContractError`) for an
-envelope, schema, identity or digest mismatch. Error details name the task id and the failed
+Failure classes: exit `6` (`StateError`) for a missing/moved issue, an issue that is not the
+canonical target issue, or a ledger that changed under the export; exit `3` (`ContractError`) for
+an envelope, schema, identity or digest mismatch. Error details name the task id and the failed
 check and never echo an issue body.
 
 A record whose issue is closed is the `issue-closed` skip; a second issue that happens to carry
@@ -229,7 +234,10 @@ is `reconcile`'s job). The remote document is one snapshot: if its `revision` mo
 export reads (`list_records`/intents, the issue walk, then the revision again), the export
 restarts and proves everything against the new revision — at most three attempts, then a
 retryable exit `6` ("the ledger changed during export; run again"). Two revisions are never
-mixed.
+mixed. That snapshot is assembled from independent `GET`s and bracketed by the monotonic
+`revision` (which moves on ledger content mutations); a writer **lease** taken while the export
+runs does not move it and is explicitly not claimed to be observable here — the consumer
+re-verifies task state and the lease at claim time.
 
 A remote export needs only **read** access (`GITHUB_TOKEN`): the target's state ref and its
 issues. It never requires, and never reads, `UPSTREAM_SYNC_STATE_TOKEN`; a recording transport

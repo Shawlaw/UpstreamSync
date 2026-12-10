@@ -109,6 +109,9 @@ class FakeRepo:
     default_branch: str = "main"
     fork: bool = False
     parent_full_name: str | None = None
+    #: GitHub reports the repository size in KiB; only ``0`` (an empty repository) matters here.
+    #: ``None`` derives it from the commit graph so a normal fake repo is non-empty.
+    size: int | None = None
     commits: dict[str, FakeCommit] = field(default_factory=dict)
     branches: dict[str, str] = field(default_factory=dict)
     tags: dict[str, str] = field(default_factory=dict)
@@ -283,6 +286,7 @@ class FakeRepo:
             "full_name": self.full_name,
             "default_branch": self.default_branch,
             "fork": self.fork or self.parent_full_name is not None,
+            "size": self.size if self.size is not None else (1 if self.commits else 0),
         }
         if self.visibility is not None:
             payload["visibility"] = self.visibility
@@ -328,6 +332,7 @@ class FakeGitHub:
         fork: bool = False,
         parent_full_name: str | None = None,
         with_initial_commit: bool = True,
+        size: int | None = None,
     ) -> FakeRepo:
         repo = FakeRepo(
             full_name=full_name,
@@ -335,6 +340,7 @@ class FakeGitHub:
             default_branch=default_branch,
             fork=fork,
             parent_full_name=parent_full_name,
+            size=size,
         )
         self.repos[full_name.casefold()] = repo
         if with_initial_commit:
@@ -518,6 +524,7 @@ class FakeGitHub:
             ("POST", "/repos/{owner}/{repo}/issues", self._post_issues),
             ("GET", "/repos/{owner}/{repo}/labels", self._get_labels),
             ("POST", "/repos/{owner}/{repo}/labels", self._post_labels),
+            ("GET", "/repos/{owner}/{repo}/contents", self._get_contents_root),
             ("GET", "/repos/{owner}/{repo}/contents/{path:path}", self._get_contents),
             ("PUT", "/repos/{owner}/{repo}/contents/{path:path}", self._put_contents),
         ]
@@ -763,6 +770,18 @@ class FakeGitHub:
         if ref:
             return ref if ref in repo.branches else None
         return repo.default_branch if repo.default_branch in repo.branches else None
+
+    def _get_contents_root(self, request: RecordedRequest, params: dict[str, str]) -> Any:
+        """The root listing of the default branch: only the *readability* probe uses it."""
+        repo = self._lookup(params["owner"], params["repo"])
+        if repo is None:
+            return self.not_found()
+        branch = self._branch_for(repo, request)
+        if branch is None:
+            # Real GitHub answers 404 "This repository is empty." for an empty repository.
+            return (404, {"message": "This repository is empty."})
+        names = sorted(name for name in repo.files.get(branch, {}) if "/" not in name)
+        return self._paginated(request, [{"type": "file", "name": name, "path": name} for name in names])
 
     def _get_contents(self, request: RecordedRequest, params: dict[str, str]) -> Any:
         repo = self._lookup(params["owner"], params["repo"])

@@ -147,13 +147,19 @@ def _remote(
     client: Any,
     *,
     clock: _Clock | None = None,
+    cas_backoff: float = 0.0,
+    rand: Any = None,
 ) -> RemoteLedger:
+    options: dict[str, Any] = {}
+    if rand is not None:
+        options["rand"] = rand
     return RemoteLedger(
         client,
         TARGET,
         clock=clock or _Clock(),
         sleep=lambda _delay: None,
-        cas_backoff=0.0,
+        cas_backoff=cas_backoff,
+        **options,
     )
 
 
@@ -178,11 +184,14 @@ def _seed_record(
     verified: bool = True,
     recorded_payload_digest: str | None = None,
     recorded_body_digest: str | None = None,
+    intent_number: int | None = None,
 ) -> str:
     """Write one record exactly as ``scan --apply`` would (payloads stay out of the ledger).
 
     The two ``recorded_*`` overrides model a ledger whose recorded metadata disagrees with what
     the issue actually says (the drift cases); the defaults are the honest values.
+    ``intent_number`` models an intent whose ``issue_number`` disagrees with the record's
+    evidence: the record is the carrier, so the export must follow the record.
     """
     task_id = task["task_id"]
     text = body if body is not None else _issue_body(task)
@@ -198,7 +207,10 @@ def _seed_record(
         payload_digest=recorded_payload_digest or payload_digest(task),
     )
     ledger.mark_intent_creating(task_id)
-    ledger.mark_intent_created(task_id, number, issue_url)
+    created_number = number if intent_number is None else intent_number
+    ledger.mark_intent_created(
+        task_id, created_number, f"https://github.com/{TARGET}/issues/{created_number}"
+    )
     if verified:
         ledger.mark_intent_verified(
             task_id,
@@ -448,6 +460,29 @@ def test_u11_export_remote_envelope_with_another_task_id_is_an_error(
     assert "identity" in captured.err
 
 
+def test_u11_export_remote_record_issue_number_wins_over_a_disagreeing_intent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The record's evidence is the carrier: a lagging/disagreeing intent issue number is ignored.
+
+    ``report._recorded_issue_number`` documents this: the intent's ``issue_number``/``issue_url``
+    are verification bookkeeping, never the lookup key, so a pair that disagrees cannot redirect
+    the export to another issue.
+    """
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    _add_issue(fake, _issue_body(task), number=7)
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7, intent_number=8)  # issue #8 does not exist
+    assert _export(monkeypatch, config, client, "--format", "jsonl") == 0
+    captured = capsys.readouterr()
+    assert taskgen.parse_jsonl(captured.out) == [task]
+    assert "not exported" not in captured.err
+
+
 @pytest.mark.parametrize("damage", ["marker-half-removed", "truncated-json", "no-marker"])
 def test_u11_export_remote_damaged_envelope_is_an_error(
     tmp_path: Path,
@@ -494,7 +529,79 @@ def test_u11_export_remote_issue_url_of_another_repository_is_an_error(
     assert exit_code == 6
     _assert_empty_stdout(captured.out)
     assert task["task_id"] in captured.err
-    assert "another repository" in captured.err
+    assert "canonical issue" in captured.err
+
+
+def test_u11_export_remote_issue_url_with_a_foreign_host_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The association is the canonical ``https://github.com/...`` issue, not just owner/repo."""
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    issue = _add_issue(fake, _issue_body(task), number=7)
+    issue["html_url"] = f"https://mirror.example.invalid/{TARGET}/issues/7"
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7)
+    exit_code = _export(monkeypatch, config, client, "--format", "jsonl")
+    captured = capsys.readouterr()
+    assert exit_code == 6
+    _assert_empty_stdout(captured.out)
+    assert "canonical issue" in captured.err
+
+
+def test_u11_export_remote_pull_url_is_not_an_issue_carrier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    issue = _add_issue(fake, _issue_body(task), number=7)
+    issue["html_url"] = f"https://github.com/{TARGET}/pull/7"
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7)
+    exit_code = _export(monkeypatch, config, client, "--format", "jsonl")
+    captured = capsys.readouterr()
+    assert exit_code == 6
+    _assert_empty_stdout(captured.out)
+    assert "canonical issue" in captured.err
+
+
+def test_u11_export_remote_issue_url_with_a_query_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    issue = _add_issue(fake, _issue_body(task), number=7)
+    issue["html_url"] = f"https://github.com/{TARGET}/issues/7?redirect=1"
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7)
+    assert _export(monkeypatch, config, client, "--format", "jsonl") == 6
+    assert capsys.readouterr().out == ""
+
+
+def test_u11_export_remote_issue_url_repository_case_is_canonical(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """GitHub repository names are case-insensitive, so its canonical casing is accepted."""
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    issue = _add_issue(fake, _issue_body(task), number=7)
+    issue["html_url"] = "https://github.com/example/camera/issues/7"
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7)
+    assert _export(monkeypatch, config, client, "--format", "jsonl") == 0
+    assert taskgen.parse_jsonl(capsys.readouterr().out) == [task]
 
 
 def test_u11_export_remote_record_without_an_intent_is_an_error(
@@ -536,6 +643,28 @@ def test_u11_export_remote_pull_request_is_not_an_issue_carrier(
     assert exit_code == 6
     _assert_empty_stdout(captured.out)
     assert "missing" in captured.err
+
+
+def test_u11_export_remote_missing_recorded_issue_is_never_replaced_by_a_forged_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The recorded issue is the carrier: a forged copy on another issue cannot stand in for it."""
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    honest = _issue_body(task)
+    # The forged copy carries the *exact* verified envelope, but the ledger never recorded it.
+    _add_issue(fake, honest, number=6)
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7)  # issue #7 is never created
+    exit_code = _export(monkeypatch, config, client, "--format", "jsonl")
+    captured = capsys.readouterr()
+    assert exit_code == 6
+    _assert_empty_stdout(captured.out)
+    assert "missing" in captured.err
+    assert task["task_id"] in captured.err
 
 
 # --------------------------------------------------------------------------
@@ -777,6 +906,46 @@ def _forbidden_state_token() -> None:
     raise AssertionError("export must never read UPSTREAM_SYNC_STATE_TOKEN")
 
 
+def test_u11_export_remote_restart_policy_is_pinned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Pin the literal policy: three attempts, two pauses (``backoff(1)``, ``backoff(2)``).
+
+    ``report.EXPORT_ATTEMPTS`` is asserted literally so a mutation 3 → 5 fails here as well as on
+    the paused/walked counters; a removed pause or a forced-zero delay fails the delay list.
+    """
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    _add_issue(fake, _issue_body(task), number=7)
+    ledger = _remote(client, cas_backoff=0.5, rand=lambda: 0.0)
+    with ledger:
+        _seed_record(ledger, task, number=7)
+    # The CLI builds its own RemoteLedger; hand it the deterministic one so the pause delays
+    # are pinned instead of depending on the production jitter source.
+    monkeypatch.setattr("upstream_sync.cli.RemoteLedger", lambda *args, **kwargs: ledger)
+
+    def interfere() -> None:
+        _bump_revision(fake)
+
+    _state_read_hook(fake, interfere)
+    fake.reset_requests()
+    delays: list[float] = []
+    monkeypatch.setattr("time.sleep", delays.append)
+
+    exit_code = _export(monkeypatch, config, client, "--format", "jsonl")
+    captured = capsys.readouterr()
+    assert exit_code == 6
+    _assert_empty_stdout(captured.out)
+    assert report.EXPORT_ATTEMPTS == 3
+    walks = [request for request in fake.requests if request.path.endswith("/issues")]
+    assert len(walks) == 3
+    # ``backoff(1) = 0.5 * 2**0`` and ``backoff(2) = 0.5 * 2**1``, un-jittered by rand=0.0.
+    assert delays == [0.5, 1.0]
+
+
 def test_u11_export_remote_is_get_only_and_never_reads_the_state_token(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -798,6 +967,27 @@ def test_u11_export_remote_is_get_only_and_never_reads_the_state_token(
     assert {request.method for request in fake.requests} == {"GET"}
     assert "state-write-token-sentinel" not in captured.out
     assert "state-write-token-sentinel" not in captured.err
+
+
+def test_u11_export_remote_unreadable_contents_is_an_auth_error_not_an_empty_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A visible repository whose contents the token cannot read is exit 5, never "no tasks"."""
+    config = _config(tmp_path)
+    fake, client = _fake()
+    fake.set_visibility(TARGET, "private")
+    fake.queue("GET", f"/repos/{TARGET}/contents", (404, {"message": "Not Found"}))
+    exit_code = _export(monkeypatch, config, client, "--json")
+    captured = capsys.readouterr()
+    assert exit_code == 5
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "auth"
+    assert payload["exit_code"] == "5"
+    assert "tasks" not in payload
+    assert "Contents: read" in payload["detail"]
 
 
 def test_u11_export_remote_without_a_client_is_a_config_error(tmp_path: Path) -> None:

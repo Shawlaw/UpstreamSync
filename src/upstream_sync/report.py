@@ -89,8 +89,9 @@ Design decisions worth knowing
   payload against the ledger's stored digest.  A remote export recovers the payload from the
   target repository issue the trusted record points at and proves the full chain: the record's
   intent is ``verified`` (with ``verified_at`` and ``body_digest``), the recorded issue exists
-  (complete pagination, all states, pull requests excluded), its URL names
-  ``config.repository``, its body still hashes to the recorded ``body_digest`` (so every edit is
+  (complete pagination, all states, pull requests excluded), its URL is exactly
+  ``https://github.com/<config.repository>/issues/<recorded number>``, its body still hashes to
+  the recorded ``body_digest`` (so every edit is
   detected), the envelope parses with the authoritative parser, the source/repository filters
   match the local path, the payload hashes to the recorded ``payload_digest`` and the task
   identity verifies.  Any failure is fatal for the export; the remote document is one snapshot,
@@ -114,6 +115,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import contracts, taskgen
 from .config import TRACK_VALUES, Config
@@ -133,7 +135,6 @@ from .ledger import (
     StoreCorruptionError,
     digest_text,
     payload_digest,
-    url_repository,
 )
 
 #: Report schema version shared by the three projections (the JSON shapes documented above).
@@ -692,6 +693,13 @@ def _export_remote(
     instead of mixing two revisions; when it keeps moving the failure is a retryable
     :class:`~upstream_sync.errors.StateError`.
 
+    The snapshot is assembled from independent ``GET``s and bracketed by
+    :attr:`~upstream_sync.ledger.Ledger.revision`, which is monotonic for ledger **content**: a
+    writer lease taken while the export runs does not move the revision and is explicitly not
+    claimed to be observable here (the consumer re-verifies the task at claim time).  A writer
+    that bypasses the ledger API to change content without bumping the revision is out of
+    contract; changing the payload without changing its digest is impossible.
+
     Nothing is printed here: the caller receives a complete :class:`ExportResult` or an
     exception, so a failure can never leave a partial task stream on stdout.
     """
@@ -725,7 +733,14 @@ def _verify_remote_records(
     intents: Mapping[str, Intent | None],
     issues: Mapping[int, IssueInfo],
 ) -> ExportResult:
-    """Run the verification chain over one coherent snapshot (any failure is fatal)."""
+    """Run the verification chain over one coherent snapshot (any failure is fatal).
+
+    The **record** is the carrier: the issue number comes from its evidence
+    (:func:`_recorded_issue_number`), never from ``intent.issue_number``.  The intent's issue
+    fields are verification bookkeeping written by the scanner at the same time; they are not
+    consulted to locate the carrier, so a pair that disagrees cannot redirect the export to
+    another issue (the record is the authority for "which issue the ledger recorded").
+    """
     tasks: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -766,13 +781,13 @@ def _verify_remote_records(
                     "walk; nothing was exported"
                 ),
             )
-        issue_repository = url_repository(issue.html_url or "")
-        if issue_repository is None or issue_repository.casefold() != config.repository.casefold():
+        if not _is_canonical_issue_url(issue.html_url, config.repository, number):
             raise StateError(
-                "the recorded issue belongs to another repository",
+                "the recorded issue is not the canonical issue of the target repository",
                 detail=(
-                    f"{task_id}: {config.repository}#{number} reports repository "
-                    f"{issue_repository!r}, not {config.repository!r}"
+                    f"{task_id}: the record points at {config.repository}#{number} but the issue "
+                    f"reports {issue.html_url!r}; expected exactly "
+                    f"https://github.com/{config.repository}/issues/{number} (GitHub canonical)"
                 ),
             )
         if issue.state == "closed":
@@ -1187,7 +1202,13 @@ def _record_findings(
 
 
 def _recorded_issue_number(record: Record) -> int | None:
-    """The issue number a record points at (``issue_number`` evidence, else the URL's number)."""
+    """The issue number a record points at (``issue_number`` evidence, else the URL's number).
+
+    This is the **carrier** of the task: ``export`` looks the payload up by this number only.  The
+    intent's ``issue_number``/``issue_url`` are not consulted here, so a lagging or disagreeing
+    copy in the intent cannot redirect the export to another issue (the record is the authority
+    for what the ledger recorded).
+    """
     value = record.evidence.get("issue_number")
     if isinstance(value, int) and not isinstance(value, bool):
         return value
@@ -1197,6 +1218,29 @@ def _recorded_issue_number(record: Record) -> int | None:
         if match is not None:
             return int(match.group(1))
     return None
+
+
+def _is_canonical_issue_url(value: object, repository: str, number: int) -> bool:
+    """Whether ``value`` is exactly ``https://github.com/{repository}/issues/{number}``.
+
+    GitHub's ``html_url`` is the API-canonical form, so the association check is stricter than
+    "the owner/repo string matches": the scheme, the fixed host, the ``/issues/`` segment and the
+    recorded number are all required, and a query string or fragment is refused.  The repository
+    part is compared case-insensitively because GitHub names are case-insensitive while the API
+    may return its own canonical casing.  A foreign host or a ``/pull/<n>`` URL is therefore a
+    fatal association error, never a silently accepted carrier.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:  # pragma: no cover - urlsplit rejects only malformed brackets
+        return False
+    if parts.scheme != "https" or parts.netloc.casefold() != "github.com":
+        return False
+    if parts.query or parts.fragment:
+        return False
+    return parts.path.casefold() == f"/{repository}/issues/{number}".casefold()
 
 
 def _finding(

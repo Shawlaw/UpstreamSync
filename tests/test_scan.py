@@ -1460,10 +1460,13 @@ def test_scan_state_token_is_used_only_for_ledger_requests_and_never_reported(
         bearer = request.header("Authorization")
         if (
             "/contents/.upstream-sync/state.json" in request.path
+            or request.path in (f"/repos/{TARGET}/contents", f"/repos/{TARGET}/contents/")
             or request.path.endswith("/git/refs")
             or request.path.startswith(f"/repos/{TARGET}/git/ref")
         ):
-            # Every request that reads or writes the ledger document / state ref.
+            # Every request that reads or writes the ledger document / state ref, including the
+            # absent-document contents-root readability probe: all are part of the ledger's own
+            # read path and use the ledger client.
             assert bearer == state_bearer, request.path
             seen_state = True
         elif request.path == target_path:
