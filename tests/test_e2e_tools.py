@@ -402,6 +402,67 @@ def test_ensure_repository_reuses_a_marked_repository(e2e, monkeypatch) -> None:
     assert not any(call[:3] == ["gh", "repo", "create"] for call in fake.calls)
 
 
+def test_seed_upstream_reuses_an_existing_upstream_without_rewriting(e2e, monkeypatch, tmp_path) -> None:
+    """prepare on the current real state: existing history is adopted, never re-seeded."""
+    head = "d" * 40
+    tag_object = "a" * 40
+    tag_commit = "b" * 40
+    calls: list[list[str]] = []
+
+    def handler(command: list[str]):
+        calls.append(command)
+        if "ls-remote" in command:
+            stdout = (
+                f"{head}\trefs/heads/main\n"
+                f"{tag_object}\trefs/tags/v0.1.0\n"
+                f"{tag_commit}\trefs/tags/v0.1.0^{{}}\n"
+            )
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+        raise AssertionError(f"unexpected mutating command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    result = e2e.seed_upstream(3, out_dir=tmp_path)
+    assert result["seeded"] is False
+    assert result["head"] == head
+    assert result["tags"]["v0.1.0"] == tag_commit
+    assert calls, "the existing upstream must be read"
+    assert all("ls-remote" in command for command in calls), calls
+
+
+def _target_push_handler(diff_code: int, commits: list[list[str]], pushes: list[list[str]]):
+    def handler(command: list[str]):
+        if "clone" in command:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if "diff" in command:
+            return subprocess.CompletedProcess(command, diff_code, "", "")
+        if "commit" in command:
+            commits.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if "rev-parse" in command:
+            return subprocess.CompletedProcess(command, 0, "e" * 40 + "\n", "")
+        if "push" in command:
+            pushes.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    return handler
+
+
+def test_target_files_are_pushed_only_when_they_differ(e2e, monkeypatch, tmp_path) -> None:
+    commits: list[list[str]] = []
+    pushes: list[list[str]] = []
+    _install(e2e, monkeypatch, _target_push_handler(0, commits, pushes))
+    result = e2e.push_target_files(VALID_SHA, out_dir=tmp_path / "unchanged")
+    assert result["changed"] is False
+    assert commits == [] and pushes == []
+
+    _install(e2e, monkeypatch, _target_push_handler(1, commits, pushes))
+    result = e2e.push_target_files(VALID_SHA, out_dir=tmp_path / "changed")
+    assert result["changed"] is True
+    assert len(commits) == 1 and len(pushes) == 1
+    assert all("--force" not in item for item in pushes[0]), pushes[0]
+
+
 @pytest.mark.parametrize(
     ("names", "expected"),
     [
@@ -555,6 +616,89 @@ def test_tags_from_refs_prefers_the_peeled_commit(e2e) -> None:
         "refs/tags/v0.2.0": lightweight,
     }
     assert e2e.tags_from_refs(refs) == {"v0.1.0": commit, "v0.2.0": lightweight}
+
+
+def test_count_jsonl_tasks_counts_only_complete_task_lines(e2e) -> None:
+    one = json.dumps({"task_id": "task-" + "a" * 64})
+    two = json.dumps({"task_id": "task-" + "b" * 64})
+    assert e2e.count_jsonl_tasks(one + "\n" + two + "\n") == 2
+    assert e2e.count_jsonl_tasks("") == 0
+    assert e2e.count_jsonl_tasks("not json\n") == 0
+    assert e2e.count_jsonl_tasks('{"task_id": 1}\n') == 0
+    assert e2e.count_jsonl_tasks(one + "\npartial\n") == 0
+
+
+def _remote_export_config(e2e, tmp_path: Path) -> Path:
+    rendered = e2e.render_target_files(VALID_SHA)
+    config = tmp_path / "upstream-sync.toml"
+    config.write_text(rendered["upstream-sync.toml"], encoding="utf-8")
+    return config
+
+
+def test_cmd_remote_export_records_real_exit_codes(e2e, monkeypatch, tmp_path: Path, capsys) -> None:
+    """The success path: export emits a task, reconcile runs, the consumer claims it."""
+    config = _remote_export_config(e2e, tmp_path)
+    out_dir = tmp_path / "out"
+    task_line = json.dumps({"task_id": "task-" + "a" * 64, "repository": e2e.TARGET_REPOSITORY})
+
+    def handler(command: list[str]):
+        if command[1:3] == ["-m", "upstream_sync"]:
+            if command[3] == "export":
+                return subprocess.CompletedProcess(command, 0, task_line + "\n", "")
+            if command[3] == "reconcile":
+                return subprocess.CompletedProcess(command, 0, "{}", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if len(command) > 1 and str(command[1]).endswith("consumer.py"):
+            handoff = Path(command[command.index("--handoff-dir") + 1])
+            handoff.mkdir(parents=True, exist_ok=True)
+            (handoff / f"task-{'a' * 64}.task.json").write_text("{}\n", encoding="utf-8")
+            (handoff / f"task-{'a' * 64}.state.json").write_text("{}\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    assert e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(out_dir)})) == 0
+    payload = json.loads((out_dir / "remote-export.json").read_text(encoding="utf-8"))
+    assert payload["state_mode"] == "remote"
+    assert payload["steps"] == {"export": 0, "reconcile": 0, "consumer": 0}
+    assert payload["tasks"] == 1
+    assert payload["handoff_artifacts"] == 1
+    observations = e2e._observations_from_artifacts(out_dir)
+    evidence = e2e.classify(observations["remote-export"])
+    assert evidence.klass == e2e.REAL
+    assert "1 task(s)" in evidence.justification
+    assert "remote-export" in capsys.readouterr().out
+
+
+def test_cmd_remote_export_fails_on_a_non_zero_export(e2e, monkeypatch, tmp_path: Path, capsys) -> None:
+    """A failing remote export is a failure, not a BLOCKED evidence row."""
+    config = _remote_export_config(e2e, tmp_path)
+    out_dir = tmp_path / "failed"
+
+    def handler(command: list[str]):
+        if command[1:3] == ["-m", "upstream_sync"]:
+            if command[3] == "export":
+                return subprocess.CompletedProcess(command, e2e.EXIT_STATE, "", "export is BLOCKED")
+            return subprocess.CompletedProcess(command, e2e.EXIT_STATE, "", "ledger")
+        if len(command) > 1 and str(command[1]).endswith("consumer.py"):
+            return subprocess.CompletedProcess(command, 1, "", "claim refused")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    assert (
+        e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(out_dir)}))
+        == e2e.EXIT_STATE
+    )
+    payload = json.loads((out_dir / "remote-export.json").read_text(encoding="utf-8"))
+    assert payload["steps"]["export"] == e2e.EXIT_STATE
+    assert payload["tasks"] == 0
+    assert payload["handoff_artifacts"] == 0
+    observations = e2e._observations_from_artifacts(out_dir)
+    evidence = e2e.classify(observations["remote-export"])
+    assert evidence.klass == e2e.NOT_TESTED
+    assert evidence.klass != e2e.BLOCKED
+    assert "non-zero export is a failure" in evidence.justification
+    assert "FAILED" in capsys.readouterr().err
 
 
 def test_wait_for_workflow_run_ignores_runs_that_existed_before_the_dispatch(e2e, monkeypatch) -> None:
@@ -750,22 +894,93 @@ def test_classifier_remote_export_never_accepts_a_local_ledger(e2e) -> None:
         executed=True,
         state_mode="local",
         exit_code=0,
+        task_count=1,
+        handoff_artifacts=1,
         steps={"export": 0},
     )
     klass, justification = _classes(e2e, local)
     assert klass == e2e.NOT_TESTED
     assert "local SQLite ledger" in justification
-    digest_only = e2e.Observation(
+
+
+def test_classifier_remote_export_requires_a_recovered_task_and_a_claim(e2e) -> None:
+    """A remote export is only REAL with a task and the consumer's hand-off artefacts."""
+    complete = e2e.Observation(
+        row="remote-export",
+        row_type="remote_export",
+        executed=True,
+        state_mode="remote",
+        exit_code=0,
+        task_count=2,
+        handoff_artifacts=2,
+        steps={"export": 0, "reconcile": 0, "consumer": 0},
+    )
+    klass, justification = _classes(e2e, complete)
+    assert klass == e2e.REAL
+    assert "2 task(s)" in justification
+    assert "2 hand-off artefact(s)" in justification
+
+    empty_export = e2e.Observation(
+        row="remote-export",
+        row_type="remote_export",
+        executed=True,
+        state_mode="remote",
+        exit_code=0,
+        task_count=0,
+        handoff_artifacts=0,
+        steps={"export": 0, "reconcile": 0, "consumer": 0},
+    )
+    klass, justification = _classes(e2e, empty_export)
+    assert klass == e2e.NOT_TESTED
+    assert "no recovered task" in justification
+
+    unclaimed = e2e.Observation(
+        row="remote-export",
+        row_type="remote_export",
+        executed=True,
+        state_mode="remote",
+        exit_code=0,
+        task_count=1,
+        handoff_artifacts=0,
+        steps={"export": 0, "reconcile": 0, "consumer": 0},
+    )
+    klass, justification = _classes(e2e, unclaimed)
+    assert klass == e2e.NOT_TESTED
+    assert "claimed no task" in justification
+
+
+def test_classifier_remote_export_failure_is_not_blocked(e2e) -> None:
+    """A non-zero remote export is a failure, never the old digest-only BLOCKED row."""
+    failed = e2e.Observation(
         row="remote-export",
         row_type="remote_export",
         executed=True,
         state_mode="remote",
         exit_code=e2e.EXIT_STATE,
-        steps={"export": e2e.EXIT_STATE},
+        task_count=0,
+        handoff_artifacts=0,
+        steps={"export": e2e.EXIT_STATE, "reconcile": 0, "consumer": 1},
     )
-    klass, justification = _classes(e2e, digest_only)
-    assert klass == e2e.BLOCKED
-    assert "digest" in justification
+    klass, justification = _classes(e2e, failed)
+    assert klass == e2e.NOT_TESTED
+    assert klass != e2e.BLOCKED
+    assert "non-zero export is a failure" in justification
+
+
+def test_classifier_remote_export_reports_reconcile_drift(e2e) -> None:
+    drifted = e2e.Observation(
+        row="remote-export",
+        row_type="remote_export",
+        executed=True,
+        state_mode="remote",
+        exit_code=0,
+        task_count=1,
+        handoff_artifacts=1,
+        steps={"export": 0, "reconcile": e2e.EXIT_STATE, "consumer": 0},
+    )
+    klass, justification = _classes(e2e, drifted)
+    assert klass == e2e.REAL
+    assert "drift reported" in justification
 
 
 def test_classifier_local_flow_needs_every_exit_code(e2e) -> None:
@@ -1046,6 +1261,17 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
         ),
         encoding="utf-8",
     )
+    (out_dir / "remote-export.json").write_text(
+        json.dumps(
+            {
+                "state_mode": "remote",
+                "steps": {"export": 0, "reconcile": 0, "consumer": 0},
+                "tasks": 1,
+                "handoff_artifacts": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
     zero_apply_log = APPLY_LOG.replace("planned=1, ", "planned=0, ").replace("created=1, ", "created=0, ")
     runs = [
         {
@@ -1127,7 +1353,7 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
     assert classes["local-flow"] == e2e.REAL
     assert classes["target-templates"] == e2e.REAL
     assert classes["guard-allowlist"] == e2e.MOCK
-    assert classes["remote-export"] == e2e.NOT_TESTED, classes["remote-export"]
+    assert classes["remote-export"] == e2e.REAL, classes["remote-export"]
     assert classes["negative-rewrite"] == e2e.NOT_TESTED
     assert payload["remote_state"]["exists"] is True
     assert payload["secret_names"] == ["STATE_TOKEN"]
