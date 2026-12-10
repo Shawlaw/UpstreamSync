@@ -22,18 +22,21 @@ mutating function calls `require_allowed` before it starts a subprocess and exit
 `Shawlaw/AgentLoop`, another owner and look-alike names. The tooling never deletes a repository and
 never changes a repository's visibility.
 
-Visibility changes are a manual operator step, never a script: the tooling only creates public
-repositories (`prepare` refuses to adopt anything else) and has no code path that flips
-public/private. To repeat the acceptance against a private target, change the visibility in the
-repository's settings by hand, re-run the phases and switch it back; the runbook's issues and the
-`upstream-state` ref stay in the repository across such a change. If the private phase needs a
-different token scope, that is the operator's decision and is outside these scripts.
+Visibility changes are a manual operator step, never a script: `prepare` creates a new repository as
+public and does **not** change the visibility of an existing one, and no code path flips
+public/private. An existing repository is adopted when it carries the marker file, whatever its
+visibility is (the scripts never inspect it). To repeat the acceptance against a private target,
+change the visibility in the repository's settings by hand, re-run the phases and switch it back; the
+runbook's issues and the `upstream-state` ref stay in the repository across such a change. If the
+private phase needs a different token scope, that is the operator's decision and is outside these
+scripts.
 
 Secrets: the tooling never reads, prints, logs or stores a token value. The only secret-related
-command it runs is `gh secret list` (names only), and the remote ledger write uses the dedicated
+command it runs is `gh secret list` (names only), every `gh` invocation pins `GH_HOST=github.com`
+(an inherited `GH_HOST`/`GH_REPO` cannot redirect it), and the remote ledger write uses the dedicated
 `STATE_TOKEN` Actions secret inside the workflow - never the `gh` CLI login. Local CLI steps use
 the documented CLI token source (`GITHUB_TOKEN` in the environment or the GitHub CLI auth store);
-`e2e.py` only invokes the CLI and never inspects the environment.
+`e2e.py` only invokes the CLI and never inspects the environment for credentials.
 
 ## Prerequisites
 
@@ -54,8 +57,10 @@ the documented CLI token source (`GITHUB_TOKEN` in the environment or the GitHub
 
 The two dedicated repositories can exist before this tooling does. They were in fact created by hand
 first, and the operator then committed the marker file into each of them by hand (upstream head
-`74de58e`, target head `a8d5848` at the time of writing). `prepare` **adopts** such a repository; it
-never rewrites it.
+`74de58e`, target head `a8d5848` at the time of writing). `prepare` **adopts** such a repository: it
+reads the existing upstream history and never rewrites it, and it replaces only the marker plus the
+files it renders from `e2e/target/*.tmpl` (README, `upstream-sync.toml`, the three workflow files),
+with a normal commit and push only when those bytes differ.
 
 For a repository that does not carry the marker yet, do this once by hand (exactly the step the
 operator performed):
@@ -80,7 +85,9 @@ overwritten.
 * `prepare` never force-pushes and has no delete path;
 * the target files are rendered from `e2e/target/*.tmpl` and committed plus pushed **only when the
   bytes differ** from what the repository already contains; a matching checkout reports
-  `changed=false` and pushes nothing.
+  `changed=false` and pushes nothing. The templates are `README.md.tmpl`, `upstream-sync.toml.tmpl`,
+  `e2e-scan.yml.tmpl`, `e2e-scan-b.yml.tmpl` (the second caller) and `e2e-interrupt.yml.tmpl` (the
+  interruption harness).
 
 ## The exact order of phases
 
@@ -96,26 +103,39 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 | 5 | `python e2e/e2e.py dry-run --tool-sha <SHA>` | the plan is no longer empty: `planned>0, created=0` |
 | 6 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 1` | **real issue creation** plus the remote ledger CAS |
 | 7 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | duplicate suppression: the same range creates no second issue |
-| 8 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate, explicit-baseline dry run, `scan --apply` (one issue in the target, adopted on a re-run), `status`, `export`, `reconcile` and the example consumer claim (throw-away local ledger). `reconcile` may legitimately exit `6`: it reports the target's cloud-ledger issues as drift and never repairs them |
-| 9 | `python e2e/e2e.py remote-export --config out/e2e/target/upstream-sync.toml` | `export` from the **remote** ledger, `reconcile`, and the example consumer claim: export must exit `0` with at least one recovered task and the consumer must write the hand-off artefacts. A non-zero export is a failure, never a blocked row |
-| 10 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored |
-| 11 | `python e2e/e2e.py collect --out out/e2e` | writes the JSON and Markdown evidence under `out/e2e/`: runs, issue numbers/URLs, the `upstream-state` ref revision and one evidence class per acceptance row |
+| 8 | `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | two callers (distinct concurrency groups) dispatched at the same moment: exactly one apply creates the issue and the other is refused by the ledger writer lease with `scan exit code: 6`, with no duplicate task id |
+| 9 | `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms 800 --recover` | a real `scan --apply` killed mid-flight by `timeout -s KILL`, then a normal recovery apply: recovery exits `0`, no duplicate task id, and `reconcile` has a record for every task issue |
+| 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts |
+| 11 | `python e2e/e2e.py remote-export --config out/e2e/target/upstream-sync.toml` | `export` from the **remote** ledger (`0` with at least one recovered task), `reconcile` (`0` or `6` drift; any other code is a failure) and the example consumer claim (`0` with hand-off artefacts). A non-zero export is a failure, never a blocked row |
+| 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must be *detected* (`rebaseline-required`, scan exit `6`) and then restored |
+| 13 | `python e2e/e2e.py collect --out out/e2e` | writes the JSON and Markdown evidence under `out/e2e/`: runs, issue numbers/URLs, the `upstream-state` ref revision and one evidence class per acceptance row. Every run-backed row is derived from this session's phase artefact and re-verified through the API; an older run is never accepted |
 
 Every phase re-checks the allowlist. `prepare` additionally refuses unless `gh api user` reports the
 owner of the two repositories, and refuses a non-empty repository that does not carry
-`UPSTREAMSYNC-E2E-MARKER`. `apply` refuses unless `gh secret list --repo
-Shawlaw/UpstreamSync-E2E-Target` names `STATE_TOKEN`; if it does not, configure the secret and
-re-run. `dry-run`/`apply` fail with a non-zero exit code unless the run succeeded **and** its log
-shows `contract OK`, the pinned install line naming the exact SHA, `scan exit code: 0`, the expected
-`scan mode:`, the target repository and `state_mode: remote`; `apply` additionally fails unless
-`created` equals `--expect-created`.
+`UPSTREAMSYNC-E2E-MARKER`. `apply`, `concurrency` and the `interrupt` harness refuse unless
+`gh secret list --repo Shawlaw/UpstreamSync-E2E-Target` names `STATE_TOKEN`; if it does not, configure
+the secret and re-run. `dry-run`/`apply` fail with a non-zero exit code unless the run succeeded
+**and** its log shows exactly one `contract OK`, exactly one pinned install line naming the exact
+SHA, `scan exit code: 0`, the expected `scan mode:` (the line is required), the target repository and
+`state_mode: remote`; `apply` additionally fails unless `created` equals `--expect-created`. Phase
+artefacts are bound to the `prepare` session and record the dispatch instant and run id; `collect`
+re-reads each recorded run and its log from the API and rejects a run created before that dispatch.
 
 `negative` requires a task issue from phase 6. It edits an issue body outside the machine envelope
 (inert prose) and inside it (a corrupted task id, which must be reported as drift), closes and
 reopens the issue, creates and removes a forged copied envelope, and - only when
 `--rewrite-upstream` is passed - amends one upstream head commit and force-pushes it with a lease,
-then restores the recorded old SHA. Without the flag that row is reported `BLOCKED` and the operator
-action is named.
+runs the real read-only scanner plan to observe the documented `rebaseline-required` detection
+(exit `6`), then force-pushes the recorded old SHA back and confirms the plan is clean again (`0`).
+Without the flag that row is reported `BLOCKED` and the operator action is named.
+
+`concurrency` dispatches the first caller (`e2e-scan.yml`) and the second caller
+(`e2e-scan-b.yml`) back to back. The second caller uses a different concurrency group, so both jobs
+really start; the ledger's single-writer lease then lets one apply win and the other refuse with
+exit `6` (or, if the ledger lease makes the second run wait, both runs are recorded as observed and
+the row is `NOT TESTED`). A kill after the lease was taken in `interrupt` leaves that 900 s lease
+held, so the recovery apply may legitimately answer exit `6` until it expires; the row is then
+`NOT TESTED` and the operator re-runs `--recover` after the lease expires.
 
 ## The secret-configuration step
 
@@ -161,26 +181,37 @@ caller:
   `BLOCKED` (the digest-only limitation is gone, so no row may be blocked for it);
 * `MOCK` requires the offline test that covers the row to be named;
 * `BLOCKED` requires the operator action to be named;
-* a negative scenario is only `REAL` when the repository was verifiably restored afterwards.
+* a negative scenario is only `REAL` when the phase artefact says `ok=true`, the post-mutation
+  reconcile exited the *expected* code recorded by the scenario, and the post-restore reconcile
+  returned `0`; a failed scenario artefact can never be `REAL`;
+* the history-rewrite row additionally requires the documented detection (`rebaseline-required`,
+  scan exit `6`); restoration alone is `NOT TESTED`;
+* `concurrency` is only `REAL` with exactly one successful apply whose `created` equals the
+  expectation and exactly one `scan exit code: 6` refusal, with no duplicate task id;
+* `interrupt` is only `REAL` when the recovery apply exited `0`, no duplicate task id exists and
+  `reconcile` proves a disposition record for every task issue; the kill alone is `NOT TESTED`.
 
 ## Acceptance rows
 
 The evidence file has one row per property. A row is only `REAL` when this acceptance run actually
-demonstrated it.
+demonstrated it, from its own phase artefact.
 
 | row | demonstrated by |
 |---|---|
 | `guard-allowlist` | the offline allowlist tests (`MOCK`) |
-| `target-templates` | phase 1: rendered from `e2e/target/*.tmpl` with the pinned SHA and pushed |
+| `target-templates` | phase 1: the target files match `e2e/target/*.tmpl` for the pinned SHA |
 | `prepare-idempotent` | the offline adoption/marker tests (`MOCK`) |
 | `secret-state-token` | `gh secret list` names `STATE_TOKEN` (names only) |
-| `dry-run` | a real Actions dry run with `contract OK` and the pinned install |
-| `apply-create` | a real Actions apply with `created >= 1` and the expected count |
-| `apply-repeat` | a later apply run with `planned=0, created=0` |
-| `remote-ledger-ref` | `gh api repos/<target>/git/ref/heads/upstream-state` |
-| `local-flow` | phase 8: all local CLI exit codes are `0` and the consumer claimed the task |
-| `remote-export` | phase 9: `export` exited `0` with at least one recovered task, `reconcile`'s real exit code is recorded, and the consumer claimed the task (hand-off artefacts exist) |
-| `negative-*` | phase 10: each scenario detected the change and restored the state |
+| `dry-run` | a real Actions dry run with `contract OK`, the pinned install and `scan mode: dry-run` |
+| `apply-create` | a real Actions apply with `created` equal to the `--expect-created` that phase recorded, and the issue list containing those task issues after the baseline pin |
+| `apply-repeat` | a later verified apply phase with `planned=0, created=0` and `scan mode: apply` |
+| `remote-ledger-ref` | the `upstream-state` ref re-read through the API equals the revision the newest verified apply recorded |
+| `local-flow` | phase 10: `validate`, `dry-run`, `apply`, `status`, `export` and `consumer` exited `0`; `reconcile` exited `0` or `6` (drift reported, never repaired) |
+| `remote-export` | phase 11: `export` exited `0` with at least one recovered task, `reconcile` exited `0` or `6`, and the consumer claimed the task (hand-off artefacts exist) |
+| `negative-*` | phase 12: each scenario was detected with its expected exit code and the state was restored |
+| `negative-rewrite` | phase 12: `rebaseline-required` was observed (exit `6`) and the old head was restored |
+| `concurrency` | phase 8: one creating caller and one ledger-lease refusal, no duplicate task id |
+| `interrupt` | phase 9: the recovery apply exited `0`, no duplicate task id, a record per task issue |
 | `fault-injection` | the offline network/ledger fault-injection suites (`MOCK`) |
 
 ## Known limits
@@ -190,10 +221,19 @@ demonstrated it.
   record points at and re-proves the ledger digest, the issue association, the body digest, the
   schema and the identity. Any mismatch is fatal (`6` for a missing/moved issue or a moved ledger,
   `3` for an envelope/schema/identity/digest mismatch) and it prints no task at all; it issues
-  `GET` requests only and never needs the dedicated state write token. Phase 9 is therefore a real
+  `GET` requests only and never needs the dedicated state write token. Phase 11 is therefore a real
   acceptance row: `export` must exit `0` with at least one task and the consumer must claim it. If
   the target repository's history has no recorded task yet, the export legitimately emits nothing —
   that is `NOT TESTED`, and phases 1-7 must run first.
+* **A killed apply keeps its 900 s lease.** The interruption harness kills a real `scan --apply` at
+  an arbitrary point. If that kill happens after the ledger writer lease was taken, the lease is held
+  for its full 900 s lifetime (fail closed by design), so the recovery apply may legitimately exit
+  `6` until it expires. The row is then `NOT TESTED`; wait and re-run
+  `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms <n> --recover`.
+* **A queued second caller is not a refusal.** Different caller concurrency groups make both jobs
+  start, but if the ledger makes the second apply wait until the first finished, both runs may exit
+  `0` (the second with `created=0`). That is recorded as observed and the `concurrency` row is
+  `NOT TESTED`; only one creating run plus one `scan exit code: 6` refusal is accepted.
 * **A dry run writes no state.** Every Actions dry run before the first apply shows the
   first-baseline plan (`planned=0, created=0`); that is expected and is never counted as creation.
 * **Commit SHAs are recorded, not fixed.** The seeded upstream's SHAs depend on the commit
@@ -221,6 +261,10 @@ demonstrated it.
 | `negative ... no task issue exists` | run phases 1-6 first; the negative scenarios edit the issue an apply created |
 | `negative ... unexpected exit codes` | inspect `out/e2e/negative.json`; restore the repository by hand before continuing |
 | `the remote upstream-state ref does not exist yet` | the apply phases did not run with the `STATE_TOKEN` secret |
+| `collect ... no apply.json phase artefact for this acceptance session` | run the apply phases after the last `prepare`; `collect` only accepts this session's phase artefacts |
+| `collect ... created before this acceptance dispatched it` | a recorded run id now resolves to an older run; re-run the phase, never edit the artefact |
+| `concurrency ... did not produce exactly one creating run` | read the two run URLs printed; a queued second run is not a lease refusal, so re-run after the queue drains |
+| `interrupt ... recovery apply exited 6` | the 900 s lease from the killed apply is still held; wait for it and re-run with `--recover` |
 | rerunning `prepare` | idempotent: an existing dedicated upstream is reused and its history is never rewritten |
 
 ## Teardown, and what is left behind
@@ -238,8 +282,9 @@ What remains and why:
   issue closed (GitHub has no issue deletion): a closed issue titled `E2E forged envelope (test
   artifact; removed after the scenario)` may exist, and it carries no task identity any more.
 * `out/e2e/` (ignored by git) holds the rendered configuration, run logs, `prepare.json`,
-  `local-flow.json`, `remote-export.json`, `negative.json` and the JSON plus Markdown evidence
-  files. Keep it for the report; delete it to start from a clean work directory.
+  `dry-run.json`/`apply.json` (this session's phase artefact lists), `local-flow.json`,
+  `remote-export.json`, `negative.json`, `concurrency.json`, `interrupt.json` and the JSON plus
+  Markdown evidence files. Keep it for the report; delete it to start from a clean work directory.
 * the workflow runs stay in the target repository's Actions history; they are the run URLs cited by
   the evidence file.
 

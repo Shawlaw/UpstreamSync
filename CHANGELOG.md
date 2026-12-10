@@ -13,27 +13,6 @@ require the operator's explicit authorization.
 
 ### Added
 
-- **Repeatable real end-to-end acceptance** (`e2e/`): a standard-library orchestrator
-  (`e2e/e2e.py`) for the two dedicated GitHub test repositories
-  `Shawlaw/UpstreamSync-E2E-Upstream` and `Shawlaw/UpstreamSync-E2E-Target`. It enforces an exact
-  repository allowlist before every mutating operation, refuses a foreign or unmarked non-empty
-  repository instead of overwriting it, never reads, prints or stores a token value (the only
-  secret-related command is a names-only `gh secret list`), renders the target files from
-  `e2e/target/*.tmpl` with a validated pinned SHA, dispatches and verifies real Actions dry runs and
-  applies, exercises the local topology and the safe negative scenarios, and writes a JSON plus a
-  Markdown evidence file under `out/e2e/`. Every acceptance row is classified `REAL`, `MOCK`,
-  `BLOCKED` or `NOT TESTED` by the tooling itself: a dry run never satisfies an apply row,
-  `planned=0, created=0` is never issue creation, and a local ledger is never presented as the
-  remote one. The remote `export`/`reconcile`/consumer phase is verified against the real exit codes
-  of a remote-state export. A runbook (`e2e/README.md`, entry point `docs/e2e.md`) documents the
-  phase order, the manual fine-grained `STATE_TOKEN` secret step, adoption of a hand-made test
-  repository, troubleshooting and teardown; offline tests cover the allowlist, templates, log
-  parsers and classifier. `prepare` is idempotent and non-destructive on the current real state: a
-  hand-made repository is adopted once its marker file is committed, an existing upstream is never
-  re-seeded or force-pushed, and the target files are re-rendered only when they differ.
-
-### Changed
-
 - **Task export from remote state.** `upstream-sync export` now works with
   `state_mode = "remote"`. The remote `upstream-state` document keeps its digest-only shape: the
   payload is recovered from the target repository issue the trusted record points at, and the
@@ -59,6 +38,26 @@ require the operator's explicit authorization.
   executor, cloud/remote + execution disabled) are exercised end to end with the real CLI and a
   real consumer subprocess against an in-memory transport. One authoritative local Dispatcher
   with its shared claim store is supported; cross-machine distributed leases are not claimed.
+- **Repeatable real end-to-end acceptance** (`e2e/`): a standard-library orchestrator
+  (`e2e/e2e.py`) for the two dedicated GitHub test repositories
+  `Shawlaw/UpstreamSync-E2E-Upstream` and `Shawlaw/UpstreamSync-E2E-Target`. It enforces an exact
+  repository allowlist before every mutating operation, refuses a foreign or unmarked non-empty
+  repository instead of overwriting it, never reads, prints or stores a token value (the only
+  secret-related command is a names-only `gh secret list`, and every `gh` call pins the API host),
+  renders the target files from `e2e/target/*.tmpl` with a validated pinned SHA, dispatches and
+  re-verifies real Actions dry runs and applies, exercises the local topology, the remote export, the
+  ledger single-writer lease (two callers), an interrupted-apply recovery and the safe negative
+  scenarios, and writes a JSON plus a Markdown evidence file under `out/e2e/`. Every acceptance row
+  is derived by the tooling from this acceptance session's own phase artefacts and classified
+  `REAL`, `MOCK`, `BLOCKED` or `NOT TESTED`: a dry run never satisfies an apply row,
+  `planned=0, created=0` is never issue creation, a failed negative scenario or an undetected
+  history rewrite is never `REAL`, an older run is never accepted, and a local ledger is never
+  presented as the remote one. A runbook (`e2e/README.md`, entry point `docs/e2e.md`) documents the
+  phase order, the manual fine-grained `STATE_TOKEN` secret step, adoption of a hand-made test
+  repository, troubleshooting and teardown; offline tests cover the allowlist, templates, log
+  parsers and classifier. `prepare` is idempotent and non-destructive on the current real state: a
+  hand-made repository is adopted once its marker file is committed, an existing upstream is never
+  re-seeded or force-pushed, and the rendered target files are replaced only when they differ.
 
 ### Fixed
 
