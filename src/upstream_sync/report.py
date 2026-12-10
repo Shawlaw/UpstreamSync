@@ -16,19 +16,30 @@ create the very state it is describing (projections are read-only; see ``docs/de
     the ledger's ``revision`` and the ledger backend.  ``ledger=None`` is "no state yet" and
     is projected as such instead of being reported as an empty but healthy ledger.
 
-``export_tasks(config, ledger)`` / ``export_jsonl(config, ledger)``
+``export_tasks(config, ledger, client=None)`` / ``export_jsonl(config, ledger, client=None)``
     The recorded contract tasks of the target repository, one canonical JSON object per
     line, in ledger order (the order the dispositions were recorded).  "Recorded" is
     deliberately narrow: a disposition record must exist **and** its intent must be
-    ``verified`` **and** the stored payload must still be the payload whose digest the
-    intent recorded.  Every emitted payload is re-validated against
+    ``verified`` **and** the payload must still be the payload whose digest the intent
+    recorded.  Every emitted payload is re-validated against
     ``contracts/issue-task/v1/task.schema.json`` and re-identified with
     :func:`~upstream_sync.contracts.verify_task_identity`; a payload that fails either check
-    is a :class:`~upstream_sync.errors.ContractError`, never a silent skip.  Three kinds of
-    *record* are reported in ``skipped`` instead of being exported: a ``maintainer`` task
-    (this milestone has no trusted key for it, so it cannot be identity-verified), a task
-    for another target repository, and a record whose intent is not ``verified`` any more
-    (for example a ``content-changed`` block).  Skipping is reported, never silent.
+    is a :class:`~upstream_sync.errors.ContractError`, never a silent skip.
+
+    The payload source depends on the backend and is *not* a difference in the output
+    contract: a local ledger stores the payload, so it is read from the intent; the remote
+    ``upstream-state`` document stores payload **digests only**, so the payload is recovered
+    from the single issue the trusted remote record points at and every step of the chain is
+    re-proven (schema, target repository, issue association, body digest, payload digest,
+    identity, ledger revision — see :func:`_export_remote`).  A remote record that cannot be
+    proven is an error (exit `6` for a missing/moved issue or a changed ledger, exit `3` for a
+    contract/digest/identity mismatch), never a skipped line.
+
+    Four kinds of *record* are reported in ``skipped`` instead of being exported: a
+    ``maintainer`` task (this milestone has no trusted key for it, so it cannot be
+    identity-verified), a task for another target repository, a record whose intent is not
+    ``verified`` any more (for example a ``content-changed`` block), and a record whose issue
+    is closed (a closed task is not re-executed).  Skipping is reported, never silent.
 
 ``reconcile(config, ledger, client)``
     Compares the target repository's issues (**all** states, complete pagination, PRs
@@ -74,10 +85,19 @@ Design decisions worth knowing
   (``executor_mode``, the configured ``scan_owner``/``execution_owner``) and marks the lease
   as ``not-observable``.  Readers that need a live-lease verdict must ask the writer (a
   ``scan`` run reports its own ``took_over`` state).
-* **``export`` needs the local ledger.**  The remote ``upstream-state`` document stores
-  payload *digests* only (public metadata), so a recorded intent carries no payload there;
-  exporting from it fails closed with ``StateError`` (exit 6) instead of emitting tasks it
-  cannot re-verify.
+* **``export`` verifies; it never trusts the issue body.**  A local export re-checks the
+  payload against the ledger's stored digest.  A remote export recovers the payload from the
+  target repository issue the trusted record points at and proves the full chain: the record's
+  intent is ``verified`` (with ``verified_at`` and ``body_digest``), the recorded issue exists
+  (complete pagination, all states, pull requests excluded), its URL is exactly
+  ``https://github.com/<config.repository>/issues/<recorded number>``, its body still hashes to
+  the recorded ``body_digest`` (so every edit is
+  detected), the envelope parses with the authoritative parser, the source/repository filters
+  match the local path, the payload hashes to the recorded ``payload_digest`` and the task
+  identity verifies.  Any failure is fatal for the export; the remote document is one snapshot,
+  so if its revision moves during the run the export restarts (bounded) instead of mixing two
+  revisions.  Only the ruled skip categories (``maintainer-source``, ``foreign-repository``,
+  ``intent-not-verified``, ``issue-closed``) leave the exit code unchanged.
 * **Maintainer tasks are out of scope for this milestone.**  Their identity can only be
   verified against a trusted key this tool does not have yet; ``export`` reports them in
   ``skipped`` and ``reconcile`` ignores their envelopes (they fail identity verification, so
@@ -90,10 +110,12 @@ Design decisions worth knowing
 from __future__ import annotations
 
 import re
+import time
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import contracts, taskgen
 from .config import TRACK_VALUES, Config
@@ -104,8 +126,16 @@ from .errors import (
     ContractError,
     StateError,
 )
-from .github.api import GitHubClient
-from .ledger import INTENT_STATES, Intent, Ledger, Record, StoreCorruptionError, payload_digest
+from .github.api import GitHubClient, IssueInfo
+from .ledger import (
+    INTENT_STATES,
+    Intent,
+    Ledger,
+    Record,
+    StoreCorruptionError,
+    digest_text,
+    payload_digest,
+)
 
 #: Report schema version shared by the three projections (the JSON shapes documented above).
 REPORT_VERSION = "1.0.0"
@@ -125,6 +155,18 @@ LEASE_NOT_OBSERVABLE = "not-observable"
 SKIP_MAINTAINER = "maintainer-source"
 SKIP_FOREIGN = "foreign-repository"
 SKIP_NOT_VERIFIED = "intent-not-verified"
+SKIP_ISSUE_CLOSED = "issue-closed"
+
+#: How many times a remote ``export`` restarts when the ledger revision moves under it.
+#: A remote document is one snapshot: mixing two revisions is never allowed, but a reader that
+#: raced one CAS write is safe to re-run, so the bound is small and the last failure retryable.
+EXPORT_ATTEMPTS = 3
+
+#: The authoritative refusal for a maintainer payload parsed without a trusted key
+#: (:func:`~upstream_sync.contracts.verify_task_identity`).  A remote export cannot verify a
+#: maintainer task at all, so it reports the ruled ``maintainer-source`` skip instead of
+#: downgrading to trusting the envelope.
+_MAINTAINER_IDENTITY_REFUSAL = "maintainer task identity cannot be verified from the payload alone"
 
 #: ``reconcile`` finding kinds.
 FINDING_ISSUE_WITHOUT_RECORD = "issue-without-record"
@@ -488,8 +530,9 @@ def _status_notes(config: Config, unconfigured: tuple[tuple[str, str, str], ...]
         )
     if config.state_mode == "remote":
         notes.append(
-            "state_mode is 'remote': the upstream-state document stores payload digests only, so "
-            "`export` cannot emit tasks from it; use state_mode = 'local' for a local consumer"
+            "state_mode is 'remote': `export` recovers every recorded payload from the target "
+            "repository issues and proves its digest against the upstream-state document; the "
+            "other projections read the same document"
         )
     if unconfigured:
         notes.append(
@@ -537,18 +580,29 @@ class ExportResult:
         }
 
 
-def export_tasks(config: Config, ledger: Ledger | None) -> ExportResult:
+def export_tasks(
+    config: Config,
+    ledger: Ledger | None,
+    client: GitHubClient | None = None,
+) -> ExportResult:
     """Every recorded contract task of the target repository, in ledger order.
 
-    The payload comes from the intent the ledger recorded for the disposition record; it is
-    re-validated and re-identified here because a local consumer must never receive a task
-    this tool would not publish.
+    ``client`` is only used with ``state_mode = "remote"``: the payload then comes from the
+    target repository issue the trusted remote record points at, so the export needs the
+    issues of ``config.repository``.  It is an optional argument rather than a second command
+    so both backends keep returning the same :class:`ExportResult`.
     """
     if not isinstance(config, Config):
         raise ConfigError("export requires a validated Config", detail=type(config).__name__)
     if ledger is None:
         return ExportResult(config.repository, (), (), ledger_available=False)
+    if config.state_mode == "remote":
+        return _export_remote(config, ledger, client)
+    return _export_local(config, ledger)
 
+
+def _export_local(config: Config, ledger: Ledger) -> ExportResult:
+    """The unchanged local path: the payload comes from the trusted local intent."""
     tasks: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -564,8 +618,8 @@ def export_tasks(config: Config, ledger: Ledger | None) -> ExportResult:
             raise StateError(
                 "the recorded task payload is not available in this ledger",
                 detail=(
-                    f"{record.task_id}: only its digest is stored (a remote ledger keeps public "
-                    "metadata only), so `export` needs state_mode = 'local'"
+                    f"{record.task_id}: only its digest is stored, so the record cannot be verified "
+                    "here (a local ledger always stores the payload, so this is corruption)"
                 ),
             )
         materialised = dict(payload)
@@ -626,9 +680,270 @@ def export_tasks(config: Config, ledger: Ledger | None) -> ExportResult:
     return ExportResult(config.repository, tuple(tasks), tuple(skipped))
 
 
-def export_jsonl(config: Config, ledger: Ledger | None) -> Iterator[str]:
+def _export_remote(
+    config: Config,
+    ledger: Ledger,
+    client: GitHubClient | None,
+) -> ExportResult:
+    """Recover every recorded payload from the target's issues and prove the whole chain.
+
+    The remote document is **one snapshot**: the record list, the intents and the issue walk are
+    all bound to one revision, and the revision is read again after the walk.  If it moved, the
+    attempt restarted (at most :data:`EXPORT_ATTEMPTS`, with the ledger's bounded backoff)
+    instead of mixing two revisions; when it keeps moving the failure is a retryable
+    :class:`~upstream_sync.errors.StateError`.
+
+    The snapshot is assembled from independent ``GET``s and bracketed by
+    :attr:`~upstream_sync.ledger.Ledger.revision`, which is monotonic for ledger **content**: a
+    writer lease taken while the export runs does not move the revision and is explicitly not
+    claimed to be observable here (the consumer re-verifies the task at claim time).  A writer
+    that bypasses the ledger API to change content without bumping the revision is out of
+    contract; changing the payload without changing its digest is impossible.
+
+    Nothing is printed here: the caller receives a complete :class:`ExportResult` or an
+    exception, so a failure can never leave a partial task stream on stdout.
+    """
+    if client is None:
+        raise ConfigError(
+            "export from remote state requires a GitHub client",
+            detail="the payload is recovered from the target repository's issues",
+        )
+    for attempt in range(1, EXPORT_ATTEMPTS + 1):
+        revision = ledger.revision
+        records = tuple(ledger.list_records())
+        intents = {record.task_id: ledger.get_intent(record.task_id) for record in records}
+        issues = _issue_index(client, config.repository)
+        if ledger.revision == revision:
+            return _verify_remote_records(config, records, intents, issues)
+        if attempt < EXPORT_ATTEMPTS:
+            _pause(ledger, attempt)
+    raise StateError(
+        "the ledger changed during export; run again",
+        detail=(
+            f"the remote document moved under {EXPORT_ATTEMPTS} consecutive reads of "
+            f"{config.repository}'s state ref; nothing was exported, so the stream cannot be "
+            "mistaken for a complete snapshot"
+        ),
+    )
+
+
+def _verify_remote_records(
+    config: Config,
+    records: tuple[Record, ...],
+    intents: Mapping[str, Intent | None],
+    issues: Mapping[int, IssueInfo],
+) -> ExportResult:
+    """Run the verification chain over one coherent snapshot (any failure is fatal).
+
+    The **record** is the carrier: the issue number comes from its evidence
+    (:func:`_recorded_issue_number`), never from ``intent.issue_number``.  The intent's issue
+    fields are verification bookkeeping written by the scanner at the same time; they are not
+    consulted to locate the carrier, so a pair that disagrees cannot redirect the export to
+    another issue (the record is the authority for "which issue the ledger recorded").
+    """
+    tasks: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for record in records:
+        task_id = record.task_id
+        intent = intents.get(task_id)
+        if intent is None:
+            raise StoreCorruptionError(
+                "a disposition record has no intent",
+                detail=f"{task_id}: the record cannot be verified, so nothing is exported",
+            )
+        if intent.state != "verified":
+            skipped.append(
+                _skip(
+                    task_id,
+                    SKIP_NOT_VERIFIED,
+                    f"its intent is {intent.state!r}; only a verified intent's issue counts as recorded",
+                )
+            )
+            continue
+        if intent.verified_at is None or intent.body_digest is None:
+            raise StoreCorruptionError(
+                "a verified remote intent records no verification evidence",
+                detail=f"{task_id}: a verified intent must carry verified_at and body_digest",
+            )
+        number = _recorded_issue_number(record)
+        if number is None:
+            raise StoreCorruptionError(
+                "the disposition record carries no issue number or issue URL",
+                detail=f"{task_id}: the record cannot be associated with an issue",
+            )
+        issue = issues.get(number)
+        if issue is None:
+            raise StateError(
+                "the recorded issue is missing from the tracker",
+                detail=(
+                    f"{task_id}: {config.repository}#{number} is not returned by a complete issue "
+                    "walk; nothing was exported"
+                ),
+            )
+        if not _is_canonical_issue_url(issue.html_url, config.repository, number):
+            raise StateError(
+                "the recorded issue is not the canonical issue of the target repository",
+                detail=(
+                    f"{task_id}: the record points at {config.repository}#{number} but the issue "
+                    f"reports {issue.html_url!r}; expected exactly "
+                    f"https://github.com/{config.repository}/issues/{number} (GitHub canonical)"
+                ),
+            )
+        if issue.state == "closed":
+            skipped.append(
+                _skip(
+                    task_id,
+                    SKIP_ISSUE_CLOSED,
+                    f"the recorded issue {config.repository}#{number} is closed; a closed task is "
+                    "not re-executed",
+                )
+            )
+            continue
+        if issue.state != "open":
+            raise StateError(
+                "the recorded issue has an unverifiable state",
+                detail=(
+                    f"{task_id}: {config.repository}#{number} reports state {issue.state!r}; only "
+                    "'open' may be exported and 'closed' is a skip"
+                ),
+            )
+        materialised = _recover_remote_payload(issue, config, intent, task_id)
+        if materialised is None:
+            skipped.append(
+                _skip(
+                    task_id,
+                    SKIP_MAINTAINER,
+                    "a maintainer task's id can only be verified with a trusted key this milestone "
+                    "does not have",
+                )
+            )
+            continue
+        source = materialised.get("source")
+        if source == taskgen.SOURCE_MAINTAINER:
+            skipped.append(
+                _skip(
+                    task_id,
+                    SKIP_MAINTAINER,
+                    "a maintainer task's id can only be verified with a trusted key this milestone "
+                    "does not have",
+                )
+            )
+            continue
+        if source != taskgen.SOURCE_UPSTREAM:
+            raise ContractError(
+                "the recorded task has an unknown source",
+                detail=f"{task_id}: {source!r} is not a contract source",
+            )
+        if materialised.get("repository") != config.repository:
+            skipped.append(
+                _skip(
+                    task_id,
+                    SKIP_FOREIGN,
+                    f"the task targets {materialised.get('repository')!r}, not {config.repository!r}",
+                )
+            )
+            continue
+        recovered_digest = payload_digest(materialised)
+        if recovered_digest != intent.payload_digest:
+            raise ContractError(
+                "the recovered payload no longer matches its recorded digest",
+                detail=(
+                    f"{task_id}: payload digest {recovered_digest[:12]}… != recorded "
+                    f"{intent.payload_digest[:12]}…"
+                ),
+            )
+        _require_remote_identity(record, materialised)
+        if record.task_id in seen:  # pragma: no cover - records are keyed by task id
+            raise ContractError("duplicate task_id in the ledger", detail=record.task_id)
+        seen.add(record.task_id)
+        tasks.append(materialised)
+    return ExportResult(config.repository, tuple(tasks), tuple(skipped))
+
+
+def _issue_index(client: GitHubClient, repository: str) -> dict[int, IssueInfo]:
+    """Every issue of ``repository`` by number (all states, complete pagination, PRs excluded).
+
+    The walk is complete to exhaustion: a pagination loop raises in the client instead of
+    returning a short list, so "the issue is missing" cannot be a truncated page.  Only one
+    issue per number exists, and only the number a trusted record points at is a carrier; a
+    second issue carrying the same task id is ignored here (``reconcile`` reports it).
+    """
+    index: dict[int, IssueInfo] = {}
+    for issue in client.iter_issues(repository, state="all"):
+        if issue.is_pull_request:
+            continue
+        index[issue.number] = issue
+    return index
+
+
+def _recover_remote_payload(
+    issue: IssueInfo,
+    config: Config,
+    intent: Intent,
+    task_id: str,
+) -> dict[str, Any] | None:
+    """Prove the issue body is still the verified body and parse the envelope.
+
+    ``digest_text`` is the drift anchor the trusted scanner recorded when it verified the issue,
+    so an edited body — one character anywhere, inside or outside the envelope — is refused
+    before the parser ever sees it.  A body that hashes correctly is then parsed by the
+    authoritative parser.  A maintainer envelope (whose id cannot be verified without a trusted
+    key) returns ``None``: the caller reports the ruled ``maintainer-source`` skip instead of
+    trusting it.
+
+    The parser is called without ``expected_repository`` on purpose: the payload's target is
+    checked by the caller so that a body naming another repository is the ruled
+    ``foreign-repository`` skip, exactly like the local path, instead of a parser error.
+    """
+    body = issue.body or ""
+    body_digest = digest_text(body)
+    if body_digest != intent.body_digest:
+        raise ContractError(
+            "the recorded issue body no longer matches its verified digest",
+            detail=(
+                f"{task_id}: {config.repository}#{issue.number} body digest "
+                f"{body_digest[:12]}… != recorded {str(intent.body_digest)[:12]}…; the issue was "
+                "edited after it was verified"
+            ),
+        )
+    try:
+        return taskgen.parse_issue_body(body)
+    except ContractError as exc:
+        if exc.message == _MAINTAINER_IDENTITY_REFUSAL:
+            return None
+        raise ContractError(
+            "the recorded issue body is not a valid task envelope",
+            detail=f"{task_id}: {config.repository}#{issue.number}: {exc.message}",
+        ) from exc
+
+
+def _require_remote_identity(record: Record, materialised: Mapping[str, Any]) -> None:
+    """The contract/identity step of the chain: schema, recomputed id, and the record's id."""
+    contracts.validate(materialised, "task")
+    contracts.verify_task_identity(materialised)
+    if materialised["task_id"] != record.task_id:
+        raise ContractError(
+            "the issue envelope identity does not match its record",
+            detail=f"{record.task_id}: the envelope carries {materialised['task_id']}",
+        )
+
+
+def _pause(ledger: Ledger, attempt: int) -> None:
+    """Sleep the ledger's bounded CAS backoff before re-reading the changed document."""
+    backoff = getattr(ledger, "backoff", None)
+    delay = float(backoff(attempt)) if callable(backoff) else 0.0
+    if delay > 0:
+        time.sleep(delay)
+
+
+def export_jsonl(
+    config: Config,
+    ledger: Ledger | None,
+    client: GitHubClient | None = None,
+) -> Iterator[str]:
     """One contract task per line for every recorded task, in ledger order."""
-    return export_tasks(config, ledger).lines()
+    return export_tasks(config, ledger, client).lines()
 
 
 def _skip(task_id: str, reason: str, detail: str) -> dict[str, Any]:
@@ -887,7 +1202,13 @@ def _record_findings(
 
 
 def _recorded_issue_number(record: Record) -> int | None:
-    """The issue number a record points at (``issue_number`` evidence, else the URL's number)."""
+    """The issue number a record points at (``issue_number`` evidence, else the URL's number).
+
+    This is the **carrier** of the task: ``export`` looks the payload up by this number only.  The
+    intent's ``issue_number``/``issue_url`` are not consulted here, so a lagging or disagreeing
+    copy in the intent cannot redirect the export to another issue (the record is the authority
+    for what the ledger recorded).
+    """
     value = record.evidence.get("issue_number")
     if isinstance(value, int) and not isinstance(value, bool):
         return value
@@ -897,6 +1218,29 @@ def _recorded_issue_number(record: Record) -> int | None:
         if match is not None:
             return int(match.group(1))
     return None
+
+
+def _is_canonical_issue_url(value: object, repository: str, number: int) -> bool:
+    """Whether ``value`` is exactly ``https://github.com/{repository}/issues/{number}``.
+
+    GitHub's ``html_url`` is the API-canonical form, so the association check is stricter than
+    "the owner/repo string matches": the scheme, the fixed host, the ``/issues/`` segment and the
+    recorded number are all required, and a query string or fragment is refused.  The repository
+    part is compared case-insensitively because GitHub names are case-insensitive while the API
+    may return its own canonical casing.  A foreign host or a ``/pull/<n>`` URL is therefore a
+    fatal association error, never a silently accepted carrier.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:  # pragma: no cover - urlsplit rejects only malformed brackets
+        return False
+    if parts.scheme != "https" or parts.netloc.casefold() != "github.com":
+        return False
+    if parts.query or parts.fragment:
+        return False
+    return parts.path.casefold() == f"/{repository}/issues/{number}".casefold()
 
 
 def _finding(
@@ -958,6 +1302,7 @@ __all__ = [
     "CURSOR_NONE",
     "CURSOR_NOT_OBSERVABLE",
     "CURSOR_RECORDED",
+    "EXPORT_ATTEMPTS",
     "ExportResult",
     "FINDING_CURSOR_WITHOUT_RECORD",
     "FINDING_ISSUE_WITHOUT_RECORD",
@@ -971,6 +1316,7 @@ __all__ = [
     "LEASE_NOT_OBSERVABLE",
     "REPORT_VERSION",
     "SKIP_FOREIGN",
+    "SKIP_ISSUE_CLOSED",
     "SKIP_MAINTAINER",
     "SKIP_NOT_VERIFIED",
     "StreamTarget",

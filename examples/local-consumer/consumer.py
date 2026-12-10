@@ -5,8 +5,16 @@ What this example is
 --------------------
 A complete, reviewable implementation of the consumer half of the issue-task protocol: it
 reads one contract task per line on **stdin**, verifies it three ways (contract schema,
-deterministic identity, and the trusted local ledger), claims it in its own SQLite store
+deterministic identity, and the trusted ledger), claims it in its own SQLite store
 with a single-writer OS lock, writes the two artefacts an executor needs, and **stops**.
+
+The trusted ledger is whichever the configuration selects: a local SQLite file
+(``state_mode = "local"``) or the ``upstream-state`` document (``state_mode = "remote"``),
+opened read-only with ordinary ``GET`` requests. With remote state the export recovers each
+payload from the target repository issue; this consumer re-reads the same document to prove
+that the intent is still ``verified``, that a disposition is still recorded and that the
+payload digest matches, so it never trusts the pipe, and the target/upstream allow-list
+checks are identical in both modes.
 
 The two artefacts are the whole compatibility contract with any local executor (including an
 existing Dispatcher):
@@ -83,6 +91,7 @@ from upstream_sync.errors import (
 from upstream_sync.ledger import (
     DEFAULT_LEASE_SECONDS,
     OSFileLock,
+    RemoteLedger,
     payload_digest,
     validate_lease_seconds,
 )
@@ -483,8 +492,8 @@ def verify_task(
         raise StateError(
             "the trusted ledger is missing, so the task cannot be verified",
             detail=(
-                f"{task_id}: this consumer verifies the local SQLite ledger; a remote state mode "
-                "or a fresh machine has none"
+                f"{task_id}: this consumer verifies the configured ledger; a fresh machine has no "
+                "local ledger file and a remote ledger needs read access to the target"
             ),
         )
     intent = ledger.get_intent(task_id)
@@ -682,7 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--state",
         default=None,
         metavar="PATH",
-        help="override the local ledger path used to verify the tasks (state_mode = local)",
+        help="override the local ledger path used to verify the tasks (state_mode = local only)",
     )
     parser.add_argument(
         "--dry-run",
@@ -870,11 +879,13 @@ def _require_local_deployment(config: Config) -> None:
     * ``execution_owner = "cloud"`` -- the queue belongs to the cloud executor; two executors
       never consume one repository's queue, so this example must not claim from it;
     * ``execution_owner = "disabled"`` -- ``disabled`` is not an authorization to auto-execute:
-      nothing may claim the queue until an operator names a local executor;
-    * ``state_mode`` must stay ``local`` -- this example verifies every payload against the
-      local SQLite ledger; the remote ``upstream-state`` document stores digests only, so it
-      cannot verify an exported task (that is a separate follow-up, not a licence to skip the
-      check).
+      nothing may claim the queue until an operator names a local executor.
+
+    The check is made from the configuration this process loads itself, at claim time.  A
+    successful ``export`` is never an authorization: ``export`` only proves the task is
+    recorded, this gate is what proves the queue may be claimed here.  ``state_mode`` is not an
+    authorization either -- local and remote state verify through the same trusted-ledger
+    checks (:func:`verify_task`).
     """
     if config.execution_owner == "cloud":
         raise PolicyError(
@@ -894,18 +905,24 @@ def _require_local_deployment(config: Config) -> None:
                 "'disabled' means no executor may consume the queue"
             ),
         )
-    if config.state_mode != "local":
-        raise PolicyError(
-            "refusing to claim tasks without a local ledger",
-            detail=(
-                "state_mode is 'remote': the payload digests live on the upstream-state ref, so a "
-                "local consumer cannot verify the exported tasks; use state_mode = 'local'"
-            ),
-        )
 
 
 def _open_ledger(config: Config, state_path: str | None) -> Any | None:
-    """Open the trusted local ledger read-only (``None`` when it does not exist yet)."""
+    """Open the trusted ledger read-only (``None`` when a local ledger does not exist yet).
+
+    A local ledger is opened read-only, creating nothing.  Remote state is the
+    ``upstream-state`` document, opened on the ordinary client: the dedicated
+    ``UPSTREAM_SYNC_STATE_TOKEN`` only authorizes *writes* and is deliberately not consulted
+    by a read-only consumer.  A missing payload/intent is refused by :func:`verify_task`, so a
+    missing document is "the ledger does not know this task", never a silent success.
+    """
+    if config.state_mode == "remote":
+        if state_path is not None:
+            raise UsageError(
+                "--state is only valid with state_mode = 'local'",
+                detail="the remote ledger lives on the upstream-state ref; its location is not configurable",
+            )
+        return RemoteLedger(runtime.build_client(), config.repository)
     path = Path(state_path) if state_path is not None else runtime.default_local_state_path(config)
     if not path.is_file():
         return None

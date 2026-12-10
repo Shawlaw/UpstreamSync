@@ -1189,6 +1189,20 @@ class GitHubClient:
         The read requires a token: without credentials a 404 cannot be
         distinguished from a permission failure, and treating "inaccessible" as
         "empty" would let a later write clobber real state.
+
+        A 404 on the document path is resolved before "no ledger yet" is returned.  GitHub may
+        answer ``403`` *or* ``404`` on this endpoint when the token cannot read the repository's
+        contents (it depends on the token type and the repository's visibility), so both are
+        treated here as "cannot read": after the repository itself proves visible and non-empty,
+        the contents root of the default branch is read.  A ``403``/``404`` there is an
+        :class:`~upstream_sync.errors.AuthError` (a read-only token needs ``Contents: read``),
+        never an empty ledger.  An empty repository (``size == 0``) has no commits and therefore
+        cannot have a state ref, so ``None`` stays correct for it.  The extra reads only happen
+        while the ledger is absent; the write path is unchanged.
+
+        Residual: an empty repository (``size == 0``) is trusted without the readability probe
+        because it cannot contain a ledger, so a non-empty repository that GitHub reports with a
+        stale ``size`` of 0 would still read as "no ledger yet" (not observed in practice).
         """
         repo_path = self._repo_path(repo)
         self._require_token("read the state ledger")
@@ -1201,9 +1215,28 @@ class GitHubClient:
         if response.status == 404:
             # Distinguish "no ledger yet" from "repository is not visible to this
             # token": a typo in the target must not look like empty state and let a
-            # later write create a ledger in the wrong place.  The extra read only
-            # happens while the ledger is absent.
-            self.get_repo(repo)
+            # later write create a ledger in the wrong place.  The extra reads only
+            # happen while the ledger is absent.
+            repository = self._get_mapping(f"/repos/{repo_path}", context=f"{context} repository")
+            repo_info(repository, repo)  # canonical name/default branch, exactly like get_repo
+            size = _require_int(repository, "size", context)
+            if size < 0:
+                raise NetworkError(f"{context}: repository field 'size' is negative", detail=str(size))
+            if size == 0:
+                # An empty repository has no commits and therefore no state ref.
+                return None
+            root = self._send("GET", self._url(f"/repos/{repo_path}/contents"))
+            if root.status in (403, 404):
+                raise AuthError(
+                    "the token cannot read this repository's contents",
+                    detail=(
+                        f"{context}: the upstream-state document is absent and the contents root "
+                        f"answered HTTP {root.status} for a non-empty repository; a read-only "
+                        "operation needs a token with Contents: read (GitHub answers 403 or 404 "
+                        "here depending on the token type, so both mean 'cannot read')"
+                    ),
+                )
+            self._raise_for_status(root, f"{context} access check")
             return None
         self._raise_for_status(response, context)
         payload = self._as_mapping(response, context)

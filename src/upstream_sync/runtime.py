@@ -107,10 +107,12 @@ def open_ledger(
     the returned ledger's client only: the remote ledger gets its own
     :class:`~upstream_sync.github.api.GitHubClient` so the ``upstream-state`` writes are
     the only writes carrying that dedicated token.  Everything else keeps ``client``.
-    The one exception is a read-only ``GET /repos/<target>`` that
+    The exceptions are the read-only requests
     :meth:`~upstream_sync.github.api.GitHubClient.read_state_ledger` issues while the
-    ledger document does not exist yet, to tell "no ledger" apart from "repository not
-    visible"; it is a read and uses the dedicated client because it is part of the
+    ledger document does not exist yet: ``GET /repos/<target>`` (repository visible and
+    non-empty) and ``GET /repos/<target>/contents`` (contents readable), which tell
+    "no ledger" apart from "repository not visible" and from "token cannot read
+    contents"; both are reads and use the dedicated client because they are part of the
     ledger's own read path.
     """
     if not isinstance(config, Config):

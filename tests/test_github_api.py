@@ -900,8 +900,9 @@ def test_u02_state_ledger_update_without_existing_document_fails() -> None:
             expected_sha=fake_sha("missing-blob"),
             message="ledger: update",
         )
-    # Contents 404 (absent ledger) plus the repository visibility check.
-    assert [request.method for request in fake.requests] == ["GET", "GET"]
+    # Contents 404 (absent ledger), the repository visibility check and the contents-root
+    # readability probe.
+    assert [request.method for request in fake.requests] == ["GET", "GET", "GET"]
 
 
 def test_u02_state_ledger_absent_but_repo_missing_is_not_empty_state() -> None:
@@ -911,6 +912,63 @@ def test_u02_state_ledger_absent_but_repo_missing_is_not_empty_state() -> None:
     with pytest.raises(NotFoundError):
         client.read_state_ledger("Octo/Missing")
     assert fake.requests[0].path == "/repos/Octo/Missing/contents/.upstream-sync/state.json"
+
+
+def test_u02_state_ledger_unreadable_contents_404_is_an_auth_error() -> None:
+    """A visible repo whose contents this token cannot read must never look like "no ledger"."""
+    fake = FakeGitHub()
+    fake.add_repo("Octo/Private", visibility="private")
+    fake.queue("GET", "/repos/Octo/Private/contents", (404, {"message": "Not Found"}))
+    client = _client(fake)
+
+    with pytest.raises(AuthError, match="cannot read this repository's contents") as excinfo:
+        client.read_state_ledger("Octo/Private")
+    assert "Contents: read" in str(excinfo.value.detail)
+    assert [request.method for request in fake.requests] == ["GET", "GET", "GET"]
+
+
+def test_u02_state_ledger_unreadable_contents_403_is_an_auth_error() -> None:
+    """GitHub may answer 403 *or* 404 here depending on the token type; both mean "cannot read"."""
+    fake = FakeGitHub()
+    fake.add_repo("Octo/Private", visibility="private")
+    fake.queue(
+        "GET",
+        "/repos/Octo/Private/contents",
+        (403, {"message": "Resource not accessible by integration"}),
+    )
+    client = _client(fake)
+
+    with pytest.raises(AuthError, match="cannot read this repository's contents"):
+        client.read_state_ledger("Octo/Private")
+
+
+def test_u02_state_ledger_absent_on_empty_repository_is_none() -> None:
+    """An empty repository has no commits and therefore no state ref: "no ledger yet" is true."""
+    fake = FakeGitHub()
+    fake.add_repo("Octo/Empty", with_initial_commit=False)
+    client = _client(fake)
+
+    assert client.read_state_ledger("Octo/Empty") is None
+    # The readability probe is unnecessary here: size 0 already proves there can be no ref.
+    assert [request.path for request in fake.requests] == [
+        "/repos/Octo/Empty/contents/.upstream-sync/state.json",
+        "/repos/Octo/Empty",
+    ]
+
+
+def test_u02_state_ledger_absent_on_readable_repository_is_none() -> None:
+    """A readable non-empty repository with no document is "no ledger yet" (one extra read)."""
+    fake = FakeGitHub()
+    fake.add_repo("Octo/Target")
+    client = _client(fake)
+
+    assert client.read_state_ledger("Octo/Target") is None
+    assert [request.path for request in fake.requests] == [
+        "/repos/Octo/Target/contents/.upstream-sync/state.json",
+        "/repos/Octo/Target",
+        "/repos/Octo/Target/contents",
+    ]
+    assert {request.method for request in fake.requests} == {"GET"}
 
 
 def test_u02_state_ledger_rejects_bad_base64() -> None:

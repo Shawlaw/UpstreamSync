@@ -111,8 +111,9 @@ def test_runtime_open_ledger_remote_reads_without_writing(tmp_path: Path) -> Non
     finally:
         ledger.close()
     # The absent document is disambiguated from "repository not visible" by one
-    # extra repository read; both requests are reads.
-    assert [request.method for request in fake.requests] == ["GET", "GET"]
+    # extra repository read, and from "cannot read contents" by the contents-root
+    # readability probe; all three requests are reads.
+    assert [request.method for request in fake.requests] == ["GET", "GET", "GET"]
     assert not any(request.method == "PUT" for request in fake.requests)
 
 
@@ -197,7 +198,7 @@ def test_runtime_open_ledger_read_only_remote_is_a_read_only_backend() -> None:
         ledger.close()
     # No state document is created and nothing but GETs was sent.
     assert STATE_REF not in fake.repo(TARGET).files
-    assert [request.method for request in fake.requests] == ["GET", "GET"]
+    assert [request.method for request in fake.requests] == ["GET", "GET", "GET"]
 
 
 def test_runtime_remote_ledger_has_no_lease_reclaimer_by_default() -> None:

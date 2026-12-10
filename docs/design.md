@@ -38,7 +38,7 @@ The CLI (`upstream_sync.cli`) is the only supported integration surface:
 | `scan --config PATH --dry-run` | Perform the real read-only API calls and print the plan `--apply` would execute. Writes nothing: no issue, cursor, ledger file or directory. |
 | `scan --config PATH --apply` | Create issues and advance the ledger through the ordered scan protocol. |
 | `status --config PATH` | Read-only projection of cursors, intents, records, blocked tasks and the ledger revision. |
-| `export --config PATH --format jsonl\|json` | Read-only export of recorded contract tasks for a local consumer. |
+| `export --config PATH --format jsonl\|json` | Read-only export of recorded contract tasks for a local consumer; from a local ledger's payload or from the target issue a trusted remote record points at (digest-checked chain, no partial stream). |
 | `reconcile --config PATH` | Read-only comparison of the ledger with the target repository's issues; reports drift and exits non-zero, never repairs it. |
 | `contract verify [--path DIR] [--against DIR]` | Verify the frozen contract bundle, and optionally prove a vendored copy is identical. |
 | `contract show` | Print the contract manifest as JSON. |
@@ -204,9 +204,20 @@ document is committed to a dedicated `upstream-state` ref, never to the default 
   re-read and re-applied against fresh state a bounded number of times (never last-write-wins);
 * deterministic bytes (sorted, compact JSON with a trailing newline) so a state diff is reviewable;
 * public metadata only: cursors, intent bookkeeping and disposition records, with task payloads
-  reduced to digests. Private content must not enter the document;
+  reduced to digests. Private content must not enter the document. Because the payload is not
+  stored, an `export` from remote state recovers it from the target issue the trusted record
+  points at and re-proves the association, the body digest, the payload digest and the identity
+  before emitting anything; that read is `GET`-only and needs no state write token;
 * a document schema version that older builds can read and upgrade in memory, and unknown
   versions are refused rather than guessed.
+
+A remote `export` reads that document through independent `GET`s, so its snapshot is bracketed by
+the monotonic `revision` — which moves on every ledger content mutation — rather than by a
+transaction; a writer that committed in between is detected and the export restarts. The other
+read-only projections (`status`, `reconcile`) do **not** re-read the revision: they are recent
+views of the document, not atomic snapshots. A writer **lease** taken while a read-only projection
+runs does not move the revision and is therefore not claimed to be observable: the consumer
+re-verifies task state, the claim store and the lease at claim time.
 
 Writing that ref needs `contents: write` for the ledger write only. A GitHub Actions job cannot
 scope its job token to a single step, so the workflow does not grant it; the caller supplies a

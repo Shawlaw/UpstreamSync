@@ -610,7 +610,7 @@ def test_u08_export_rejects_a_payload_that_changed_after_it_was_recorded(tmp_pat
 
 
 def test_u08_export_fails_closed_when_the_ledger_has_no_payload(tmp_path: Path) -> None:
-    """The remote ledger stores digests only, so export there must refuse (exit 6)."""
+    """A local ledger that reports no payload cannot be verified (the real store always keeps it)."""
     config = _config(tmp_path)
     task = _task()
     task_id = task["task_id"]

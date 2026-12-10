@@ -25,9 +25,12 @@ Command surface (see ``docs/architecture.md`` for the module contract):
   ``state_mode = "remote"``).
 * ``upstream-sync status|export|reconcile`` — the read-only local-consumer projections
   (``report.py``).  They never create an issue, a cursor, a state file or a lease: a local
-  ledger is opened read-only and a missing file is "no state yet" (exit 0).  ``status``
+  ledger is opened read-only and a missing file is "no state yet" (exit 0), while a remote
+  ledger is read through ``GET`` requests only.  ``status``
   reports cursors, intents by state, records, blocked tasks and the ledger revision;
-  ``export`` emits one validated contract task per line (``jsonl``) or a JSON envelope;
+  ``export`` emits one validated contract task per line (``jsonl``) or a JSON envelope — from
+  the local ledger's payload, or from the target repository issue a trusted remote record
+  points at, after re-proving the whole chain (a failed check prints no task at all);
   ``reconcile`` compares the target repository's issues with the ledger and exits 6 when it
   finds drift, without ever repairing it.  ``--state PATH`` overrides the local ledger path
   for all three (it is a usage error in ``state_mode = "remote"``).
@@ -45,8 +48,15 @@ from collections.abc import Callable, Mapping, Sequence
 
 from . import CONTRACT_VERSION, __version__, contracts, report, runtime
 from .config import Config, load_config, write_example_config
-from .errors import EXIT_INTERNAL, EXIT_OK, ContractError, UpstreamSyncError, UsageError
-from .ledger import Ledger
+from .errors import (
+    EXIT_INTERNAL,
+    EXIT_OK,
+    ConfigError,
+    ContractError,
+    UpstreamSyncError,
+    UsageError,
+)
+from .ledger import Ledger, RemoteLedger
 from .scan import ScanReport, run_scan
 
 PROG = "upstream-sync"
@@ -346,6 +356,25 @@ def _open_read_state(config: Config, state_path: str | None, client: object | No
     return runtime.open_ledger(config, state_path=state_path, client=client, read_only=True)
 
 
+def _open_export_state(config: Config, state_path: str | None, client: object | None = None) -> Ledger | None:
+    """Open the ledger ``export`` reads, without ever touching the state write token.
+
+    ``export`` is a read-only projection and must not require (or even read) the dedicated
+    ``UPSTREAM_SYNC_STATE_TOKEN``: that token exists for the ``upstream-state`` writes only
+    (``runtime.open_ledger`` wires it for a mutating caller).  A remote export therefore builds
+    the read-only backend on the ordinary client directly; both backends answer reads with
+    ``GET`` requests only.
+    """
+    if config.state_mode == "remote":
+        if client is None:
+            raise ConfigError(
+                "export from remote state requires a GitHub client",
+                detail="the payload is recovered from the target repository's issues",
+            )
+        return RemoteLedger(client, config.repository)
+    return _open_read_state(config, state_path)
+
+
 def _close_ledger(ledger: Ledger | None) -> None:
     if ledger is not None:
         ledger.close()
@@ -449,9 +478,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_export(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     _reject_state_option(config, args.state)
-    ledger = _open_read_state(config, args.state)
+    client = runtime.build_client() if config.state_mode == "remote" else None
+    ledger = _open_export_state(config, args.state, client)
     try:
-        result = report.export_tasks(config, ledger)
+        result = report.export_tasks(config, ledger, client)
     finally:
         _close_ledger(ledger)
     if args.json or args.format == "json":
@@ -654,8 +684,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Read-only export of the recorded contract tasks of the target repository. Every "
             "line is a task payload re-validated against task.schema.json and re-identified with "
             "contracts.verify_task_identity; a payload that fails is an error (exit 3), never a "
-            "silent skip. Maintainer tasks are skipped in this milestone (they need a trusted "
-            "key) and are reported on stderr."
+            "silent skip. With state_mode = 'remote' the payload is recovered from the issue the "
+            "verified remote record points at and the body digest, payload digest, identity and "
+            "ledger revision are re-proven; any failure prints no task at all. Maintainer tasks "
+            "and closed issues are skipped in this milestone and reported on stderr."
         ),
     )
     _add_config_argument(export_parser)

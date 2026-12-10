@@ -11,8 +11,47 @@ require the operator's explicit authorization.
 
 ## [Unreleased]
 
-### Changed
+### Added
 
+- **Task export from remote state.** `upstream-sync export` now works with
+  `state_mode = "remote"`. The remote `upstream-state` document keeps its digest-only shape: the
+  payload is recovered from the target repository issue the trusted record points at, and the
+  full chain is re-proven — intent `verified` with `verified_at`/`body_digest`, the recorded
+  issue present in a complete all-states issue walk (a missing issue is an error, never a skip),
+  the issue URL being exactly `https://github.com/<target>/issues/<recorded number>`,
+  `digest_text(body)` equal to the recorded `body_digest` (every body edit is detected), the
+  authoritative envelope parse, the local source/repository filters, `payload_digest` equal to the
+  recorded digest, the task schema, `verify_task_identity` and
+  `payload["task_id"] == record.task_id`. Anything that cannot be
+  proven makes the command exit non-zero (`6` for a missing issue / moved ledger, `3` for an
+  envelope/schema/identity/digest mismatch) and print **no task at all** — never a skipped line
+  and never a partial stream. The remote document is one snapshot: if its revision moves during
+  the export the whole run restarts (at most three attempts, then a retryable exit `6`) instead
+  of mixing two revisions. Only the ruled skip categories (`maintainer-source`,
+  `foreign-repository`, `intent-not-verified` and the new `issue-closed`) leave the exit code
+  unchanged. A remote export issues `GET` requests only and never needs (or reads) the dedicated
+  `UPSTREAM_SYNC_STATE_TOKEN` write token; a recording transport in the test suite proves it.
+- **The example local consumer supports remote state.** `examples/local-consumer/consumer.py`
+  no longer requires `state_mode = "local"`: with remote state it verifies each task against the
+  `upstream-state` document it loads itself (read-only `GET`s) and claims exactly as before. The
+  four supported topologies (local/local, cloud/remote + local executor, cloud/remote + cloud
+  executor, cloud/remote + execution disabled) are exercised end to end with the real CLI and a
+  real consumer subprocess against an in-memory transport. One authoritative local Dispatcher
+  with its shared claim store is supported; cross-machine distributed leases are not claimed.
+
+### Fixed
+
+- **A missing remote ledger is not an empty one when the token cannot read contents.** A `404` on
+  the `upstream-state` document path used to be resolved by a repository read alone, so a visible
+  repository whose contents the token could not read looked like "no ledger yet": a read-only
+  projection reported zero tasks and a consumer saw an empty queue. The read-only path now proves
+  the repository is empty (`size == 0`, no commits — no state ref can exist) or that the contents
+  root of the default branch is readable; a `403`/`404` there is an authentication error (exit
+  `5`) that names the missing `Contents: read` permission (GitHub answers `403` or `404` here
+  depending on the token type, so both are treated as "cannot read"). The write path is unchanged
+  and the extra read only happens while the ledger is absent.
+
+### Changed
 - **`scan_owner` and `execution_owner` are independent roles.** The scanner of the upstreams and
   the consumer of the task queue are configured separately, each `local`, `cloud` or `disabled`;
   every one of the nine combinations is a valid configuration, including **cloud scanner + local
@@ -25,10 +64,8 @@ require the operator's explicit authorization.
   deployment used to be expressed as `scan_owner = "local"` with `execution_owner = "disabled"`;
   that configuration still loads, but `execution_owner = "disabled"` no longer authorizes
   claiming (it is a policy refusal, exit `7`), and `scan_owner` is never consulted for claiming.
-  `execution_owner = "cloud"` keeps refusing a local claim. The example consumer still requires
-  `state_mode = "local"`, because it verifies payloads against the local ledger; a
-  cloud-scanner deployment keeps its state remotely and the example consumer refuses that mode
-  until a digest-verified export through the target's issues is implemented.
+  `execution_owner = "cloud"` keeps refusing a local claim. `state_mode` is not an authorization
+  either: it only selects where the ledger lives, and both backends are verified by the consumer.
 
 ## [1.0.0rc1] — not released
 
@@ -140,8 +177,9 @@ consumer surface, and the packaging/documentation needed to hand it to another r
   (`resolve_block`) as documented in the runbook; a CLI wrapper is future work.
 - **Maintainer-source tasks are not exported.** Their identity needs a trusted key this milestone
   does not have; they are reported as skipped instead of silently emitted.
-- **`export` needs a local ledger.** The remote document stores payload digests only, so a
-  `state_mode = "remote"` export fails closed (`6`) rather than emitting unverifiable tasks.
+- **A remote export reads the target's issues.** With `state_mode = "remote"` the payload comes
+  from the issued envelope, so `export` performs one fully paginated issue walk in addition to
+  the `upstream-state` read; it still writes nothing.
 - **macOS is untested.** CI covers Linux and Windows (Python 3.12/3.13); the release job runs on
   Ubuntu.
 - **PyPI classifiers still say "Development Status :: 3 - Alpha".** This task changed only the
