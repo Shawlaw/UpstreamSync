@@ -12,6 +12,7 @@ code — the import-surface test proves it cannot even reach ``subprocess`` or a
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import importlib.util
 import io
@@ -29,8 +30,16 @@ from support.fake_github import FakeGitHub, FakeTransport
 from support.gitgraph import make_client
 
 from upstream_sync import CONTRACT_VERSION, contracts, report, taskgen
+from upstream_sync.cli import main as cli_main
 from upstream_sync.config import Config, load_config
-from upstream_sync.ledger import LeaseConflictError, LocalLedger
+from upstream_sync.github.api import STATE_LEDGER_PATH, STATE_REF
+from upstream_sync.ledger import (
+    LeaseConflictError,
+    LocalLedger,
+    RemoteLedger,
+    digest_text,
+    payload_digest,
+)
 from upstream_sync.scan import run_scan
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +50,44 @@ REF = "refs/heads/main"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
+
+#: Test-only hook: a real consumer subprocess cannot reach the in-memory fake, so a generated
+#: ``sitecustomize`` installs the same fake ``runtime.build_client`` in the child process.  It is
+#: still an in-memory transport (no socket) and the child is a real ``python consumer.py``.
+_WORLD_ENV = "UPSTREAM_SYNC_TEST_WORLD"
+_SITECUSTOMIZE = """\
+import base64
+import json
+import os
+
+from support.fake_github import FakeGitHub, FakeTransport
+from upstream_sync import runtime
+from upstream_sync.github.api import GitHubClient
+
+
+def _install() -> None:
+    path = os.environ.get("UPSTREAM_SYNC_TEST_WORLD")
+    if not path:
+        return
+    with open(path, encoding="utf-8") as handle:
+        world = json.load(handle)
+    fake = FakeGitHub()
+    repo = fake.add_repo(world["repository"])
+    for issue in world["issues"]:
+        repo.issues.append(issue)
+    if world["document_b64"]:
+        repo.create_branch("upstream-state")
+        repo.add_file(
+            ".upstream-sync/state.json",
+            base64.b64decode(world["document_b64"]),
+            branch="upstream-state",
+        )
+    client = GitHubClient("unit-test-token", transport=FakeTransport(fake), sleep=lambda _delay: None)
+    runtime.build_client = lambda *args, **kwargs: client
+
+
+_install()
+"""
 
 _CONFIG = f"""\
 schema_version = "1.0.0"
@@ -199,7 +246,11 @@ def _cli_export(config: Config) -> str:
 
 
 def _run_consumer_process(
-    config: Config, *, stdin: str, extra: list[str]
+    config: Config,
+    *,
+    stdin: str,
+    extra: list[str],
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``consumer.py`` as a real subprocess, so the process exit code is what is asserted."""
     return subprocess.run(
@@ -209,9 +260,97 @@ def _run_consumer_process(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env=_clean_env(),
+        env=env if env is not None else _clean_env(),
         check=False,
     )
+
+
+def _world_harness(tmp_path: Path) -> Path:
+    """Write the child-process hook that installs the in-memory fake (see ``_SITECUSTOMIZE``)."""
+    directory = tmp_path / "world-harness"
+    directory.mkdir()
+    (directory / "sitecustomize.py").write_text(_SITECUSTOMIZE, encoding="utf-8")
+    return directory
+
+
+def _write_world(tmp_path: Path, fake: FakeGitHub) -> Path:
+    """Serialise one fake tracker (state document + issues) for a real child process."""
+    repo = fake.repo(TARGET)
+    entry = repo.files[STATE_REF][STATE_LEDGER_PATH]
+    world = {
+        "repository": TARGET,
+        "document_b64": base64.b64encode(entry.content).decode("ascii"),
+        "issues": [dict(issue) for issue in repo.issues],
+    }
+    path = tmp_path / "world.json"
+    path.write_text(json.dumps(world), encoding="utf-8")
+    return path
+
+
+def _world_env(harness: Path, world: Path) -> dict[str, str]:
+    environment = _clean_env()
+    environment[_WORLD_ENV] = str(world)
+    environment["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT / "tests"), str(harness)])
+    return environment
+
+
+def _seed_remote_ledger(client: Any, payload: dict[str, Any], *, issue_number: int = 7) -> str:
+    """Record one task in a real remote document; returns the issue body it was verified with."""
+    body = taskgen.render_issue_body(payload)
+    task_id = payload["task_id"]
+    issue_url = f"https://github.com/{TARGET}/issues/{issue_number}"
+    ledger = RemoteLedger(client, TARGET, sleep=lambda _delay: None, cas_backoff=0.0)
+    ledger.begin_intent(
+        task_id,
+        event_id=payload["upstream"]["event_id"],
+        repo=UPSTREAM,
+        ref=REF,
+        stream="commits",
+        payload_digest=payload_digest(payload),
+    )
+    ledger.mark_intent_creating(task_id)
+    ledger.mark_intent_created(task_id, issue_number, issue_url)
+    ledger.mark_intent_verified(task_id, "2024-01-01T00:00:00Z", digest_text(body))
+    ledger.record_disposition(
+        task_id,
+        "deferred",
+        evidence={
+            "event_id": payload["upstream"]["event_id"],
+            "issue_number": issue_number,
+            "issue_url": issue_url,
+        },
+    )
+    return body
+
+
+def _remote_config(
+    tmp_path: Path,
+    *,
+    execution_owner: str = "local",
+    name: str = "remote.toml",
+    mutate: Any | None = None,
+) -> Config:
+    """A real configuration file for the cloud-scanner + remote-state topologies."""
+    text = (
+        _CONFIG.replace('scan_owner = "local"', 'scan_owner = "cloud"')
+        .replace('execution_owner = "local"', f'execution_owner = "{execution_owner}"')
+        .replace('state_mode = "local"', 'state_mode = "remote"')
+    )
+    if mutate is not None:
+        text = mutate(text)
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return load_config(path)
+
+
+def _remote_export(monkeypatch: pytest.MonkeyPatch, config: Config, client: Any) -> str:
+    """The real CLI producer for remote state, against the in-memory fake (no socket)."""
+    monkeypatch.setattr("upstream_sync.runtime.build_client", lambda *args, **kwargs: client)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(io.StringIO()):
+        code = int(cli_main(["export", "--config", str(config.config_path), "--format", "jsonl"]))
+    assert code == 0
+    return buffer.getvalue()
 
 
 def _role_config(
@@ -617,6 +756,8 @@ def test_u08_local_consumer_refuses_a_cloud_owned_queue(
 # scan_owner and execution_owner are independent roles: claim authorization
 # --------------------------------------------------------------------------
 #: (scan_owner, execution_owner, state_mode, expected exit code, stderr needle)
+#: ``state_mode = "remote"`` topologies are covered by the dedicated tests below, because the
+#: consumer reads the remote document and a subprocess test needs the in-memory world harness.
 _ROLE_CLAIM_CASES = [
     # The documented local deployment: this machine scans and executes.
     ("local", "local", "local", 0, None),
@@ -633,10 +774,6 @@ _ROLE_CLAIM_CASES = [
     ("local", "disabled", "local", 7, "does not authorize execution"),
     ("cloud", "disabled", "local", 7, "does not authorize execution"),
     ("disabled", "disabled", "local", 7, "does not authorize execution"),
-    # The documented local deployment still needs a local ledger: payload verification.
-    ("local", "local", "remote", 7, "without a local ledger"),
-    # A remote ledger is refused whatever the owner roles say.
-    ("cloud", "local", "remote", 7, "without a local ledger"),
 ]
 
 
@@ -703,6 +840,166 @@ def test_roles_the_old_template_is_no_longer_an_authorization(
     assert "does not authorize execution" in result.stderr
     assert "execution_owner='disabled'" in result.stderr
     assert not (tmp_path / "claims.sqlite").exists()
+
+
+# --------------------------------------------------------------------------
+# the four documented topologies (real CLI export -> real consumer subprocess)
+# --------------------------------------------------------------------------
+def test_u11_topology_cloud_scanner_remote_state_local_executor_claims(
+    tmp_path: Path,
+    task: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The required topology: a cloud scanner keeps the state remotely, this machine executes it."""
+    config = _remote_config(tmp_path)
+    fake = FakeGitHub()
+    fake.add_repo(UPSTREAM)
+    fake.add_repo(TARGET)
+    client = make_client(FakeTransport(fake))
+    body = _seed_remote_ledger(client, task, issue_number=7)
+    fake.repo(TARGET).add_issue(number=7, title="upstream task", state="open", body=body)
+    harness = _world_harness(tmp_path)
+    world = _write_world(tmp_path, fake)
+
+    stdin = _remote_export(monkeypatch, config, client)
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "handoff"
+    result = _run_consumer_process(
+        config,
+        stdin=stdin,
+        extra=["--store", str(store), "--handoff-dir", str(handoff)],
+        env=_world_env(harness, world),
+    )
+    assert result.returncode == 0, result.stderr
+    rows = _claims(store)
+    assert len(rows) == 1
+    assert rows[0]["task_id"] == task["task_id"]
+    assert rows[0]["state"] == "CLAIMED"
+    assert (handoff / f"{task['task_id']}.task.json").is_file()
+    assert (handoff / f"{task['task_id']}.state.json").is_file()
+
+
+def test_u11_topology_cloud_scanner_remote_state_cloud_executor_refuses(
+    tmp_path: Path,
+    task: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``export`` succeeds for cloud-side tooling; the local consumer still refuses (exit 7)."""
+    config = _remote_config(tmp_path, execution_owner="cloud")
+    fake = FakeGitHub()
+    fake.add_repo(UPSTREAM)
+    fake.add_repo(TARGET)
+    client = make_client(FakeTransport(fake))
+    body = _seed_remote_ledger(client, task, issue_number=7)
+    fake.repo(TARGET).add_issue(number=7, title="upstream task", state="open", body=body)
+
+    stdin = _remote_export(monkeypatch, config, client)
+    assert stdin.count("\n") == 1
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "handoff"
+    result = _run_consumer_process(
+        config, stdin=stdin, extra=["--store", str(store), "--handoff-dir", str(handoff)]
+    )
+    assert result.returncode == 7, result.stderr
+    assert "cloud executor" in result.stderr
+    assert not store.exists()
+    assert not handoff.exists()
+
+
+def test_u11_topology_cloud_scanner_execution_disabled_refuses(
+    tmp_path: Path,
+    task: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``disabled`` is not an authorization: the export is a read-only projection, the claim is not."""
+    config = _remote_config(tmp_path, execution_owner="disabled")
+    fake = FakeGitHub()
+    fake.add_repo(UPSTREAM)
+    fake.add_repo(TARGET)
+    client = make_client(FakeTransport(fake))
+    body = _seed_remote_ledger(client, task, issue_number=7)
+    fake.repo(TARGET).add_issue(number=7, title="upstream task", state="open", body=body)
+
+    stdin = _remote_export(monkeypatch, config, client)
+    assert stdin.count("\n") == 1
+    store = tmp_path / "claims.sqlite"
+    result = _run_consumer_process(
+        config, stdin=stdin, extra=["--store", str(store), "--handoff-dir", str(tmp_path / "handoff")]
+    )
+    assert result.returncode == 7, result.stderr
+    assert "does not authorize execution" in result.stderr
+    assert not store.exists()
+
+
+def test_u11_topology_local_scanner_local_state_local_executor_claims(
+    tmp_path: Path,
+    task: dict[str, Any],
+    state_path: Path,
+    config: Config,
+) -> None:
+    """The unchanged local deployment: local SQLite ledger, real CLI, real consumer subprocess."""
+    _seed_ledger(state_path, task)
+    store = tmp_path / "claims.sqlite"
+    handoff = tmp_path / "handoff"
+    result = _run_consumer_process(
+        config,
+        stdin=_cli_export(config),
+        extra=["--store", str(store), "--handoff-dir", str(handoff)],
+    )
+    assert result.returncode == 0, result.stderr
+    rows = _claims(store)
+    assert [(row["task_id"], row["state"]) for row in rows] == [(task["task_id"], "CLAIMED")]
+    assert (handoff / f"{task['task_id']}.state.json").is_file()
+
+
+def test_u11_claim_is_refused_when_execution_owner_changes_between_export_and_claim(
+    tmp_path: Path,
+    task: dict[str, Any],
+    state_path: Path,
+    config: Config,
+) -> None:
+    """Authorization is re-evaluated at claim time from the configuration, never from the export."""
+    _seed_ledger(state_path, task)
+    stdin = _cli_export(config)
+    config.config_path.write_text(
+        _CONFIG.replace('execution_owner = "local"', 'execution_owner = "disabled"'), encoding="utf-8"
+    )
+    store = tmp_path / "claims.sqlite"
+    result = _run_consumer_process(
+        config, stdin=stdin, extra=["--store", str(store), "--handoff-dir", str(tmp_path / "handoff")]
+    )
+    assert result.returncode == 7, result.stderr
+    assert "does not authorize execution" in result.stderr
+    assert not store.exists()
+
+
+def test_u11_remote_claim_is_refused_when_execution_owner_changes_between_export_and_claim(
+    tmp_path: Path,
+    task: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same re-check for remote state: a successful remote export is not an authorization."""
+    config = _remote_config(tmp_path)
+    fake = FakeGitHub()
+    fake.add_repo(UPSTREAM)
+    fake.add_repo(TARGET)
+    client = make_client(FakeTransport(fake))
+    body = _seed_remote_ledger(client, task, issue_number=7)
+    fake.repo(TARGET).add_issue(number=7, title="upstream task", state="open", body=body)
+    stdin = _remote_export(monkeypatch, config, client)
+    config.config_path.write_text(
+        config.config_path.read_text(encoding="utf-8").replace(
+            'execution_owner = "local"', 'execution_owner = "cloud"'
+        ),
+        encoding="utf-8",
+    )
+    store = tmp_path / "claims.sqlite"
+    result = _run_consumer_process(
+        config, stdin=stdin, extra=["--store", str(store), "--handoff-dir", str(tmp_path / "handoff")]
+    )
+    assert result.returncode == 7, result.stderr
+    assert "cloud executor" in result.stderr
+    assert not store.exists()
 
 
 def test_u08_local_consumer_refuses_a_corrupted_export_line(
