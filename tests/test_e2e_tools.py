@@ -78,15 +78,17 @@ def e2e() -> object:
 
 
 class FakeRunner:
-    """A ``run_command`` replacement: records argv and returns scripted results."""
+    """A ``run_command`` replacement: records argv/env and returns scripted results."""
 
     def __init__(self, handler=None) -> None:
         self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str] | None] = []
         self.handler = handler
 
-    def __call__(self, argv, *, cwd=None, input_text=None, timeout=600.0):
+    def __call__(self, argv, *, cwd=None, input_text=None, timeout=600.0, env=None):
         command = [str(item) for item in argv]
         self.calls.append(command)
+        self.envs.append(env)
         if self.handler is not None:
             return self.handler(command)
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -96,6 +98,23 @@ def _install(e2e, monkeypatch, handler=None) -> FakeRunner:
     fake = FakeRunner(handler)
     monkeypatch.setattr(e2e, "run_command", fake)
     return fake
+
+
+def _session(out_dir: Path, *, tool_sha: str = VALID_SHA, generated_at: str = "2026-12-10T00:00:00Z") -> None:
+    """Write the prepare.json a phase artefact must be bound to."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "prepare.json").write_text(
+        json.dumps(
+            {
+                "generated_at": generated_at,
+                "session": generated_at,
+                "tool_sha": tool_sha,
+                "target": {"head": OTHER_SHA, "changed": True},
+                "v0_1_0": OTHER_SHA,
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 # --------------------------------------------------------------------------
@@ -134,6 +153,148 @@ def test_target_templates_render(e2e, tmp_path: Path) -> None:
     assert config.upstreams[0].repository == e2e.UPSTREAM_REPOSITORY
     assert config.upstreams[0].ref == "refs/heads/main"
     assert config.upstreams[0].baseline == "head"
+
+
+def _yaml_workflow(text: str) -> dict:
+    document = yaml.safe_load(text)
+    if True in document and "on" not in document:  # YAML 1.1 parses `on:` as a boolean
+        document["on"] = document.pop(True)
+    return document
+
+
+def test_concurrency_and_interrupt_templates(e2e) -> None:
+    """The two test-only helper workflows render, stay pinned, and cannot collide."""
+    rendered = e2e.render_target_files(VALID_SHA)
+    first = _yaml_workflow(rendered[".github/workflows/e2e-scan.yml"])
+    second = _yaml_workflow(rendered[".github/workflows/e2e-scan-b.yml"])
+    interrupt = _yaml_workflow(rendered[".github/workflows/e2e-interrupt.yml"])
+    groups = [
+        first["concurrency"]["group"],
+        second["concurrency"]["group"],
+        interrupt["concurrency"]["group"],
+    ]
+    assert groups == [
+        "upstream-sync-${{ github.repository }}",
+        "upstream-sync-e2e-second-${{ github.repository }}",
+        "upstream-sync-e2e-interrupt-${{ github.repository }}",
+    ]
+    called_group = "upstream-sync-watch-${{ github.repository }}"
+    assert len(set(groups)) == 3 and called_group not in groups
+    (second_job,) = second["jobs"].values()
+    assert second_job["uses"] == f"Shawlaw/UpstreamSync/.github/workflows/watch.yml@{VALID_SHA}"
+    assert second_job["permissions"] == {"contents": "read", "issues": "write"}
+    assert second["permissions"] == {"contents": "read"}
+    (interrupt_job,) = interrupt["jobs"].values()
+    assert interrupt_job["permissions"] == {"contents": "read", "issues": "write"}
+    used_actions = [step.get("uses") for step in interrupt_job["steps"] if step.get("uses")]
+    for action in used_actions:
+        reference = action.rsplit("@", 1)[-1]
+        assert len(reference) == 40 and reference == reference.lower(), action
+    assert "timeout -s KILL" in interrupt_job["steps"][-1]["run"]
+    harness = interrupt_job["steps"][-1]["run"]
+    assert "set -x" not in interrupt["jobs"]["interrupt"]["steps"][0].get("run", "")
+    assert "sed -E 's/(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/<redacted>/g'" in harness
+    for document in (first, second, interrupt):
+        blob = json.dumps(document)
+        secrets = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", blob))
+        assert secrets <= {"STATE_TOKEN", "GITHUB_TOKEN"}, secrets
+
+
+def test_cmd_concurrency_proves_the_single_writer_lease(e2e, monkeypatch, tmp_path: Path) -> None:
+    """One creating apply + one exit-6 refusal, from two different caller workflows."""
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    exit6_log = _apply_log(0, 0).replace(
+        "scan exit code: 0 (ok)",
+        "scan exit code: 6 (state conflict: at least one stream is BLOCKED; read the report's "
+        "blocked reasons and next_action)",
+    )
+    exit6_log += (
+        "\n2026-12-10T00:00:31.0000000Z\tsummary\tscan stopped: state: the ledger writer lease "
+        "is held by another run"
+    )
+    runs: list[dict] = []
+    workflows: list[str] = []
+    logs = {1: _apply_log(1, 1), 2: exit6_log}
+
+    def handler(command: list[str]):
+        if command[:3] == ["gh", "secret", "list"]:
+            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
+        if command[:3] == ["gh", "workflow", "run"]:
+            workflows.append(command[3])
+            run_id = len(runs) + 1
+            runs.append(
+                {
+                    "databaseId": run_id,
+                    "status": "completed",
+                    "conclusion": "success" if run_id == 1 else "failure",
+                    "url": f"https://example.invalid/runs/{run_id}",
+                    "createdAt": e2e.utc_now(),
+                }
+            )
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["gh", "run", "list"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(runs), "")
+        if command[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(command, 0, logs[int(command[3])], "")
+        if command[:3] == ["gh", "issue", "list"]:
+            return subprocess.CompletedProcess(command, 0, "[]", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    assert (
+        e2e.cmd_concurrency(
+            argparse_namespace({"tool_sha": VALID_SHA, "expect_created": 1, "out": str(out_dir)})
+        )
+        == 0
+    )
+    assert workflows == [e2e.WORKFLOW_FILE, e2e.SCAN_B_WORKFLOW]
+    payload = json.loads((out_dir / "concurrency.json").read_text(encoding="utf-8"))
+    assert payload["steps"] == {"first": 0, "second": e2e.EXIT_STATE}
+    assert payload["created"] == 1
+    assert payload["duplicates"] == 0
+    assert payload["ok"] is True
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
+    assert e2e.classify(observations["concurrency"]).klass == e2e.REAL
+
+
+def test_cmd_concurrency_rejects_a_queued_second_run(e2e, monkeypatch, tmp_path: Path) -> None:
+    """Both callers exiting 0 is a queue, not a lease refusal: the row must fail."""
+    out_dir = tmp_path / "queued"
+    _session(out_dir)
+    runs: list[dict] = []
+    logs = {1: _apply_log(1, 1), 2: _apply_log(0, 0)}
+
+    def handler(command: list[str]):
+        if command[:3] == ["gh", "secret", "list"]:
+            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
+        if command[:3] == ["gh", "workflow", "run"]:
+            run_id = len(runs) + 1
+            runs.append(
+                {
+                    "databaseId": run_id,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "url": f"https://example.invalid/runs/{run_id}",
+                    "createdAt": e2e.utc_now(),
+                }
+            )
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["gh", "run", "list"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(runs), "")
+        if command[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(command, 0, logs[int(command[3])], "")
+        if command[:3] == ["gh", "issue", "list"]:
+            return subprocess.CompletedProcess(command, 0, "[]", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    with pytest.raises(e2e.AcceptanceFailure):
+        e2e.cmd_concurrency(
+            argparse_namespace({"tool_sha": VALID_SHA, "expect_created": 1, "out": str(out_dir)})
+        )
+    payload = json.loads((out_dir / "concurrency.json").read_text(encoding="utf-8"))
+    assert payload["ok"] is False
 
 
 def test_local_template_renders_and_validates(e2e, tmp_path: Path) -> None:
@@ -286,6 +447,90 @@ def test_guard_command_prints_the_allowlist(e2e, capsys) -> None:
     assert "Shawlaw/UpstreamSync" in output
     assert "refused" in output
     assert "never: delete a repository" in output
+
+
+def test_remote_export_refuses_a_foreign_config_repository(e2e, monkeypatch, tmp_path: Path) -> None:
+    """R1-9: the allowlist re-check on the config path must be load-bearing."""
+    config = tmp_path / "foreign.toml"
+    text = e2e.render_target_files(VALID_SHA)["upstream-sync.toml"]
+    config.write_text(
+        text.replace(
+            f'repository = "{e2e.TARGET_REPOSITORY}"',
+            'repository = "Shawlaw/CamDeck"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    fake = _install(e2e, monkeypatch)
+    with pytest.raises(e2e.GuardError):
+        e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(tmp_path)}))
+    assert fake.calls == []
+
+
+def test_negative_refuses_a_foreign_config_repository(e2e, monkeypatch, tmp_path: Path) -> None:
+    """R1-9: same guard for the negative phase's config path."""
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    config = tmp_path / "foreign.toml"
+    text = e2e.render_target_files(VALID_SHA)["upstream-sync.toml"]
+    config.write_text(
+        text.replace(
+            f'repository = "{e2e.TARGET_REPOSITORY}"',
+            'repository = "Shawlaw/AgentLoop"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    fake = _install(e2e, monkeypatch)
+    with pytest.raises(e2e.GuardError):
+        e2e.cmd_negative(
+            argparse_namespace({"config": str(config), "out": str(out_dir), "rewrite_upstream": False})
+        )
+    assert fake.calls == []
+
+
+def test_local_flow_refuses_a_foreign_rendered_configuration(e2e, monkeypatch, tmp_path: Path) -> None:
+    """R1-9: local-flow checks the repositories in its own rendered configuration."""
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    text = e2e.render_local_config(VALID_SHA).replace(
+        f'repository = "{e2e.TARGET_REPOSITORY}"',
+        'repository = "other/UpstreamSync-E2E-Target"',
+        1,
+    )
+    monkeypatch.setattr(e2e, "render_local_config", lambda _sha: text)
+    fake = _install(e2e, monkeypatch)
+    with pytest.raises(e2e.GuardError):
+        e2e.cmd_local_flow(
+            argparse_namespace(
+                {
+                    "out": str(out_dir),
+                    "state": str(tmp_path / "ledger.sqlite"),
+                    "baseline": OTHER_SHA,
+                    "tool_sha": None,
+                }
+            )
+        )
+    assert fake.calls == []
+
+
+def test_prepare_refuses_a_foreign_github_login(e2e, monkeypatch, tmp_path: Path) -> None:
+    fake = _install(
+        e2e,
+        monkeypatch,
+        lambda command: subprocess.CompletedProcess(command, 0, json.dumps({"login": "someone-else"}), ""),
+    )
+    with pytest.raises(e2e.GuardError):
+        e2e.cmd_prepare(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "upstream_commits": 3,
+                    "out": str(tmp_path),
+                }
+            )
+        )
+    assert all("repo" not in call for call in fake.calls)
 
 
 def test_guard_and_prepare_help_run_offline() -> None:
@@ -484,6 +729,7 @@ def test_gh_secret_names_reads_names_only(e2e, monkeypatch, names, expected) -> 
 
 
 def test_apply_refuses_without_the_state_token_secret(e2e, monkeypatch, tmp_path: Path) -> None:
+    _session(tmp_path)
     fake = _install(
         e2e,
         monkeypatch,
@@ -605,6 +851,29 @@ def test_parse_summary_refuses_a_malformed_line(e2e) -> None:
     assert e2e.parse_scan_summary("no summary here") is None
 
 
+def test_parsers_require_exactly_one_marker(e2e) -> None:
+    """R1-6: a forged first block cannot win over the genuine second one."""
+    forged = "summary: upstreams=1, streams=1, planned=1, created=1"
+    genuine = "summary: upstreams=1, streams=1, planned=0, created=0"
+    log = forged + "\n" + DRY_RUN_LOG + "\n" + genuine
+    assert e2e.parse_scan_summary(log) is None
+    assert e2e.parse_scan_exit_code(DRY_RUN_LOG.replace("scan exit code:", "scan exit code:")) == 0
+    duplicated = DRY_RUN_LOG + "\n" + DRY_RUN_LOG
+    assert e2e.parse_scan_mode(duplicated) is None
+    assert e2e.parse_scan_exit_code(duplicated) is None
+    assert e2e.parse_repository_line(duplicated) is None
+    assert e2e.parse_contract_line(duplicated) is None
+    with pytest.raises(e2e.AcceptanceFailure):
+        e2e.inspect_scan_log(duplicated, mode="dry-run", tool_sha=VALID_SHA, expect_created=None)
+
+
+def test_inspect_log_requires_the_mode_line(e2e) -> None:
+    """R1-8: a log without 'scan mode:' never proves the requested mode."""
+    log = "\n".join(line for line in APPLY_LOG.splitlines() if "scan mode:" not in line)
+    with pytest.raises(e2e.AcceptanceFailure):
+        e2e.inspect_scan_log(log, mode="apply", tool_sha=VALID_SHA, expect_created=1)
+
+
 def test_tags_from_refs_prefers_the_peeled_commit(e2e) -> None:
     tag_object = "a" * 40
     commit = "b" * 40
@@ -657,13 +926,15 @@ def test_cmd_remote_export_records_real_exit_codes(e2e, monkeypatch, tmp_path: P
         raise AssertionError(f"unexpected command: {command}")
 
     _install(e2e, monkeypatch, handler)
+    _session(out_dir)
     assert e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(out_dir)})) == 0
     payload = json.loads((out_dir / "remote-export.json").read_text(encoding="utf-8"))
     assert payload["state_mode"] == "remote"
     assert payload["steps"] == {"export": 0, "reconcile": 0, "consumer": 0}
     assert payload["tasks"] == 1
     assert payload["handoff_artifacts"] == 1
-    observations = e2e._observations_from_artifacts(out_dir)
+    assert payload["session"] == "2026-12-10T00:00:00Z"
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
     evidence = e2e.classify(observations["remote-export"])
     assert evidence.klass == e2e.REAL
     assert "1 task(s)" in evidence.justification
@@ -685,6 +956,7 @@ def test_cmd_remote_export_fails_on_a_non_zero_export(e2e, monkeypatch, tmp_path
         raise AssertionError(f"unexpected command: {command}")
 
     _install(e2e, monkeypatch, handler)
+    _session(out_dir)
     assert (
         e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(out_dir)}))
         == e2e.EXIT_STATE
@@ -693,11 +965,48 @@ def test_cmd_remote_export_fails_on_a_non_zero_export(e2e, monkeypatch, tmp_path
     assert payload["steps"]["export"] == e2e.EXIT_STATE
     assert payload["tasks"] == 0
     assert payload["handoff_artifacts"] == 0
-    observations = e2e._observations_from_artifacts(out_dir)
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
     evidence = e2e.classify(observations["remote-export"])
     assert evidence.klass == e2e.NOT_TESTED
     assert evidence.klass != e2e.BLOCKED
     assert "non-zero export is a failure" in evidence.justification
+    assert "FAILED" in capsys.readouterr().err
+
+
+def test_cmd_remote_export_rejects_an_internal_reconcile_error(
+    e2e, monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """Only 0 and 6 are reconcile outcomes here; exit 8 is a failure, not drift."""
+    config = _remote_export_config(e2e, tmp_path)
+    out_dir = tmp_path / "internal"
+    task_line = json.dumps({"task_id": "task-" + "a" * 64})
+
+    def handler(command: list[str]):
+        if command[1:3] == ["-m", "upstream_sync"]:
+            if command[3] == "export":
+                return subprocess.CompletedProcess(command, 0, task_line + "\n", "")
+            if command[3] == "reconcile":
+                return subprocess.CompletedProcess(command, e2e.EXIT_INTERNAL, "", "internal error")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if len(command) > 1 and str(command[1]).endswith("consumer.py"):
+            handoff = Path(command[command.index("--handoff-dir") + 1])
+            handoff.mkdir(parents=True, exist_ok=True)
+            (handoff / f"task-{'a' * 64}.task.json").write_text("{}\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    _session(out_dir)
+    assert (
+        e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(out_dir)}))
+        == e2e.EXIT_STATE
+    )
+    payload = json.loads((out_dir / "remote-export.json").read_text(encoding="utf-8"))
+    assert payload["steps"]["reconcile"] == e2e.EXIT_INTERNAL
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
+    evidence = e2e.classify(observations["remote-export"])
+    assert evidence.klass == e2e.NOT_TESTED
+    assert "only 0 or 6" in evidence.justification
     assert "FAILED" in capsys.readouterr().err
 
 
@@ -748,6 +1057,55 @@ def test_wait_for_workflow_run_ignores_runs_that_existed_before_the_dispatch(e2e
     )
     assert run["databaseId"] == 8
     assert run["conclusion"] == "success"
+
+
+def test_wait_rejects_a_preexisting_run_outside_the_snapshot(e2e, monkeypatch) -> None:
+    """R1-7: an old run with a new-ish id is not the dispatched run; createdAt decides."""
+    old_run = {
+        "databaseId": 500,
+        "status": "completed",
+        "conclusion": "success",
+        "url": "https://example.invalid/500",
+        "createdAt": "2026-12-10T00:00:00Z",
+    }
+    new_run = {
+        "databaseId": 501,
+        "status": "completed",
+        "conclusion": "success",
+        "url": "https://example.invalid/501",
+        "createdAt": "2026-12-10T00:01:05Z",
+    }
+    state = {"now": 0.0}
+
+    def handler(command: list[str]):
+        if command[:2] == ["gh", "run"] and "list" in command:
+            return subprocess.CompletedProcess(command, 0, json.dumps([old_run, new_run]), "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    _install(e2e, monkeypatch, handler)
+    run = e2e.wait_for_workflow_run(
+        e2e.TARGET_REPOSITORY,
+        dispatch=e2e.Dispatch(started=e2e._epoch("2026-12-10T00:01:00Z"), previous_run_ids=frozenset()),
+        timeout_seconds=600,
+        sleeper=lambda delay: state.update(now=state["now"] + delay),
+        clock=lambda: state["now"],
+    )
+    assert run["databaseId"] == 501
+
+    def only_old(command: list[str]):
+        if command[:2] == ["gh", "run"] and "list" in command:
+            return subprocess.CompletedProcess(command, 0, json.dumps([old_run]), "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    _install(e2e, monkeypatch, only_old)
+    with pytest.raises(e2e.AcceptanceFailure):
+        e2e.wait_for_workflow_run(
+            e2e.TARGET_REPOSITORY,
+            dispatch=e2e.Dispatch(started=e2e._epoch("2026-12-10T00:01:00Z"), previous_run_ids=frozenset()),
+            timeout_seconds=10,
+            sleeper=lambda delay: state.update(now=state["now"] + delay),
+            clock=lambda: state["now"],
+        )
 
 
 # --------------------------------------------------------------------------
@@ -1042,25 +1400,226 @@ def test_classifier_local_flow_needs_every_exit_code(e2e) -> None:
     assert "without repairing it" in justification
 
 
-def test_classifier_negative_requires_restoration(e2e) -> None:
+def test_classifier_negative_requires_the_expected_detection(e2e) -> None:
+    """R1-1: a failed scenario artefact can never be REAL, whatever exit codes it saw."""
     not_restored = e2e.Observation(
         row="negative-inside",
         row_type="negative",
         executed=True,
         restored=False,
-        steps={"reconcile": 6, "reconcile-restored": 6},
+        ok=True,
+        expected_after_mutation=e2e.EXIT_STATE,
+        steps={"reconcile": e2e.EXIT_STATE, "reconcile-restored": e2e.EXIT_STATE},
     )
     assert _classes(e2e, not_restored)[0] == e2e.NOT_TESTED
+    failed = e2e.Observation(
+        row="negative-inside",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        ok=False,
+        expected_after_mutation=e2e.EXIT_STATE,
+        steps={"reconcile": 0, "reconcile-restored": 0},
+    )
+    klass, justification = _classes(e2e, failed)
+    assert klass == e2e.NOT_TESTED
+    assert "ok=false" in justification
+    wrong_code = e2e.Observation(
+        row="negative-outside",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        ok=True,
+        expected_after_mutation=0,
+        steps={"reconcile": e2e.EXIT_STATE, "reconcile-restored": 0},
+    )
+    klass, justification = _classes(e2e, wrong_code)
+    assert klass == e2e.NOT_TESTED
+    assert "expected 0" in justification
     restored = e2e.Observation(
         row="negative-inside",
         row_type="negative",
         executed=True,
         restored=True,
-        steps={"reconcile": 6, "reconcile-restored": 0},
+        ok=True,
+        expected_after_mutation=e2e.EXIT_STATE,
+        steps={"reconcile": e2e.EXIT_STATE, "reconcile-restored": 0},
     )
     klass, justification = _classes(e2e, restored)
     assert klass == e2e.REAL
-    assert "restored" in justification
+    assert "expected exit code" in justification
+
+
+def test_classifier_negative_rewrite_requires_detection(e2e) -> None:
+    """R1-2: restoring a rewrite without observing `rebaseline-required` is NOT TESTED."""
+    undetected = e2e.Observation(
+        row="negative-rewrite",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        detected=False,
+        detection="",
+        steps={"detect": 0, "restore": 0},
+    )
+    klass, justification = _classes(e2e, undetected)
+    assert klass == e2e.NOT_TESTED
+    assert "not detected" in justification
+    detected = e2e.Observation(
+        row="negative-rewrite",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        detected=True,
+        detection="rebaseline-required anomaly='force-push'",
+        steps={"detect": e2e.EXIT_STATE, "restore": 0},
+    )
+    klass, justification = _classes(e2e, detected)
+    assert klass == e2e.REAL
+    assert "rebaseline-required" in justification
+
+
+def test_rewrite_detection_requires_the_documented_reason(e2e) -> None:
+    assert (
+        e2e.rewrite_detection({"upstreams": [{"streams": [{"anomaly": "fast-forward", "blocked": []}]}]})
+        == ""
+    )
+    payload = {
+        "upstreams": [
+            {
+                "streams": [
+                    {
+                        "anomaly": "force-push",
+                        "blocked": [{"reason": "rebaseline-required"}],
+                    }
+                ]
+            }
+        ]
+    }
+    assert "rebaseline-required" in e2e.rewrite_detection(payload)
+
+
+def test_failed_negative_artefact_is_not_real(e2e, tmp_path: Path) -> None:
+    """R1-1 regression: the real negative.json path must classify failed scenarios NOT_TESTED."""
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    session = "2026-12-10T00:00:00Z"
+    negative = {
+        "session": session,
+        "scenarios": [
+            {
+                "scenario": "inside-envelope",
+                "executed": True,
+                "expected_after_mutation": e2e.EXIT_STATE,
+                "reconcile_after_mutation": 0,
+                "reconcile_after_restore": 0,
+                "restored": True,
+                "ok": False,
+            },
+            {
+                "scenario": "outside-envelope",
+                "executed": True,
+                "expected_after_mutation": 0,
+                "reconcile_after_mutation": e2e.EXIT_STATE,
+                "reconcile_after_restore": 0,
+                "restored": True,
+                "ok": False,
+            },
+            {
+                "scenario": "history-rewrite",
+                "executed": True,
+                "detected": False,
+                "detection": "",
+                "detect_exit_code": 0,
+                "restore_exit_code": 0,
+                "restored": True,
+                "ok": True,
+            },
+        ],
+    }
+    (out_dir / "negative.json").write_text(json.dumps(negative), encoding="utf-8")
+    observations = e2e._observations_from_artifacts(out_dir, session=session)
+    for row in ("negative-inside", "negative-outside", "negative-rewrite"):
+        assert e2e.classify(observations[row]).klass == e2e.NOT_TESTED, row
+
+
+def test_classifier_concurrency_requires_one_winner_and_one_refusal(e2e) -> None:
+    good = e2e.Observation(
+        row="concurrency",
+        row_type="concurrency",
+        executed=True,
+        steps={"first": 0, "second": e2e.EXIT_STATE},
+        created=1,
+        expected_created=1,
+        duplicates=0,
+    )
+    assert _classes(e2e, good)[0] == e2e.REAL
+    both_ok = e2e.Observation(
+        row="concurrency",
+        row_type="concurrency",
+        executed=True,
+        steps={"first": 0, "second": 0},
+        created=1,
+        expected_created=1,
+        duplicates=0,
+    )
+    assert _classes(e2e, both_ok)[0] == e2e.NOT_TESTED
+    duplicate = e2e.Observation(
+        row="concurrency",
+        row_type="concurrency",
+        executed=True,
+        steps={"first": 0, "second": e2e.EXIT_STATE},
+        created=1,
+        expected_created=1,
+        duplicates=1,
+    )
+    assert _classes(e2e, duplicate)[0] == e2e.NOT_TESTED
+    wrong_count = e2e.Observation(
+        row="concurrency",
+        row_type="concurrency",
+        executed=True,
+        steps={"first": 0, "second": e2e.EXIT_STATE},
+        created=2,
+        expected_created=1,
+        duplicates=0,
+    )
+    klass, justification = _classes(e2e, wrong_count)
+    assert klass == e2e.NOT_TESTED
+    assert "expected 1" in justification
+
+
+def test_classifier_interrupt_requires_recovery_and_clean_ledger(e2e) -> None:
+    not_recovered = e2e.Observation(
+        row="interrupt",
+        row_type="interrupt",
+        executed=True,
+        recovered=False,
+        steps={"interrupt": 137},
+    )
+    klass, justification = _classes(e2e, not_recovered)
+    assert klass == e2e.NOT_TESTED
+    assert "--recover" in justification
+    good = e2e.Observation(
+        row="interrupt",
+        row_type="interrupt",
+        executed=True,
+        recovered=True,
+        steps={"interrupt": 137, "recovery": 0, "reconcile": 0},
+        duplicates=0,
+        ledger_complete=True,
+    )
+    assert _classes(e2e, good)[0] == e2e.REAL
+    bad = e2e.Observation(
+        row="interrupt",
+        row_type="interrupt",
+        executed=True,
+        recovered=True,
+        steps={"interrupt": 137, "recovery": 0, "reconcile": e2e.EXIT_STATE},
+        duplicates=0,
+        ledger_complete=False,
+    )
+    klass, justification = _classes(e2e, bad)
+    assert klass == e2e.NOT_TESTED
+    assert "record" in justification
 
 
 def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
@@ -1082,8 +1641,22 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         exit_code=0,
         created=0,
         run_conclusion="success",
+        state_mode="remote",
     )
     assert _classes(e2e, idempotent)[0] == e2e.REAL
+    dry_run = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="dry-run",
+        exit_code=0,
+        created=0,
+        run_conclusion="success",
+        state_mode="remote",
+    )
+    klass, justification = _classes(e2e, dry_run)
+    assert klass == e2e.NOT_TESTED
+    assert "dry run" in justification
 
 
 def test_classifier_ledger_ref_is_real_only_when_the_ref_was_read(e2e) -> None:
@@ -1166,8 +1739,11 @@ def test_scripts_never_read_print_or_store_a_secret_value() -> None:
         "GITHUB_TOKEN=",
         "GH_TOKEN=",
         "UPSTREAM_SYNC_STATE_TOKEN=",
-        "os.environ",
         "Authorization:",
+        'os.environ["GITHUB_TOKEN"]',
+        'os.environ["GH_TOKEN"]',
+        'os.environ["UPSTREAM_SYNC_STATE_TOKEN"]',
+        "os.environ.get(",
     ):
         assert forbidden not in source, f"e2e/e2e.py must not contain {forbidden!r}"
     # The only secret-related command is the names-only listing, assembled from argv parts.
@@ -1176,9 +1752,27 @@ def test_scripts_never_read_print_or_store_a_secret_value() -> None:
     assert 'STATE_TOKEN_NAME = "STATE_TOKEN"' in source
 
 
-def test_the_runner_signature_never_accepts_an_environment(e2e) -> None:
-    parameters = set(inspect.signature(e2e.run_command).parameters)
-    assert "env" not in parameters
+def test_every_gh_call_is_pinned_to_github_com(e2e, monkeypatch) -> None:
+    """R1-11: an inherited GH_HOST/GH_REPO cannot redirect a gh operation."""
+    fake = _install(e2e, monkeypatch)
+    monkeypatch.setenv("GH_HOST", "evil.example")
+    monkeypatch.setenv("GH_REPO", "evil/repo")
+    e2e.gh(["api", "user"], what="test")
+    assert fake.calls == [["gh", "api", "user"]]
+    environment = fake.envs[0]
+    assert environment is not None
+    assert environment["GH_HOST"] == "github.com"
+    assert "GH_REPO" not in environment
+    assert e2e.gh_environment()["GH_HOST"] == "github.com"
+    # Every gh process is started by the one pinned helper; there is no second entry point.
+    source = E2E_SOURCE.read_text(encoding="utf-8")
+    assert source.count('run_command(["gh"') == 1
+
+
+def test_the_runner_environment_is_optional_and_only_set_by_gh(e2e) -> None:
+    parameters = inspect.signature(e2e.run_command).parameters
+    assert "env" in parameters
+    assert parameters["env"].default is None
 
 
 # --------------------------------------------------------------------------
@@ -1232,22 +1826,111 @@ def test_referenced_offline_test_names_exist() -> None:
         assert f"def {name}(" in module_text, f"cited test {name} does not exist"
 
 
+def _phase_record(
+    e2e,
+    *,
+    session: str,
+    mode: str,
+    run_id: int,
+    dispatched: str,
+    created: str,
+    summary: dict[str, int] | None = None,
+    expect_created: int | None = None,
+    conclusion: str = "success",
+    remote_state: dict | None = None,
+) -> dict:
+    summary = summary or {"upstreams": 1, "streams": 1, "planned": 0, "created": 0}
+    record = {
+        "session": session,
+        "tool_sha": VALID_SHA,
+        "mode": mode,
+        "expect_created": expect_created,
+        "dispatched_at": dispatched,
+        "dispatched_at_epoch": e2e._epoch(dispatched),
+        "run": {
+            "databaseId": run_id,
+            "status": "completed",
+            "conclusion": conclusion,
+            "url": f"https://example.invalid/runs/{run_id}",
+            "createdAt": created,
+        },
+        "summary": summary,
+        "scan_mode": mode,
+        "scan_exit_code": 0,
+        "repository": {
+            "repository": e2e.TARGET_REPOSITORY,
+            "state_mode": "remote",
+            "state_source": "ledger",
+        },
+        "pinned_install_line": f"Uses: Shawlaw/UpstreamSync@{VALID_SHA}",
+        "contract_version": "1.0.0",
+        "contract_files": 13,
+    }
+    if remote_state is not None:
+        record["remote_state"] = remote_state
+    return record
+
+
+def _apply_log(planned: int, created: int) -> str:
+    return APPLY_LOG.replace("planned=1, created=1", f"planned={planned}, created={created}")
+
+
+def _collect_handler(
+    e2e,
+    *,
+    logs: dict[int, str],
+    runs: dict[int, dict],
+    issues: list[dict],
+    ref_sha: str,
+) -> object:
+    def handler(command: list[str]):
+        if command[:2] == ["gh", "api"] and command[2] == "user":
+            return subprocess.CompletedProcess(command, 0, '{"login": "Shawlaw"}', "")
+        if command[:3] == ["gh", "run", "list"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(list(runs.values())), "")
+        if command[:3] == ["gh", "run", "view"]:
+            run_id = int(command[3])
+            if "--log" in command:
+                return subprocess.CompletedProcess(command, 0, logs[run_id], "")
+            return subprocess.CompletedProcess(command, 0, json.dumps(runs[run_id]), "")
+        if command[:3] == ["gh", "issue", "list"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(issues), "")
+        if command[:2] == ["gh", "api"] and command[2].endswith("/git/ref/heads/upstream-state"):
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                json.dumps({"ref": "refs/heads/upstream-state", "object": {"sha": ref_sha}}),
+                "",
+            )
+        if command[:3] == ["gh", "secret", "list"]:
+            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    return handler
+
+
+def _task_issue(number: int, created_at: str, task_id: str) -> dict:
+    return {
+        "number": number,
+        "title": f"upstream task {number}",
+        "state": "OPEN",
+        "url": f"https://example.invalid/issues/{number}",
+        "createdAt": created_at,
+        "body": '<!-- issue-task:v1 -->\n```json\n{"task_id": "'
+        + task_id
+        + '"}\n```\n<!-- /issue-task -->\n',
+    }
+
+
 def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path: Path) -> None:
+    """R1-4: every row comes from this session's phase artefact, re-verified via the API."""
     out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    (out_dir / "prepare.json").write_text(
-        json.dumps(
-            {
-                "tool_sha": VALID_SHA,
-                "target": {"head": OTHER_SHA},
-                "v0_1_0": OTHER_SHA,
-            }
-        ),
-        encoding="utf-8",
-    )
+    _session(out_dir)
+    session = "2026-12-10T00:00:00Z"
     (out_dir / "local-flow.json").write_text(
         json.dumps(
             {
+                "session": session,
                 "steps": {
                     "validate": 0,
                     "dry-run": 0,
@@ -1256,7 +1939,7 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
                     "export": 0,
                     "reconcile": 0,
                     "consumer": 0,
-                }
+                },
             }
         ),
         encoding="utf-8",
@@ -1264,6 +1947,7 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
     (out_dir / "remote-export.json").write_text(
         json.dumps(
             {
+                "session": session,
                 "state_mode": "remote",
                 "steps": {"export": 0, "reconcile": 0, "consumer": 0},
                 "tasks": 1,
@@ -1272,76 +1956,96 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
         ),
         encoding="utf-8",
     )
-    zero_apply_log = APPLY_LOG.replace("planned=1, ", "planned=0, ").replace("created=1, ", "created=0, ")
-    runs = [
+    (out_dir / "concurrency.json").write_text(
+        json.dumps(
+            {
+                "session": session,
+                "steps": {"first": 0, "second": e2e.EXIT_STATE},
+                "created": 1,
+                "expected_created": 1,
+                "issues": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "interrupt.json").write_text(
+        json.dumps(
+            {
+                "session": session,
+                "steps": {"interrupt": 137, "recovery": 0, "reconcile": 0},
+                "recovered": True,
+                "duplicates": 0,
+                "ledger_complete": True,
+                "issues": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    remote = {"exists": True, "ref": "refs/heads/upstream-state", "object": {"sha": OTHER_SHA}}
+    dry = _phase_record(
+        e2e,
+        session=session,
+        mode="dry-run",
+        run_id=1,
+        dispatched="2026-12-10T01:00:00Z",
+        created="2026-12-10T01:00:10Z",
+        summary={"upstreams": 1, "streams": 3, "planned": 0, "created": 0},
+    )
+    baseline = _phase_record(
+        e2e,
+        session=session,
+        mode="apply",
+        run_id=2,
+        dispatched="2026-12-10T01:10:00Z",
+        created="2026-12-10T01:10:10Z",
+        summary={"upstreams": 1, "streams": 1, "planned": 0, "created": 0},
+        expect_created=0,
+        remote_state=remote,
+    )
+    creating = _phase_record(
+        e2e,
+        session=session,
+        mode="apply",
+        run_id=3,
+        dispatched="2026-12-10T01:20:00Z",
+        created="2026-12-10T01:20:10Z",
+        summary={"upstreams": 1, "streams": 1, "planned": 2, "created": 2},
+        expect_created=2,
+        remote_state=remote,
+    )
+    repeat = _phase_record(
+        e2e,
+        session=session,
+        mode="apply",
+        run_id=4,
+        dispatched="2026-12-10T01:30:00Z",
+        created="2026-12-10T01:30:10Z",
+        summary={"upstreams": 1, "streams": 1, "planned": 0, "created": 0},
+        expect_created=0,
+        remote_state=remote,
+    )
+    for label, records in (("dry-run", [dry]), ("apply", [baseline, creating, repeat])):
+        (out_dir / f"{label}.json").write_text(json.dumps(records), encoding="utf-8")
+    logs = {
+        1: DRY_RUN_LOG,
+        2: _apply_log(0, 0),
+        3: _apply_log(2, 2),
+        4: _apply_log(0, 0),
+    }
+    runs = {record["run"]["databaseId"]: record["run"] for record in (dry, baseline, creating, repeat)}
+    issues = [
+        _task_issue(5, "2026-12-10T01:11:00Z", "task-" + "a" * 64),
+        _task_issue(6, "2026-12-10T01:12:00Z", "task-" + "b" * 64),
         {
-            "databaseId": 3,
-            "status": "completed",
-            "conclusion": "success",
-            "url": "https://example.invalid/runs/3",
-            "createdAt": "2026-12-10T04:00:00Z",
-            "displayTitle": "e2e-scan",
-        },
-        {
-            "databaseId": 2,
-            "status": "completed",
-            "conclusion": "success",
-            "url": "https://example.invalid/runs/2",
-            "createdAt": "2026-12-10T03:00:00Z",
-            "displayTitle": "e2e-scan",
-        },
-        {
-            "databaseId": 1,
-            "status": "completed",
-            "conclusion": "success",
-            "url": "https://example.invalid/runs/1",
-            "createdAt": "2026-12-10T02:00:00Z",
-            "displayTitle": "e2e-scan",
+            "number": 7,
+            "title": "prose only",
+            "state": "CLOSED",
+            "url": "https://example.invalid/issues/7",
+            "createdAt": "2026-12-10T01:13:00Z",
+            "body": "prose only",
         },
     ]
-    logs = {"1": DRY_RUN_LOG, "2": APPLY_LOG, "3": zero_apply_log}
-
-    def handler(command: list[str]):
-        if command[:2] == ["gh", "api"] and command[2] == "user":
-            return subprocess.CompletedProcess(command, 0, '{"login": "Shawlaw"}', "")
-        if command[:3] == ["gh", "run", "list"]:
-            return subprocess.CompletedProcess(command, 0, json.dumps(runs), "")
-        if command[:3] == ["gh", "run", "view"]:
-            return subprocess.CompletedProcess(command, 0, logs[command[3]], "")
-        if command[:3] == ["gh", "issue", "list"]:
-            issues = [
-                {
-                    "number": 5,
-                    "title": "upstream task",
-                    "state": "OPEN",
-                    "url": "https://example.invalid/issues/5",
-                    "createdAt": "2026-12-10T03:00:00Z",
-                    "body": '<!-- issue-task:v1 -->\n```json\n{"task_id": "task-'
-                    + "a" * 64
-                    + '"}\n```\n<!-- /issue-task -->\n',
-                },
-                {
-                    "number": 6,
-                    "title": "forged artifact",
-                    "state": "CLOSED",
-                    "url": "https://example.invalid/issues/6",
-                    "createdAt": "2026-12-10T05:00:00Z",
-                    "body": "prose only",
-                },
-            ]
-            return subprocess.CompletedProcess(command, 0, json.dumps(issues), "")
-        if command[:2] == ["gh", "api"] and command[2].endswith("/git/ref/heads/upstream-state"):
-            return subprocess.CompletedProcess(
-                command,
-                0,
-                json.dumps({"ref": "refs/heads/upstream-state", "object": {"sha": OTHER_SHA}}),
-                "",
-            )
-        if command[:3] == ["gh", "secret", "list"]:
-            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    _install(e2e, monkeypatch, handler)
+    _install(e2e, monkeypatch, _collect_handler(e2e, logs=logs, runs=runs, issues=issues, ref_sha=OTHER_SHA))
     assert e2e.cmd_collect(argparse_namespace({"out": str(out_dir)})) == 0
     payload = json.loads((out_dir / "evidence.json").read_text(encoding="utf-8"))
     classes = {item["row"]: item["class"] for item in payload["acceptance"]}
@@ -1354,12 +2058,140 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
     assert classes["target-templates"] == e2e.REAL
     assert classes["guard-allowlist"] == e2e.MOCK
     assert classes["remote-export"] == e2e.REAL, classes["remote-export"]
+    assert classes["concurrency"] == e2e.REAL, classes["concurrency"]
+    assert classes["interrupt"] == e2e.REAL, classes["interrupt"]
     assert classes["negative-rewrite"] == e2e.NOT_TESTED
     assert payload["remote_state"]["exists"] is True
     assert payload["secret_names"] == ["STATE_TOKEN"]
+    assert payload["session"] == session
     markdown = (out_dir / f"evidence{e2e.MARKDOWN_SUFFIX}").read_text(encoding="utf-8")
     for klass in (e2e.REAL, e2e.MOCK, e2e.NOT_TESTED):
         assert f"`{klass}`" in markdown
+
+
+def test_collect_never_accepts_a_run_this_acceptance_did_not_dispatch(
+    e2e, monkeypatch, tmp_path: Path
+) -> None:
+    """R1-4: a stale successful apply in `gh run list` cannot satisfy an apply row."""
+    out_dir = tmp_path / "stale"
+    _session(out_dir)
+    old_run = {
+        "databaseId": 90,
+        "status": "completed",
+        "conclusion": "success",
+        "url": "https://example.invalid/runs/90",
+        "createdAt": "2020-01-01T00:00:10Z",
+    }
+    handler = _collect_handler(
+        e2e,
+        logs={90: _apply_log(2, 2)},
+        runs={90: old_run},
+        issues=[],
+        ref_sha=OTHER_SHA,
+    )
+    _install(e2e, monkeypatch, handler)
+    assert e2e.cmd_collect(argparse_namespace({"out": str(out_dir)})) == 0
+    payload = json.loads((out_dir / "evidence.json").read_text(encoding="utf-8"))
+    classes = {item["row"]: item["class"] for item in payload["acceptance"]}
+    assert classes["apply-create"] == e2e.NOT_TESTED
+    assert classes["apply-repeat"] == e2e.NOT_TESTED
+    assert classes["remote-ledger-ref"] == e2e.NOT_TESTED
+    assert classes["dry-run"] == e2e.NOT_TESTED
+
+
+def test_collect_rejects_a_recorded_run_created_before_the_dispatch(e2e, monkeypatch, tmp_path: Path) -> None:
+    out_dir = tmp_path / "before"
+    _session(out_dir)
+    session = "2026-12-10T00:00:00Z"
+    record = _phase_record(
+        e2e,
+        session=session,
+        mode="apply",
+        run_id=1,
+        dispatched="2026-12-10T05:00:00Z",
+        created="2020-01-01T00:00:10Z",
+        summary={"upstreams": 1, "streams": 1, "planned": 1, "created": 1},
+        expect_created=1,
+    )
+    (out_dir / "apply.json").write_text(json.dumps([record]), encoding="utf-8")
+    handler = _collect_handler(
+        e2e,
+        logs={1: _apply_log(1, 1)},
+        runs={1: record["run"]},
+        issues=[],
+        ref_sha=OTHER_SHA,
+    )
+    _install(e2e, monkeypatch, handler)
+    assert e2e.cmd_collect(argparse_namespace({"out": str(out_dir)})) == 0
+    payload = json.loads((out_dir / "evidence.json").read_text(encoding="utf-8"))
+    classes = {item["row"]: item["class"] for item in payload["acceptance"]}
+    assert classes["apply-create"] == e2e.NOT_TESTED
+    assert any("created before this acceptance" in error for error in payload["phase_errors"]["apply"])
+
+
+def test_collect_rejects_an_apply_without_the_issue(e2e, monkeypatch, tmp_path: Path) -> None:
+    """R1-4: the created count is cross-checked against the real issue list."""
+    out_dir = tmp_path / "no-issues"
+    _session(out_dir)
+    session = "2026-12-10T00:00:00Z"
+    record = _phase_record(
+        e2e,
+        session=session,
+        mode="apply",
+        run_id=1,
+        dispatched="2026-12-10T01:00:00Z",
+        created="2026-12-10T01:00:10Z",
+        summary={"upstreams": 1, "streams": 1, "planned": 1, "created": 1},
+        expect_created=1,
+    )
+    (out_dir / "apply.json").write_text(json.dumps([record]), encoding="utf-8")
+    handler = _collect_handler(
+        e2e,
+        logs={1: _apply_log(1, 1)},
+        runs={1: record["run"]},
+        issues=[],
+        ref_sha=OTHER_SHA,
+    )
+    _install(e2e, monkeypatch, handler)
+    assert e2e.cmd_collect(argparse_namespace({"out": str(out_dir)})) == 0
+    payload = json.loads((out_dir / "evidence.json").read_text(encoding="utf-8"))
+    classes = {item["row"]: item["class"] for item in payload["acceptance"]}
+    assert classes["apply-create"] == e2e.NOT_TESTED
+    assert any(
+        "task issue" in item["justification"]
+        for item in payload["acceptance"]
+        if item["row"] == "apply-create"
+    )
+
+
+def test_collect_ignores_a_phase_artefact_from_another_session(e2e, monkeypatch, tmp_path: Path) -> None:
+    """R1-4: a previous acceptance's phase file is not this acceptance's evidence."""
+    out_dir = tmp_path / "old-session"
+    _session(out_dir)
+    record = _phase_record(
+        e2e,
+        session="2026-12-01T00:00:00Z",
+        mode="apply",
+        run_id=1,
+        dispatched="2026-12-01T01:00:00Z",
+        created="2026-12-01T01:00:10Z",
+        summary={"upstreams": 1, "streams": 1, "planned": 1, "created": 1},
+        expect_created=1,
+    )
+    (out_dir / "apply.json").write_text(json.dumps([record]), encoding="utf-8")
+    handler = _collect_handler(
+        e2e,
+        logs={1: _apply_log(1, 1)},
+        runs={1: record["run"]},
+        issues=[_task_issue(1, "2026-12-01T01:01:00Z", "task-" + "a" * 64)],
+        ref_sha=OTHER_SHA,
+    )
+    _install(e2e, monkeypatch, handler)
+    assert e2e.cmd_collect(argparse_namespace({"out": str(out_dir)})) == 0
+    payload = json.loads((out_dir / "evidence.json").read_text(encoding="utf-8"))
+    classes = {item["row"]: item["class"] for item in payload["acceptance"]}
+    assert classes["apply-create"] == e2e.NOT_TESTED
+    assert any("no apply.json phase artefact" in error for error in payload["phase_errors"]["apply"])
 
 
 def argparse_namespace(values: dict) -> object:
