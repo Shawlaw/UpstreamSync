@@ -164,10 +164,11 @@ The security posture is summarised by "unknown is never safe":
 * a read-only remote ledger open proves the token can actually read the repository's contents
   before concluding "no ledger yet": a `403`/`404` there is an authentication failure (exit `5`),
   never an empty ledger, so a permission problem cannot silently produce an empty task queue;
-* a read-only projection's snapshot is assembled from independent `GET`s and bracketed by the
-  ledger revision, which tracks ledger content mutations; a lease taken while the projection runs
-  does not move it and is not claimed to be observable — the consumer re-verifies task state and
-  the lease at claim time;
+* a remote `export`'s snapshot is assembled from independent `GET`s and bracketed by the ledger
+  revision, which tracks ledger content mutations; `status` and `reconcile` are recent views, not
+  atomic snapshots. A lease taken while any read-only projection runs does not move the revision
+  and is not claimed to be observable — the consumer re-verifies task state and the lease at claim
+  time;
 * logs and error messages are scrubbed of credentials and private content before rendering.
 
 Retry behaviour is part of the same posture: retries are bounded and jittered, apply only to

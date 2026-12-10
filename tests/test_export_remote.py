@@ -483,6 +483,30 @@ def test_u11_export_remote_record_issue_number_wins_over_a_disagreeing_intent(
     assert "not exported" not in captured.err
 
 
+def test_u11_export_remote_missing_recorded_issue_never_falls_back_to_the_intent_number(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The record is the carrier even when the intent names a different, existing issue.
+
+    Record #7 is absent, the intent says #8, and #8 carries an exact copy of the verified body:
+    the export must fail closed on #7 (exit 6, no stream), never fall back to #8.
+    """
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    _add_issue(fake, _issue_body(task), number=8)
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7, intent_number=8)
+    exit_code = _export(monkeypatch, config, client, "--format", "jsonl")
+    captured = capsys.readouterr()
+    assert exit_code == 6
+    _assert_empty_stdout(captured.out)
+    assert "missing" in captured.err
+    assert task["task_id"] in captured.err
+
+
 @pytest.mark.parametrize("damage", ["marker-half-removed", "truncated-json", "no-marker"])
 def test_u11_export_remote_damaged_envelope_is_an_error(
     tmp_path: Path,

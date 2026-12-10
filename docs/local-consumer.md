@@ -237,7 +237,10 @@ retryable exit `6` ("the ledger changed during export; run again"). Two revision
 mixed. That snapshot is assembled from independent `GET`s and bracketed by the monotonic
 `revision` (which moves on ledger content mutations); a writer **lease** taken while the export
 runs does not move it and is explicitly not claimed to be observable here — the consumer
-re-verifies task state and the lease at claim time.
+re-verifies task state and the lease at claim time. The bracket assumes read monotonicity, while
+the contents API is eventually consistent (`src/upstream_sync/ledger/remote.py` says so), so it is
+a best-effort detection of a concurrent writer rather than a transaction; each task is still
+anchored by its own recorded digests, and a moved revision simply restarts the export.
 
 A remote export needs only **read** access (`GITHUB_TOKEN`): the target's state ref and its
 issues. It never requires, and never reads, `UPSTREAM_SYNC_STATE_TOKEN`; a recording transport

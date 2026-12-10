@@ -1199,6 +1199,10 @@ class GitHubClient:
         never an empty ledger.  An empty repository (``size == 0``) has no commits and therefore
         cannot have a state ref, so ``None`` stays correct for it.  The extra reads only happen
         while the ledger is absent; the write path is unchanged.
+
+        Residual: an empty repository (``size == 0``) is trusted without the readability probe
+        because it cannot contain a ledger, so a non-empty repository that GitHub reports with a
+        stale ``size`` of 0 would still read as "no ledger yet" (not observed in practice).
         """
         repo_path = self._repo_path(repo)
         self._require_token("read the state ledger")
