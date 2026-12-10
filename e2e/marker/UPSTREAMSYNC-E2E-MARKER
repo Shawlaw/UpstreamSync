@@ -1,0 +1,11 @@
+UPSTREAMSYNC-E2E-MARKER
+=======================
+
+This repository is dedicated UpstreamSync end-to-end test data.
+
+`e2e/e2e.py` may create issues, push commits and tags, and rewrite the history of this
+repository, but only inside `Shawlaw/UpstreamSync-E2E-Upstream` and
+`Shawlaw/UpstreamSync-E2E-Target`. A non-empty repository without this marker is refused,
+never overwritten.
+
+Do not store secrets or private material here.
