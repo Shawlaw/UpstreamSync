@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import subprocess
@@ -68,8 +69,16 @@ MARKER_FILE = "UPSTREAMSYNC-E2E-MARKER"
 MARKER_PATH = E2E_DIR / "marker" / MARKER_FILE
 TEMPLATE_DIR = E2E_DIR / "target"
 LOCAL_TEMPLATE = E2E_DIR / "local" / "local.toml.tmpl"
-TARGET_FILES = ("README.md", "upstream-sync.toml", ".github/workflows/e2e-scan.yml")
+TARGET_FILES = (
+    "README.md",
+    "upstream-sync.toml",
+    ".github/workflows/e2e-scan.yml",
+    ".github/workflows/e2e-scan-b.yml",
+    ".github/workflows/e2e-interrupt.yml",
+)
 WORKFLOW_FILE = "e2e-scan.yml"
+SCAN_B_WORKFLOW = "e2e-scan-b.yml"
+INTERRUPT_WORKFLOW = "e2e-interrupt.yml"
 #: Suffix of the generated Markdown report, assembled from parts so the public-tree link
 #: checker does not report a reference to an untracked file of that name.
 MARKDOWN_SUFFIX = ".m" + "d"
@@ -188,8 +197,15 @@ def run_command(
     cwd: Path | str | None = None,
     input_text: str | None = None,
     timeout: float = 600.0,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run one command without a shell; the environment is inherited, never edited."""
+    """Run one command without a shell.
+
+    ``env=None`` inherits the process environment (the git and CLI steps rely on the
+    operator's credential store); the ``gh`` helper always passes an explicit environment
+    that pins the API host, so an inherited ``GH_HOST`` cannot redirect an operation.
+    No token value is ever placed in ``env`` by this script.
+    """
     command = [str(item) for item in argv]
     try:
         return subprocess.run(
@@ -202,6 +218,7 @@ def run_command(
             errors="replace",
             timeout=timeout,
             check=False,
+            env=None if env is None else dict(env),
         )
     except FileNotFoundError as exc:
         raise E2EError(f"required executable not found: {command[0]}", detail=str(exc)) from exc
@@ -226,8 +243,26 @@ def require_ok(result: subprocess.CompletedProcess[str], *, what: str) -> subpro
     return result
 
 
+def gh_environment() -> dict[str, str]:
+    """The environment for every ``gh`` call: the API host is pinned to github.com.
+
+    ``GH_HOST`` is set explicitly instead of inherited, and ``GH_REPO`` is dropped, so a
+    stray environment variable cannot redirect a read or a write to another host or repo.
+    The values are never inspected for credentials; the credential store is untouched.
+    """
+    environment = dict(os.environ)
+    environment["GH_HOST"] = "github.com"
+    environment.pop("GH_REPO", None)
+    return environment
+
+
+def _gh_run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run ``gh`` with the API host pinned; the single place the executable is started."""
+    return run_command(["gh", *argv], env=gh_environment())
+
+
 def gh(argv: Sequence[str], *, what: str) -> subprocess.CompletedProcess[str]:
-    return require_ok(run_command(["gh", *argv]), what=what)
+    return require_ok(_gh_run(argv), what=what)
 
 
 def gh_json(argv: Sequence[str], *, what: str) -> Any:
@@ -360,7 +395,7 @@ def gh_login() -> str:
 def gh_repository_state(repository: str) -> dict[str, Any] | None:
     """The GitHub API repository object, or ``None`` when it does not exist."""
     require_allowed(repository, operation="inspect a repository")
-    result = run_command(["gh", "api", f"repos/{repository}"])
+    result = _gh_run(["api", f"repos/{repository}"])
     if result.returncode != 0:
         if "not found" in result.stderr.casefold() or "404" in result.stderr:
             return None
@@ -376,7 +411,7 @@ def gh_repository_state(repository: str) -> dict[str, Any] | None:
 
 def repository_has_marker(repository: str) -> bool:
     require_allowed(repository, operation="inspect a repository marker")
-    result = run_command(["gh", "api", f"repos/{repository}/contents/{MARKER_FILE}"])
+    result = _gh_run(["api", f"repos/{repository}/contents/{MARKER_FILE}"])
     if result.returncode == 0:
         return True
     if "not found" in result.stderr.casefold() or "404" in result.stderr:
@@ -388,7 +423,7 @@ def gh_secret_names(repository: str) -> tuple[str, ...]:
     """The *names* of the repository secrets; values are never requested or printed."""
     require_allowed(repository, operation="list repository secret names")
     result = retry(
-        lambda: run_command(["gh", "secret", "list", "--repo", repository]),
+        lambda: _gh_run(["secret", "list", "--repo", repository]),
         what=f"gh secret list --repo {repository}",
     )
     if result.returncode != 0:
@@ -422,32 +457,41 @@ def require_state_token(repository: str) -> None:
 # --------------------------------------------------------------------------
 # logs and scan evidence
 # --------------------------------------------------------------------------
+def _exactly_one(log: str, pattern: str) -> re.Match[str] | None:
+    """Return the single match of ``pattern``, or ``None`` when there are zero or several.
+
+    A log is runner output that a human can paste or concatenate; the acceptance must not
+    read the first line that looks right when a second (forged or stale) block follows it.
+    """
+    matches = list(re.finditer(pattern, log))
+    return matches[0] if len(matches) == 1 else None
+
+
 def parse_contract_line(log: str) -> tuple[str, int] | None:
-    match = re.search(r"contract OK\s+version=(\S+)\s+files=(\d+)", log)
+    match = _exactly_one(log, r"contract OK\s+version=(\S+)\s+files=(\d+)")
     if match is None:
         return None
     return match.group(1), int(match.group(2))
 
 
 def parse_pinned_install_line(log: str, tool_sha: str) -> str | None:
-    """The log line proving the tool was installed from the pinned SHA."""
+    """The single log line proving the tool was installed from the pinned SHA."""
     require_sha(tool_sha)
     markers = (
         "Uses:",
         f"github.com/{TOOL_REPOSITORY}@",
         f"git+https://github.com/{TOOL_REPOSITORY}@",
     )
-    for raw_line in log.splitlines():
-        line = _strip_ansi(raw_line).strip()
-        if tool_sha not in line:
-            continue
-        if any(marker in line for marker in markers):
-            return line
-    return None
+    matches = [
+        _strip_ansi(raw_line).strip()
+        for raw_line in log.splitlines()
+        if tool_sha in raw_line and any(marker in raw_line for marker in markers)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def parse_scan_summary(log: str) -> dict[str, int] | None:
-    match = re.search(r"\bsummary:\s*([^\r\n]+)", log)
+    match = _exactly_one(log, r"\bsummary:\s*([^\r\n]+)")
     if match is None:
         return None
     counts: dict[str, int] = {}
@@ -466,22 +510,26 @@ def parse_scan_summary(log: str) -> dict[str, int] | None:
 
 
 def parse_scan_mode(log: str) -> str | None:
-    match = re.search(r"scan mode:\s*(\S+)", log)
+    match = _exactly_one(log, r"scan mode:\s*(\S+)")
     return None if match is None else match.group(1)
 
 
 def parse_scan_exit_code(log: str) -> int | None:
-    match = re.search(r"scan exit code:\s*(\d+)", log)
+    match = _exactly_one(log, r"scan exit code:\s*(\d+)")
     return None if match is None else int(match.group(1))
 
 
 def parse_scan_stopped(log: str) -> str | None:
-    match = re.search(r"scan stopped:\s*([^\r\n]+)", log)
-    return None if match is None else match.group(1).strip()
+    matches = list(re.finditer(r"scan stopped:\s*([^\r\n]+)", log))
+    if not matches:
+        return None
+    if len(matches) > 1:
+        return "multiple 'scan stopped:' envelopes in one log"
+    return matches[0].group(1).strip()
 
 
 def parse_repository_line(log: str) -> dict[str, str] | None:
-    match = re.search(r"repository:\s*(\S+)\s+state_mode:\s*(\S+)\s+state_source:\s*(\S+)", log)
+    match = _exactly_one(log, r"repository:\s*(\S+)\s+state_mode:\s*(\S+)\s+state_source:\s*(\S+)")
     if match is None:
         return None
     return {
@@ -526,7 +574,11 @@ def inspect_scan_log(
             detail="expected a pinned install line naming the full SHA",
         )
     scan_mode = parse_scan_mode(log)
-    if scan_mode is not None and scan_mode != mode:
+    if scan_mode is None:
+        raise AcceptanceFailure(
+            f"the log has no 'scan mode:' line, so the requested mode {mode!r} is unproven{location}"
+        )
+    if scan_mode != mode:
         raise AcceptanceFailure(
             f"the workflow ran mode={scan_mode!r} but this acceptance row is {mode!r}{location}"
         )
@@ -612,6 +664,37 @@ def read_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+
+
+def append_phase(out_dir: Path, label: str, record: Mapping[str, Any]) -> Path:
+    """Append one phase record to ``<label>.json`` (a JSON list for this acceptance).
+
+    The list is the phase artefact `collect` binds every row to; it is never derived from a
+    "newest N runs" query, so an earlier acceptance's run cannot satisfy a row.
+    """
+    path = out_dir / f"{label}.json"
+    existing = read_json(path)
+    records = [item for item in existing if isinstance(item, dict)] if isinstance(existing, list) else []
+    records.append(dict(record))
+    return write_json(path, records)
+
+
+def require_session(out_dir: Path) -> dict[str, Any]:
+    """The current acceptance session's ``prepare.json``; ``prepare`` must have run."""
+    payload = read_json(out_dir / "prepare.json")
+    if not isinstance(payload, dict) or not isinstance(payload.get("session"), str):
+        raise UsageError(
+            "run `prepare` first: the acceptance session (and the pinned tool SHA) is missing",
+            detail=f"expected {out_dir / 'prepare.json'} with a session id",
+        )
+    return payload
+
+
+def prepare_session_id(out_dir: Path) -> str | None:
+    payload = read_json(out_dir / "prepare.json")
+    if isinstance(payload, dict) and isinstance(payload.get("session"), str):
+        return payload["session"]
+    return None
 
 
 def utc_now() -> str:
@@ -867,7 +950,15 @@ def push_target_files(tool_sha: str, *, out_dir: Path) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 # workflow dispatch and waiting
 # --------------------------------------------------------------------------
-def _run_ids(repository: str) -> frozenset[int]:
+#: Tolerance for the difference between this host's clock and the run's ``createdAt``. A run
+#: whose ``createdAt`` is before the dispatch by more than this cannot be the dispatched run.
+CLOCK_SKEW_SECONDS = 5.0
+#: How many existing runs are snapshotted immediately before a dispatch. The run-id snapshot
+#: alone is not the proof: ``recorded.createdAt >= dispatch.started - CLOCK_SKEW_SECONDS`` is.
+RUN_SNAPSHOT_LIMIT = 100
+
+
+def _run_ids(repository: str, *, workflow: str = WORKFLOW_FILE) -> frozenset[int]:
     runs = retry(
         lambda: gh_json(
             [
@@ -876,9 +967,9 @@ def _run_ids(repository: str) -> frozenset[int]:
                 "--repo",
                 repository,
                 "--workflow",
-                WORKFLOW_FILE,
+                workflow,
                 "--limit",
-                "20",
+                str(RUN_SNAPSHOT_LIMIT),
                 "--json",
                 "databaseId",
             ],
@@ -895,25 +986,33 @@ def _run_ids(repository: str) -> frozenset[int]:
 
 @dataclass(frozen=True, slots=True)
 class Dispatch:
-    """The dispatch instant plus the run ids that already existed before it."""
+    """The dispatch instant, the workflow, and the run ids that already existed before it."""
 
     started: float
     previous_run_ids: frozenset[int]
+    workflow: str = WORKFLOW_FILE
 
 
-def dispatch_workflow(repository: str, *, mode: str, tool_sha: str, verbose: bool = False) -> Dispatch:
-    """Dispatch the target's ``e2e-scan.yml`` and return the dispatch evidence."""
+def dispatch_workflow(
+    repository: str,
+    *,
+    mode: str,
+    tool_sha: str,
+    verbose: bool = False,
+    workflow: str = WORKFLOW_FILE,
+) -> Dispatch:
+    """Dispatch a target-repository scan workflow and return the dispatch evidence."""
     require_allowed(repository, operation="dispatch a workflow")
     require_sha(tool_sha)
     if mode not in {"dry-run", "apply"}:
         raise UsageError("mode must be exactly 'dry-run' or 'apply'", detail=repr(mode))
-    previous = _run_ids(repository)
+    previous = _run_ids(repository, workflow=workflow)
     started = time.time()
     gh(
         [
             "workflow",
             "run",
-            WORKFLOW_FILE,
+            workflow,
             "--repo",
             repository,
             "--ref",
@@ -925,9 +1024,36 @@ def dispatch_workflow(repository: str, *, mode: str, tool_sha: str, verbose: boo
             "-f",
             f"verbose={'true' if verbose else 'false'}",
         ],
-        what=f"gh workflow run {WORKFLOW_FILE} --repo {repository}",
+        what=f"gh workflow run {workflow} --repo {repository}",
     )
-    return Dispatch(started=started, previous_run_ids=previous)
+    return Dispatch(started=started, previous_run_ids=previous, workflow=workflow)
+
+
+def dispatch_interrupt_workflow(repository: str, *, tool_sha: str, kill_after_ms: int) -> Dispatch:
+    """Dispatch the interruption harness (its inputs are ``tool_ref`` and ``kill_after_ms``)."""
+    require_allowed(repository, operation="dispatch the interruption harness")
+    require_sha(tool_sha)
+    kill_after_ms = require_count(kill_after_ms, what="kill-after-ms", minimum=1, maximum=600_000)
+    workflow = INTERRUPT_WORKFLOW
+    previous = _run_ids(repository, workflow=workflow)
+    started = time.time()
+    gh(
+        [
+            "workflow",
+            "run",
+            workflow,
+            "--repo",
+            repository,
+            "--ref",
+            "main",
+            "-f",
+            f"tool_ref={tool_sha}",
+            "-f",
+            f"kill_after_ms={kill_after_ms}",
+        ],
+        what=f"gh workflow run {workflow} --repo {repository}",
+    )
+    return Dispatch(started=started, previous_run_ids=previous, workflow=workflow)
 
 
 def _epoch(timestamp: str) -> float:
@@ -947,7 +1073,13 @@ def wait_for_workflow_run(
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Wait for the dispatch that created the run and return its run object."""
+    """Wait for the exact run the dispatch created, then return it.
+
+    A run is the dispatched one only when its id was not snapshotted before the dispatch
+    **and** its ``createdAt`` is not before the dispatch instant (a small, documented clock
+    skew is tolerated). The created-at rule is what rejects a pre-existing run that fell
+    outside the snapshot window; the id rule rejects a run already known before.
+    """
     require_allowed(repository, operation="wait for a workflow run")
     deadline = clock() + timeout_seconds
     delay = 5.0
@@ -960,11 +1092,11 @@ def wait_for_workflow_run(
                     "--repo",
                     repository,
                     "--workflow",
-                    WORKFLOW_FILE,
+                    dispatch.workflow,
                     "--event",
                     "workflow_dispatch",
                     "--limit",
-                    "10",
+                    str(RUN_SNAPSHOT_LIMIT),
                     "--json",
                     "databaseId,status,conclusion,url,createdAt,displayTitle,headBranch",
                 ],
@@ -977,7 +1109,7 @@ def wait_for_workflow_run(
             for run in runs
             if isinstance(run, dict)
             and int(run.get("databaseId") or 0) not in dispatch.previous_run_ids
-            and _epoch(str(run.get("createdAt"))) >= dispatch.started - 120
+            and _epoch(str(run.get("createdAt"))) >= dispatch.started - CLOCK_SKEW_SECONDS
         ]
         if candidates:
             candidates.sort(key=lambda run: (_epoch(str(run["createdAt"])), int(run["databaseId"])))
@@ -987,8 +1119,11 @@ def wait_for_workflow_run(
         sleeper(delay)
         delay = min(delay * 2, 30.0)
     raise AcceptanceFailure(
-        f"the dispatched run of {WORKFLOW_FILE} did not complete within {timeout_seconds:g}s",
-        detail="inspect the repository's Actions tab; the run may still be queued",
+        f"the dispatched run of {dispatch.workflow} did not complete within {timeout_seconds:g}s",
+        detail=(
+            "inspect the repository's Actions tab; the run may still be queued. A run created "
+            f"before the dispatch (allowance {CLOCK_SKEW_SECONDS:g}s) is never accepted"
+        ),
     )
 
 
@@ -996,7 +1131,7 @@ def fetch_run_log(repository: str, run_id: int) -> str:
     require_allowed(repository, operation="read a workflow run log")
     result = retry(
         lambda: require_ok(
-            run_command(["gh", "run", "view", str(run_id), "--repo", repository, "--log"]),
+            _gh_run(["run", "view", str(run_id), "--repo", repository, "--log"]),
             what=f"gh run view {run_id} --log",
         ),
         what=f"gh run view {run_id} --log",
@@ -1025,8 +1160,15 @@ class Observation:
     state_mode: str | None = None
     steps: Mapping[str, Any] | None = None
     restored: bool | None = None
+    expected_after_mutation: int | None = None
+    ok: bool | None = None
+    detected: bool | None = None
+    detection: str = ""
     task_count: int | None = None
     handoff_artifacts: int | None = None
+    duplicates: int | None = None
+    ledger_complete: bool | None = None
+    recovered: bool | None = None
     blocked_reason: str | None = None
     mock_tests: tuple[str, ...] = ()
     notes: str = ""
@@ -1076,6 +1218,20 @@ def classify(observation: Observation) -> Evidence:
     if observation.row_type == "apply_repeat":
         if not observation.executed:
             return _mock(observation)
+        if observation.scan_mode != "apply":
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the observed run used mode={observation.scan_mode!r}; a dry run never satisfies "
+                "an apply-repeat row",
+            )
+        if observation.state_mode is not None and observation.state_mode != "remote":
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the repeated apply used state_mode={observation.state_mode!r}; the row needs the "
+                "remote ledger",
+            )
         if observation.run_conclusion != "success" or observation.exit_code != 0:
             return Evidence(row, NOT_TESTED, "the repeated apply run did not succeed")
         if observation.created != 0:
@@ -1219,11 +1375,15 @@ def classify(observation: Observation) -> Evidence:
                 "the example consumer claimed no task (no hand-off artefacts were written)",
             )
         steps = dict(observation.steps or {})
-        drift = (
-            "; reconcile exited 6 (drift reported, never repaired)"
-            if steps.get("reconcile") == EXIT_STATE
-            else ""
-        )
+        reconcile = steps.get("reconcile")
+        if reconcile not in (0, EXIT_STATE):
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"reconcile exited {reconcile!r}; only 0 or 6 (drift) is acceptable, other exit "
+                "codes are failures",
+            )
+        drift = "; reconcile exited 6 (drift reported, never repaired)" if reconcile == EXIT_STATE else ""
         return Evidence(
             row,
             REAL,
@@ -1261,19 +1421,129 @@ def classify(observation: Observation) -> Evidence:
                 NOT_TESTED,
                 "the repository was not verifiably restored after the negative scenario",
             )
-        failing = {name: code for name, code in steps.items() if code not in {0, EXIT_STATE}}
-        if failing:
+        if observation.row == "negative-rewrite":
+            if observation.detected is not True:
+                return Evidence(
+                    row,
+                    NOT_TESTED,
+                    "the rewritten history was not detected by a scan dry run (expected a "
+                    "rebaseline-required block with exit 6); restoration alone proves nothing",
+                )
+            if steps.get("detect") != EXIT_STATE or steps.get("restore") != 0:
+                return Evidence(
+                    row,
+                    NOT_TESTED,
+                    "the rewrite detection ran with unexpected exit codes: "
+                    + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
+                )
+            return Evidence(
+                row,
+                REAL,
+                "the rewritten upstream was detected (rebaseline-required, scan exit 6: "
+                f"{observation.detection}) and the old head was restored (scan dry run exit 0)",
+                {"steps": steps, "detection": observation.detection},
+            )
+        if observation.ok is not True:
             return Evidence(
                 row,
                 NOT_TESTED,
-                "the negative scenario saw unexpected exit codes: "
-                + ", ".join(f"{name}={code}" for name, code in sorted(failing.items())),
+                "the phase artefact records the scenario as not passing (ok=false); observed "
+                "exit codes: " + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
+            )
+        if observation.expected_after_mutation is None:
+            return Evidence(row, NOT_TESTED, "the scenario did not record its expected detection")
+        reconcile = steps.get("reconcile")
+        if reconcile != observation.expected_after_mutation:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the post-mutation reconcile exited {reconcile!r}; the scenario expected "
+                f"{observation.expected_after_mutation}",
+            )
+        if steps.get("reconcile-restored") != 0:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the post-restore reconcile did not return to exit 0",
             )
         return Evidence(
             row,
             REAL,
-            "the negative scenario ran against real GitHub and the state was restored: "
-            + ", ".join(f"{name}={code}" for name, code in steps.items()),
+            "the negative scenario was detected with the expected exit code and the state was "
+            "restored: " + ", ".join(f"{name}={code}" for name, code in steps.items()),
+            {"steps": steps, "expected_after_mutation": observation.expected_after_mutation},
+        )
+    if observation.row_type == "concurrency":
+        if not observation.executed:
+            return _mock(observation)
+        steps = dict(observation.steps or {})
+        if observation.duplicates is None or observation.duplicates != 0:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the issue list contains {observation.duplicates!r} duplicate task id(s); the "
+                "single-writer lease must not leave duplicates",
+            )
+        succeeded = [name for name, code in steps.items() if code == 0]
+        refused = [name for name, code in steps.items() if code == EXIT_STATE]
+        if len(succeeded) != 1 or len(refused) != 1 or len(steps) != 2:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "expected exactly one successful caller and one exit-6 lease refusal; observed "
+                + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
+            )
+        if observation.created != observation.expected_created:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the successful caller created {observation.created!r} issue(s), expected "
+                f"{observation.expected_created!r}",
+            )
+        return Evidence(
+            row,
+            REAL,
+            "two callers dispatched together produced exactly one successful apply "
+            f"({succeeded[0]} created {observation.created}) and one ledger-lease refusal "
+            f"({refused[0]} exit 6), with no duplicate task id",
+            {"steps": steps},
+        )
+    if observation.row_type == "interrupt":
+        if not observation.executed:
+            return _mock(observation)
+        if observation.recovered is not True:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the interruption harness ran but no --recover apply was recorded; the crash "
+                "alone never proves recovery",
+            )
+        steps = dict(observation.steps or {})
+        if steps.get("recovery") != 0:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the recovery apply exited {steps.get('recovery')!r}, not 0; a kill after the "
+                "lease was taken can legitimately refuse with exit 6 until its 900 s lifetime "
+                "expires",
+            )
+        if observation.duplicates is None or observation.duplicates != 0:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the issue list contains {observation.duplicates!r} duplicate task id(s) after the recovery",
+            )
+        if observation.ledger_complete is not True:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the ledger does not have a disposition record for every task issue",
+            )
+        return Evidence(
+            row,
+            REAL,
+            "an interrupted scan was recovered by a later apply: the recovery run exited 0, no "
+            "duplicate task id exists, and reconcile proves a record for every task issue",
             {"steps": steps},
         )
     if observation.row_type == "prepare":
@@ -1328,8 +1598,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     target_state = ensure_repository(TARGET_REPOSITORY)
     upstream = seed_upstream(commits, out_dir=out_dir)
     target = push_target_files(tool_sha, out_dir=out_dir)
+    generated_at = utc_now()
     payload = {
-        "generated_at": utc_now(),
+        "generated_at": generated_at,
+        #: The acceptance session id: phase artefacts are only collected for this value.
+        "session": generated_at,
         "tool_sha": tool_sha,
         "out_dir": str(out_dir),
         "login": login,
@@ -1365,35 +1638,59 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 # dry-run and apply
 # --------------------------------------------------------------------------
-def _evidence_path(args: argparse.Namespace, label: str) -> Path:
-    return _out_dir(args.out) / f"{label}.json"
-
-
 def _run_acceptance(*, mode: str, tool_sha: str, out_dir: Path, expect_created: int | None) -> dict[str, Any]:
     require_allowed(TARGET_REPOSITORY, operation=f"run the {mode} acceptance")
+    require_session(out_dir)
     if mode == "apply":
         require_state_token(TARGET_REPOSITORY)
-    started = dispatch_workflow(TARGET_REPOSITORY, mode=mode, tool_sha=tool_sha)
-    run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=started)
+    dispatch = dispatch_workflow(TARGET_REPOSITORY, mode=mode, tool_sha=tool_sha)
+    run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
     run_id = int(run["databaseId"])
     log = fetch_run_log(TARGET_REPOSITORY, run_id)
     log_path = save_log(out_dir, mode, run, log)
     parsed = inspect_scan_log(log, mode=mode, tool_sha=tool_sha, expect_created=expect_created, run=run)
     parsed["log_path"] = str(log_path)
+    parsed["dispatched_at_epoch"] = dispatch.started
+    parsed["dispatched_at"] = datetime.fromtimestamp(dispatch.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    parsed["expect_created"] = expect_created
     return parsed
+
+
+def _phase_record(out_dir: Path, *, tool_sha: str, mode: str, parsed: Mapping[str, Any]) -> dict[str, Any]:
+    session = prepare_session_id(out_dir)
+    return {
+        "generated_at": utc_now(),
+        "session": session,
+        "tool_sha": tool_sha,
+        "mode": mode,
+        "expect_created": parsed.get("expect_created"),
+        "dispatched_at": parsed.get("dispatched_at"),
+        "dispatched_at_epoch": parsed.get("dispatched_at_epoch"),
+        "run": parsed.get("run"),
+        "summary": parsed.get("summary"),
+        "scan_mode": parsed.get("scan_mode"),
+        "scan_exit_code": parsed.get("scan_exit_code"),
+        "repository": parsed.get("repository"),
+        "pinned_install_line": parsed.get("pinned_install_line"),
+        "contract_version": parsed.get("contract_version"),
+        "contract_files": parsed.get("contract_files"),
+        "log_path": parsed.get("log_path"),
+    }
 
 
 def cmd_dry_run(args: argparse.Namespace) -> int:
     tool_sha = require_sha(args.tool_sha)
     out_dir = _out_dir(args.out)
+    require_session(out_dir)
     parsed = _run_acceptance(mode="dry-run", tool_sha=tool_sha, out_dir=out_dir, expect_created=None)
-    path = write_json(_evidence_path(args, "dry-run"), {"generated_at": utc_now(), **parsed})
+    record = _phase_record(out_dir, tool_sha=tool_sha, mode="dry-run", parsed=parsed)
+    path = append_phase(out_dir, "dry-run", record)
     print(f"dry-run OK  run={parsed['run'].get('url')}")
     print(f"  contract   {parsed['contract_version']} files={parsed['contract_files']}")
     print(f"  pinned     {parsed['pinned_install_line']}")
     print(f"  summary    {parsed['summary']}")
     print(f"  state      {parsed['repository']['state_mode']} ({parsed['repository']['state_source']})")
-    print(f"  log        {path}")
+    print(f"  evidence   {path}")
     return EXIT_OK
 
 
@@ -1401,13 +1698,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
     tool_sha = require_sha(args.tool_sha)
     expect_created = require_count(args.expect_created, what="expect-created", minimum=0, maximum=50)
     out_dir = _out_dir(args.out)
+    require_session(out_dir)
     parsed = _run_acceptance(mode="apply", tool_sha=tool_sha, out_dir=out_dir, expect_created=expect_created)
-    path = write_json(_evidence_path(args, "apply"), {"generated_at": utc_now(), **parsed})
+    record = _phase_record(out_dir, tool_sha=tool_sha, mode="apply", parsed=parsed)
+    record["remote_state"] = _collect_remote_state(TARGET_REPOSITORY)
+    path = append_phase(out_dir, "apply", record)
     print(f"apply OK  run={parsed['run'].get('url')}")
     print(f"  created    {parsed['summary']['created']} (expected {expect_created})")
     print(f"  planned    {parsed['summary']['planned']}")
     print(f"  state      {parsed['repository']['state_mode']} ({parsed['repository']['state_source']})")
-    print(f"  log        {path}")
+    print(f"  evidence   {path}")
     return EXIT_OK
 
 
@@ -1536,6 +1836,7 @@ def _record_step(
 
 def cmd_local_flow(args: argparse.Namespace) -> int:
     out_dir = _out_dir(args.out)
+    require_session(out_dir)
     tool_sha = args.tool_sha or _tool_sha_from_prepare(out_dir)
     require_sha(tool_sha, what="tool sha (pass --tool-sha or run prepare first)")
     state = require_throwaway_state(Path(args.state))
@@ -1628,6 +1929,7 @@ def cmd_local_flow(args: argparse.Namespace) -> int:
     detail["claimed"] = [path.name for path in handoff]
     payload = {
         "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
         "tool_sha": tool_sha,
         "baseline": baseline,
         "config": str(config_path),
@@ -1686,6 +1988,7 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
             detail="a local SQLite ledger is never presented as the remote ledger",
         )
     out_dir = _out_dir(args.out)
+    require_session(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     handoff_dir = out_dir / "remote" / "handoff"
     handoff_dir.mkdir(parents=True, exist_ok=True)
@@ -1719,6 +2022,7 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
     handoffs = sorted(handoff_dir.glob("task-*.task.json"))
     payload = {
         "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
         "config": str(config_path),
         "repository": repository,
         "state_mode": "remote",
@@ -1752,12 +2056,203 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_STATE
-    if steps["reconcile"] != 0:
+    if steps["reconcile"] not in (0, EXIT_STATE):
         print(
-            "  note: reconcile exited "
-            f"{steps['reconcile']} (drift is reported, never repaired); recorded in the evidence"
+            f"  FAILED: reconcile exited {steps['reconcile']}; only 0 or 6 (drift) is acceptable, "
+            "other exit codes are failures",
+            file=sys.stderr,
         )
+        return EXIT_STATE
+    if steps["reconcile"] == EXIT_STATE:
+        print("  note: reconcile exited 6 (drift is reported, never repaired); recorded in the evidence")
     print("  REAL: export recovered the task from the remote ledger and the consumer claimed it")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# concurrency and interruption acceptance rows
+# --------------------------------------------------------------------------
+def _scan_log_facts(log: str) -> dict[str, Any]:
+    """Everything a workflow log can say, without requiring the run to have succeeded."""
+    return {
+        "scan_mode": parse_scan_mode(log),
+        "scan_exit_code": parse_scan_exit_code(log),
+        "summary": parse_scan_summary(log),
+        "stopped": parse_scan_stopped(log),
+        "contract_ok": parse_contract_line(log) is not None,
+        "repository": parse_repository_line(log),
+    }
+
+
+def cmd_concurrency(args: argparse.Namespace) -> int:
+    """Dispatch the two callers together and prove the ledger's single-writer lease."""
+    tool_sha = require_sha(args.tool_sha)
+    expected_created = require_count(args.expect_created, what="expect-created", minimum=1, maximum=50)
+    out_dir = _out_dir(args.out)
+    require_session(out_dir)
+    require_state_token(TARGET_REPOSITORY)
+    first = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha, workflow=WORKFLOW_FILE)
+    second = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha, workflow=SCAN_B_WORKFLOW)
+    runs: dict[str, dict[str, Any]] = {}
+    facts: dict[str, dict[str, Any]] = {}
+    log_paths: dict[str, str] = {}
+    for name, dispatch in (("first", first), ("second", second)):
+        run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
+        runs[name] = run
+        log = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
+        log_paths[name] = str(save_log(out_dir, f"concurrency-{name}", run, log))
+        facts[name] = _scan_log_facts(log)
+    steps = {
+        "first": int(
+            facts["first"]["scan_exit_code"]
+            if facts["first"]["scan_exit_code"] is not None
+            else EXIT_INTERNAL
+        ),
+        "second": int(
+            facts["second"]["scan_exit_code"]
+            if facts["second"]["scan_exit_code"] is not None
+            else EXIT_INTERNAL
+        ),
+    }
+    issues = _collect_issues(TARGET_REPOSITORY)
+    duplicates = duplicate_task_ids(issues)
+    successes = [
+        name
+        for name in ("first", "second")
+        if steps[name] == 0
+        and facts[name]["summary"] is not None
+        and facts[name]["summary"]["created"] == expected_created
+        and runs[name].get("conclusion") == "success"
+    ]
+    refusals = [
+        name
+        for name in ("first", "second")
+        if steps[name] == EXIT_STATE
+        and (facts[name]["stopped"] is not None or runs[name].get("conclusion") == "failure")
+    ]
+    created = facts[successes[0]]["summary"]["created"] if successes else 0
+    ok = len(successes) == 1 and len(refusals) == 1 and duplicates == 0
+    payload = {
+        "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
+        "tool_sha": tool_sha,
+        "steps": steps,
+        "created": created,
+        "expected_created": expected_created,
+        "duplicates": duplicates,
+        "issues": issues,
+        "runs": runs,
+        "facts": facts,
+        "log_paths": log_paths,
+        "ok": ok,
+        "notes": (
+            "two callers with distinct concurrency groups were dispatched together; exactly one "
+            "must win the ledger writer lease (created == expected) and the other must refuse with "
+            "scan exit code 6. A queued second run (both runs exiting 0) is not accepted. A kill "
+            "after the lease was taken leaves it held for its 900 s lifetime."
+        ),
+    }
+    path = write_json(out_dir / "concurrency.json", payload)
+    print("concurrency  " + ", ".join(f"{name}={code}" for name, code in steps.items()))
+    print(f"  duplicates {duplicates}  created {created} (expected {expected_created})")
+    print(f"  evidence {path}")
+    for name in ("first", "second"):
+        print(
+            f"  {name:<7} run={runs[name].get('url')} conclusion={runs[name].get('conclusion')} "
+            f"scan exit={steps[name]}"
+        )
+    if not ok:
+        raise AcceptanceFailure(
+            "the concurrent apply attempt did not produce exactly one creating run and one "
+            "ledger-lease refusal with no duplicate task id",
+            detail=(f"successes={successes!r} refusals={refusals!r} duplicates={duplicates} steps={steps!r}"),
+        )
+    return EXIT_OK
+
+
+def cmd_interrupt(args: argparse.Namespace) -> int:
+    """Kill a real apply mid-flight, then optionally prove a later apply recovers it."""
+    tool_sha = require_sha(args.tool_sha)
+    kill_after_ms = require_count(args.kill_after_ms, what="kill-after-ms", minimum=1, maximum=600_000)
+    out_dir = _out_dir(args.out)
+    require_session(out_dir)
+    require_state_token(TARGET_REPOSITORY)
+    config_path = Path(args.config)
+    if not config_path.is_file():
+        raise UsageError(
+            f"the remote target configuration is missing: {config_path}",
+            detail="run prepare first (it writes the rendered configuration under the work directory)",
+        )
+    dispatch = dispatch_interrupt_workflow(TARGET_REPOSITORY, tool_sha=tool_sha, kill_after_ms=kill_after_ms)
+    run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
+    log = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
+    log_path = save_log(out_dir, "interrupt", run, log)
+    match = re.search(r"interrupted scan: exit code (\d+) after (\d+) ms", log)
+    interrupted_code = None if match is None else int(match.group(1))
+    steps: dict[str, int] = {"interrupt": EXIT_INTERNAL if interrupted_code is None else interrupted_code}
+    issues = _collect_issues(TARGET_REPOSITORY)
+    duplicates = duplicate_task_ids(issues)
+    recovered = False
+    recovery_run: dict[str, Any] | None = None
+    ledger_complete = False
+    recovery_exit: int | None = None
+    notes = (
+        "a kill after the ledger lease was taken leaves it held for its 900 s lifetime, so the "
+        "recovery apply may legitimately answer exit 6 until it expires"
+    )
+    if args.recover:
+        recovery_dispatch = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha)
+        recovery_run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=recovery_dispatch)
+        recovery_log = fetch_run_log(TARGET_REPOSITORY, int(recovery_run["databaseId"]))
+        save_log(out_dir, "interrupt-recovery", recovery_run, recovery_log)
+        recovery_facts = _scan_log_facts(recovery_log)
+        recovery_exit = (
+            EXIT_INTERNAL
+            if recovery_facts["scan_exit_code"] is None
+            else int(recovery_facts["scan_exit_code"])
+        )
+        steps["recovery"] = recovery_exit
+        reconcile = _cli(["reconcile", "--config", str(config_path), "--json"])
+        steps["reconcile"] = reconcile.returncode
+        ledger_complete = reconcile.returncode == 0
+        duplicates = duplicate_task_ids(issues)
+        recovered = (
+            recovery_run.get("conclusion") == "success"
+            and recovery_exit == 0
+            and duplicates == 0
+            and ledger_complete
+        )
+    payload = {
+        "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
+        "tool_sha": tool_sha,
+        "kill_after_ms": kill_after_ms,
+        "steps": steps,
+        "interrupted_code": interrupted_code,
+        "recovered": recovered,
+        "recovery_run": recovery_run,
+        "duplicates": duplicates,
+        "ledger_complete": ledger_complete,
+        "issues": issues,
+        "log_path": str(log_path),
+        "ok": recovered,
+        "notes": notes,
+    }
+    path = write_json(out_dir / "interrupt.json", payload)
+    print("interrupt  " + ", ".join(f"{name}={code}" for name, code in steps.items()))
+    print(f"  killed with {interrupted_code!r}; recovered={recovered}")
+    print(f"  evidence {path}")
+    if not args.recover:
+        print("  NOT TESTED: pass --recover to dispatch the recovery apply and prove the ledger")
+        return EXIT_OK
+    if not recovered:
+        raise AcceptanceFailure(
+            "the recovery apply did not prove a clean ledger after the interrupted scan",
+            detail=(
+                f"recovery exit={recovery_exit!r} duplicates={duplicates} "
+                f"ledger_complete={ledger_complete}. {notes}"
+            ),
+        )
     return EXIT_OK
 
 
@@ -1930,6 +2425,41 @@ def _negative_export(config_path: Path) -> int:
     return _cli(["export", "--config", str(config_path), "--format", "jsonl"]).returncode
 
 
+def _scan_dry_run(config_path: Path) -> tuple[int, dict[str, Any] | None]:
+    """Run the real read-only scanner plan and return its exit code plus JSON report."""
+    result = _cli(["scan", "--config", str(config_path), "--dry-run", "--json"])
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(result.stdout) if result.stdout.strip() else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        payload = parsed
+    return result.returncode, payload
+
+
+def rewrite_detection(payload: Mapping[str, Any] | None) -> str:
+    """The documented detection signal of a rewritten history: a ``rebaseline-required`` block.
+
+    ``docs/runbook.md`` states that a force-push/history-reset/tag-move produces exactly one
+    ``history-reset`` task and stops the cursor with ``rebaseline-required`` (scan exit 6).
+    The acceptance must observe that reason; a restore alone is not a detection.
+    """
+    if not isinstance(payload, Mapping):
+        return ""
+    for upstream in payload.get("upstreams") or []:
+        if not isinstance(upstream, Mapping):
+            continue
+        for stream in upstream.get("streams") or []:
+            if not isinstance(stream, Mapping):
+                continue
+            for blocked in stream.get("blocked") or []:
+                if isinstance(blocked, Mapping) and blocked.get("reason") == "rebaseline-required":
+                    anomaly = stream.get("anomaly")
+                    return f"rebaseline-required anomaly={anomaly!r}"
+    return ""
+
+
 def _scenario(
     config_path: Path,
     name: str,
@@ -1977,6 +2507,8 @@ def _scenario(
 
 def cmd_negative(args: argparse.Namespace) -> int:
     config_path = Path(args.config)
+    out_dir = _out_dir(args.out)
+    require_session(out_dir)
     if not config_path.is_file():
         raise UsageError(
             f"the remote target configuration is missing: {config_path}",
@@ -2092,35 +2624,43 @@ def cmd_negative(args: argparse.Namespace) -> int:
     }
     if args.rewrite_upstream:
         rewrite = force_rewrite_upstream()
-        after_rewrite = _negative_reconcile(config_path)
+        detect_code, detect_payload = _scan_dry_run(config_path)
+        detection = rewrite_detection(detect_payload)
         export_after_rewrite = _negative_export(config_path)
         restore_upstream(rewrite["before"])
-        restored = _negative_reconcile(config_path)
+        restore_code, restore_payload = _scan_dry_run(config_path)
+        restore_detection = rewrite_detection(restore_payload)
         head = remote_head(UPSTREAM_REPOSITORY)
+        detected = detect_code == EXIT_STATE and bool(detection)
+        restored = head == rewrite["before"] and restore_code == 0 and not restore_detection
         rewrite_row = {
             "scenario": "history-rewrite",
             "executed": True,
             "before": rewrite["before"],
             "after": rewrite["after"],
-            "reconcile_after_rewrite": after_rewrite,
+            "detected": detected,
+            "detection": detection,
+            "detect_exit_code": detect_code,
             "export_after_rewrite": export_after_rewrite,
-            "reconcile_after_restore": restored,
+            "restore_exit_code": restore_code,
+            "restore_detection": restore_detection,
             "head_after_restore": head,
-            "restored": head == rewrite["before"] and restored == 0,
-            "ok": head == rewrite["before"] and restored == 0,
+            "restored": restored,
+            "ok": detected and restored,
             "notes": (
                 "exactly one commit's message was amended and main was force-pushed with a lease; "
-                "the recorded old SHA was force-pushed back to restore it"
+                "the scan dry run reported rebaseline-required (exit 6); the recorded old SHA was "
+                "force-pushed back and the scan dry run returned 0"
             ),
         }
     scenarios.append(rewrite_row)
     payload = {
         "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
         "config": str(config_path),
         "issue": {"number": number, "url": issue.get("url"), "state": original.get("state")},
         "scenarios": scenarios,
     }
-    out_dir = _out_dir(args.out)
     path = write_json(out_dir / "negative.json", payload)
     failed = [row for row in scenarios if row.get("executed") and not row.get("ok")]
     print("negative scenarios")
@@ -2129,8 +2669,11 @@ def cmd_negative(args: argparse.Namespace) -> int:
             print(f"  {row['scenario']:<22} BLOCKED: {row.get('blocked_reason')}")
         else:
             outcome = "ok" if row.get("ok") else "FAILED"
-            after = row.get("reconcile_after_mutation", row.get("reconcile_after_rewrite"))
-            print(f"  {row['scenario']:<22} {outcome} (reconcile after={after})")
+            after = row.get(
+                "reconcile_after_mutation",
+                row.get("detect_exit_code", row.get("reconcile_after_rewrite")),
+            )
+            print(f"  {row['scenario']:<22} {outcome} (reconcile/detect after={after})")
     print(f"  evidence {path}")
     if failed:
         raise AcceptanceFailure(
@@ -2205,68 +2748,32 @@ ACCEPTANCE_ROWS: tuple[tuple[str, str], ...] = (
         "The upstream history rewrite is detected and restored.",
     ),
     (
+        "concurrency",
+        "Two callers dispatched together produce one creating apply and one ledger-lease refusal, "
+        "with no duplicate task id.",
+    ),
+    (
+        "interrupt",
+        "An interrupted apply is recovered by a later apply with a record for every task issue and "
+        "no duplicate task id.",
+    ),
+    (
         "fault-injection",
         "Network and ledger failure handling is covered by the offline test suite.",
     ),
 )
 
 
-def _collect_run_logs(
-    repository: str, out_dir: Path, runs: Sequence[Mapping[str, Any]], *, limit: int = 8
-) -> list[dict[str, Any]]:
-    """The newest completed runs with their logs (saved locally first, then fetched)."""
-    completed = [run for run in runs if run.get("status") == "completed"][:limit]
-    entries: list[dict[str, Any]] = []
-    for run in completed:
-        run_id = int(run.get("databaseId") or 0)
-        log: str | None = None
-        for path in sorted(out_dir.glob(f"runs/{run_id}-*.log")):
-            log = path.read_text(encoding="utf-8")
-            break
-        if log is None:
-            try:
-                log = fetch_run_log(repository, run_id)
-            except E2EError:
-                log = None
-        entries.append({"run": dict(run), "log": log, "mode": None if log is None else parse_scan_mode(log)})
-    return entries
-
-
-def _inspect_entries(
-    entries: Sequence[Mapping[str, Any]], *, mode: str, tool_sha: str | None
-) -> list[dict[str, Any]]:
-    """Parse every log of ``mode``; an entry whose evidence does not hold is dropped."""
-    parsed_entries: list[dict[str, Any]] = []
-    if tool_sha is None:
-        return parsed_entries
-    for entry in entries:
-        if entry.get("mode") != mode or entry.get("log") is None:
-            continue
-        try:
-            parsed = inspect_scan_log(
-                str(entry["log"]),
-                mode=mode,
-                tool_sha=tool_sha,
-                expect_created=None,
-                run=entry["run"],
-            )
-        except E2EError:
-            continue
-        parsed_entries.append({**entry, "parsed": parsed})
-    return parsed_entries
-
-
 def _collect_runs(repository: str) -> list[dict[str, Any]]:
+    """The recent workflow runs, for the evidence document (never for a row)."""
     runs = gh_json(
         [
             "run",
             "list",
             "--repo",
             repository,
-            "--workflow",
-            WORKFLOW_FILE,
             "--limit",
-            "30",
+            "50",
             "--json",
             "databaseId,status,conclusion,url,createdAt,displayTitle,headBranch",
         ],
@@ -2294,6 +2801,7 @@ def _collect_issues(repository: str) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for issue in issues if isinstance(issues, list) else []:
         body = str(issue.get("body") or "")
+        match = re.search(r'"task_id"\s*:\s*"(task-[0-9a-f]{64})"', body)
         result.append(
             {
                 "number": issue.get("number"),
@@ -2301,16 +2809,28 @@ def _collect_issues(repository: str) -> list[dict[str, Any]]:
                 "state": issue.get("state"),
                 "url": issue.get("url"),
                 "created_at": issue.get("createdAt"),
-                "task_issue": "<!-- issue-task:v1 -->" in body
-                and bool(re.search(r"task-[0-9a-f]{64}", body)),
+                "task_id": None if match is None else match.group(1),
+                "task_issue": match is not None,
             }
         )
     return result
 
 
+def duplicate_task_ids(issues: Sequence[Mapping[str, Any]]) -> int:
+    """How many task ids appear on more than one issue (a real duplicate, not a state)."""
+    seen: dict[str, int] = {}
+    for issue in issues:
+        task_id = issue.get("task_id")
+        if isinstance(task_id, str):
+            seen[task_id] = seen.get(task_id, 0) + 1
+    return sum(1 for count in seen.values() if count > 1)
+
+
 def _collect_remote_state(repository: str) -> dict[str, Any]:
     require_allowed(repository, operation="read the remote state ref")
-    result = run_command(["gh", "api", f"repos/{repository}/git/ref/heads/upstream-state"])
+    result = run_command(
+        ["gh", "api", f"repos/{repository}/git/ref/heads/upstream-state"], env=gh_environment()
+    )
     if result.returncode != 0:
         if "not found" in result.stderr.casefold() or "404" in result.stderr:
             return {"exists": False, "ref": "refs/heads/upstream-state"}
@@ -2327,49 +2847,309 @@ def _collect_remote_state(repository: str) -> dict[str, Any]:
     return {"exists": True, "ref": payload.get("ref"), "object": payload.get("object")}
 
 
-def _observations_from_artifacts(out_dir: Path) -> dict[str, Observation]:
-    """Build the row observations the read-only phases recorded on disk."""
+# --------------------------------------------------------------------------
+# phase evidence: every row must come from this acceptance's own phase artefact
+# --------------------------------------------------------------------------
+def _phase_records(out_dir: Path, label: str, session: str | None) -> list[dict[str, Any]]:
+    """The phase artefact records written by this acceptance session, in order."""
+    payload = read_json(out_dir / f"{label}.json")
+    records = [item for item in payload if isinstance(item, dict)] if isinstance(payload, list) else []
+    return [record for record in records if session is not None and record.get("session") == session]
+
+
+def _verify_phase_record(record: Mapping[str, Any], *, tool_sha: str) -> tuple[dict[str, Any] | None, str]:
+    """Re-prove one phase record against the API: the run, its log and its counts.
+
+    A locally saved log is never trusted; the log is fetched again by run id, and the run's
+    ``createdAt`` must not precede the recorded dispatch. Returns ``(parsed, "")`` on success
+    and ``(None, reason)`` otherwise.
+    """
+    run = record.get("run")
+    if not isinstance(run, Mapping) or not isinstance(run.get("databaseId"), int):
+        return None, "the phase artefact carries no run id"
+    run_id = int(run["databaseId"])
+    mode = record.get("mode")
+    if mode not in {"dry-run", "apply"}:
+        return None, f"the phase artefact carries an unknown mode {mode!r}"
+    try:
+        live = retry(
+            lambda: gh_json(
+                [
+                    "run",
+                    "view",
+                    str(run_id),
+                    "--repo",
+                    TARGET_REPOSITORY,
+                    "--json",
+                    "databaseId,status,conclusion,url,createdAt,headBranch",
+                ],
+                what=f"gh run view {run_id}",
+            ),
+            what=f"gh run view {run_id}",
+        )
+    except E2EError as exc:
+        return None, f"the recorded run could not be read back: {exc.message}"
+    if not isinstance(live, Mapping) or int(live.get("databaseId") or 0) != run_id:
+        return None, "the API returned a different run id than the phase artefact"
+    if live.get("status") != "completed" or live.get("conclusion") != "success":
+        return None, f"run {run_id} is not a completed success now"
+    dispatched = record.get("dispatched_at_epoch")
+    if not isinstance(dispatched, (int, float)):
+        return None, "the phase artefact carries no dispatch time"
+    created = _epoch(str(live.get("createdAt")))
+    if created < float(dispatched) - CLOCK_SKEW_SECONDS:
+        return None, (
+            f"run {run_id} was created before this acceptance dispatched it "
+            f"(createdAt={live.get('createdAt')}, dispatched={record.get('dispatched_at')})"
+        )
+    try:
+        log = fetch_run_log(TARGET_REPOSITORY, run_id)
+        parsed = inspect_scan_log(
+            log,
+            mode=mode,
+            tool_sha=tool_sha,
+            expect_created=record.get("expect_created"),
+            run=live,
+        )
+    except E2EError as exc:
+        return None, f"run {run_id} does not prove the expected log evidence: {exc.message}"
+    recorded_summary = record.get("summary")
+    if not isinstance(recorded_summary, Mapping):
+        return None, "the phase artefact carries no summary"
+    for key in ("planned", "created"):
+        if parsed["summary"].get(key) != recorded_summary.get(key):
+            return None, (
+                f"run {run_id} reports {key}={parsed['summary'].get(key)!r} but the phase "
+                f"artefact recorded {recorded_summary.get(key)!r}"
+            )
+    if parsed["scan_mode"] != mode:
+        return None, f"run {run_id} reports mode {parsed['scan_mode']!r}, not {mode!r}"
+    return parsed, ""
+
+
+def _baseline_pin_epoch(
+    apply_records: Sequence[Mapping[str, Any]], prepare: Mapping[str, Any] | None
+) -> float:
+    """The instant the remote ledger was first pinned: the first expect-created-0 apply."""
+    zero = [
+        record
+        for record in apply_records
+        if record.get("expect_created") == 0 and isinstance(record.get("dispatched_at_epoch"), (int, float))
+    ]
+    if zero:
+        return min(float(record["dispatched_at_epoch"]) for record in zero)
+    if prepare is not None:
+        return _epoch(str(prepare.get("generated_at")))
+    return 0.0
+
+
+def _apply_create_observation(
+    verified: Sequence[tuple[Mapping[str, Any], dict[str, Any]]],
+    *,
+    issues: Sequence[Mapping[str, Any]],
+    prepare: Mapping[str, Any] | None,
+) -> Observation:
+    creating = [
+        (record, parsed)
+        for record, parsed in verified
+        if isinstance(record.get("expect_created"), int)
+        and record["expect_created"] >= 1
+        and parsed["summary"]["created"] == record["expect_created"]
+        and parsed["summary"]["created"] >= 1
+    ]
+    if not creating:
+        return Observation(
+            row="apply-create",
+            row_type="apply",
+            executed=False,
+            notes=(
+                "no verified apply phase from this session recorded the expected created count "
+                "(an apply that created nothing is not issue creation)"
+            ),
+        )
+    record, parsed = creating[-1]
+    baseline = _baseline_pin_epoch([item for item, _ in verified], prepare)
+    new_task_issues = [
+        issue
+        for issue in issues
+        if issue.get("task_issue") and _epoch(str(issue.get("created_at"))) >= baseline - CLOCK_SKEW_SECONDS
+    ]
+    if len(new_task_issues) < parsed["summary"]["created"]:
+        return Observation(
+            row="apply-create",
+            row_type="apply",
+            executed=False,
+            notes=(
+                f"run {record['run'].get('databaseId')} reports created={parsed['summary']['created']} "
+                f"but only {len(new_task_issues)} task issue(s) exist after the baseline pin"
+            ),
+        )
+    if duplicate_task_ids(issues):
+        return Observation(
+            row="apply-create",
+            row_type="apply",
+            executed=False,
+            notes="the issue list contains duplicate task ids; the create is not trustworthy",
+        )
+    return Observation(
+        row="apply-create",
+        row_type="apply",
+        executed=True,
+        scan_mode=parsed["scan_mode"],
+        exit_code=parsed["scan_exit_code"],
+        planned=parsed["summary"]["planned"],
+        created=parsed["summary"]["created"],
+        expected_created=record["expect_created"],
+        run_conclusion=str(record["run"].get("conclusion")),
+        run_url=str(record["run"].get("url")),
+        state_mode=str((record.get("repository") or {}).get("state_mode", "")),
+    )
+
+
+def _apply_repeat_observation(verified: Sequence[tuple[Mapping[str, Any], dict[str, Any]]]) -> Observation:
+    ordered = sorted(
+        verified,
+        key=lambda item: (
+            float(item[0].get("dispatched_at_epoch") or 0.0),
+            int((item[0].get("run") or {}).get("databaseId") or 0),
+        ),
+    )
+    repeats: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    seen_creation = False
+    for record, parsed in ordered:
+        created = parsed["summary"]["created"]
+        if created >= 1:
+            seen_creation = True
+        elif seen_creation and record.get("expect_created") == 0:
+            repeats.append((record, parsed))
+    if not repeats:
+        return Observation(
+            row="apply-repeat",
+            row_type="apply_repeat",
+            executed=False,
+            notes="no verified apply after a creating apply recorded planned=0, created=0",
+        )
+    record, parsed = repeats[-1]
+    return Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode=parsed["scan_mode"],
+        exit_code=parsed["scan_exit_code"],
+        planned=parsed["summary"]["planned"],
+        created=parsed["summary"]["created"],
+        run_conclusion=str(record["run"].get("conclusion")),
+        run_url=str(record["run"].get("url")),
+        state_mode=str((record.get("repository") or {}).get("state_mode", "")),
+    )
+
+
+def _remote_ledger_observation(
+    verified: Sequence[tuple[Mapping[str, Any], dict[str, Any]]], *, current: Mapping[str, Any]
+) -> Observation:
+    recorded = [record for record, _ in verified if isinstance(record.get("remote_state"), Mapping)]
+    if not recorded:
+        return Observation(
+            row="remote-ledger-ref",
+            row_type="unit",
+            notes="no verified apply phase recorded the remote ref it advanced",
+        )
+    newest = max(recorded, key=lambda record: float(record.get("dispatched_at_epoch") or 0.0))
+    observed = newest["remote_state"]
+    if not observed.get("exists"):
+        return Observation(
+            row="remote-ledger-ref",
+            row_type="unit",
+            blocked_reason=(
+                "the apply phase observed no upstream-state ref; configure STATE_TOKEN and re-run apply"
+            ),
+        )
+    recorded_sha = (observed.get("object") or {}).get("sha")
+    current_sha = (current.get("object") or {}).get("sha")
+    if not current.get("exists") or recorded_sha != current_sha:
+        return Observation(
+            row="remote-ledger-ref",
+            row_type="unit",
+            notes=(
+                "the upstream-state ref now differs from what the recorded apply observed "
+                f"(recorded {recorded_sha!r}, current {current_sha!r})"
+            ),
+        )
+    return Observation(
+        row="remote-ledger-ref",
+        row_type="ledger_ref",
+        executed=True,
+        notes=(
+            "gh api repos/<target>/git/ref/heads/upstream-state returned ref "
+            f"{current.get('ref')} at {current_sha}, matching the apply phase"
+        ),
+    )
+
+
+def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[str, Observation]:
+    """Build the row observations this acceptance session recorded on disk."""
     observations: dict[str, Observation] = {}
     prepare = read_json(out_dir / "prepare.json")
-    if isinstance(prepare, dict):
+    if isinstance(prepare, dict) and prepare.get("session") == session:
         target = prepare.get("target") or {}
         observations["target-templates"] = Observation(
             row="target-templates",
             row_type="prepare",
             executed=True,
-            notes=f"rendered and pushed target head {target.get('head')} for tool {prepare.get('tool_sha')}",
-            mock_tests=("tests/test_e2e_tools.py::test_target_templates_render",),
-        )
-        observations["prepare-idempotent"] = Observation(
-            row="prepare-idempotent",
-            row_type="guard",
-            mock_tests=(
-                "tests/test_e2e_tools.py::test_ensure_repository_refuses_unmarked_non_empty",
-                "tests/test_e2e_tools.py::test_ensure_repository_refuses_a_different_owner",
+            notes=(
+                f"target head {target.get('head')} carries the files rendered for tool "
+                f"{prepare.get('tool_sha')} (changed={target.get('changed')})"
             ),
         )
-    local = read_json(out_dir / "local-flow.json")
-    if isinstance(local, dict):
-        observations["local-flow"] = Observation(
-            row="local-flow",
-            row_type="local_flow",
-            executed=True,
-            steps={str(name): int(code) for name, code in (local.get("steps") or {}).items()},
-        )
-    remote = read_json(out_dir / "remote-export.json")
-    if isinstance(remote, dict):
-        observations["remote-export"] = Observation(
-            row="remote-export",
-            row_type="remote_export",
-            executed=True,
-            state_mode=str(remote.get("state_mode")),
-            exit_code=int((remote.get("steps") or {}).get("export", EXIT_INTERNAL)),
-            task_count=int(remote.get("tasks") or 0),
-            handoff_artifacts=int(remote.get("handoff_artifacts") or 0),
-            steps={str(name): int(code) for name, code in (remote.get("steps") or {}).items()},
-        )
+    for label, row, row_type in (
+        ("local-flow", "local-flow", "local_flow"),
+        ("remote-export", "remote-export", "remote_export"),
+        ("concurrency", "concurrency", "concurrency"),
+        ("interrupt", "interrupt", "interrupt"),
+    ):
+        payload = read_json(out_dir / f"{label}.json")
+        if not isinstance(payload, dict) or payload.get("session") != session:
+            continue
+        if row_type == "local_flow":
+            observations[row] = Observation(
+                row=row,
+                row_type=row_type,
+                executed=True,
+                steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
+            )
+        elif row_type == "remote_export":
+            observations[row] = Observation(
+                row=row,
+                row_type=row_type,
+                executed=True,
+                state_mode=str(payload.get("state_mode")),
+                exit_code=int((payload.get("steps") or {}).get("export", EXIT_INTERNAL)),
+                task_count=int(payload.get("tasks") or 0),
+                handoff_artifacts=int(payload.get("handoff_artifacts") or 0),
+                steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
+            )
+        elif row_type == "concurrency":
+            observations[row] = Observation(
+                row=row,
+                row_type=row_type,
+                executed=True,
+                steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
+                created=int(payload.get("created") or 0),
+                expected_created=int(payload.get("expected_created") or 0),
+                duplicates=duplicate_task_ids(payload.get("issues") or []),
+            )
+        else:
+            observations[row] = Observation(
+                row=row,
+                row_type=row_type,
+                executed=True,
+                steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
+                recovered=bool(payload.get("recovered")),
+                duplicates=duplicate_task_ids(payload.get("issues") or []),
+                ledger_complete=bool(payload.get("ledger_complete")),
+            )
     negative = read_json(out_dir / "negative.json")
-    if isinstance(negative, dict):
+    if isinstance(negative, dict) and negative.get("session") == session:
         for row in negative.get("scenarios") or []:
             scenario = str(row.get("scenario"))
             mapped = {
@@ -2388,15 +3168,29 @@ def _observations_from_artifacts(out_dir: Path) -> dict[str, Observation]:
                     blocked_reason=str(row.get("blocked_reason")),
                 )
                 continue
+            if scenario == "history-rewrite":
+                observations[mapped] = Observation(
+                    row=mapped,
+                    row_type="negative",
+                    executed=True,
+                    restored=bool(row.get("restored")),
+                    detected=bool(row.get("detected")),
+                    detection=str(row.get("detection") or ""),
+                    steps={
+                        "detect": int(row.get("detect_exit_code") or 0),
+                        "restore": int(row.get("restore_exit_code") or 0),
+                    },
+                )
+                continue
             observations[mapped] = Observation(
                 row=mapped,
                 row_type="negative",
                 executed=True,
                 restored=bool(row.get("restored")),
+                ok=row.get("ok"),
+                expected_after_mutation=row.get("expected_after_mutation"),
                 steps={
-                    "reconcile": int(
-                        row.get("reconcile_after_mutation", row.get("reconcile_after_rewrite")) or 0
-                    ),
+                    "reconcile": int(row.get("reconcile_after_mutation") or 0),
                     "reconcile-restored": int(row.get("reconcile_after_restore") or 0),
                 },
             )
@@ -2414,7 +3208,14 @@ def cmd_collect(args: argparse.Namespace) -> int:
         secret_names: tuple[str, ...] | None = gh_secret_names(TARGET_REPOSITORY)
     except NetworkFailure:
         secret_names = None
-    observations = _observations_from_artifacts(out_dir)
+    prepare = read_json(out_dir / "prepare.json")
+    session = prepare.get("session") if isinstance(prepare, dict) else None
+    tool_sha = prepare.get("tool_sha") if isinstance(prepare, dict) else None
+    if not isinstance(tool_sha, str):
+        tool_sha = None
+    observations = _observations_from_artifacts(
+        out_dir, session=session if isinstance(session, str) else None
+    )
 
     observations["prepare-idempotent"] = Observation(
         row="prepare-idempotent",
@@ -2448,19 +3249,37 @@ def cmd_collect(args: argparse.Namespace) -> int:
         notes="gh secret list failed, so the secret name could not be verified",
     )
 
-    tool_sha = _tool_sha_from_prepare(out_dir)
-    entries = _collect_run_logs(TARGET_REPOSITORY, out_dir, runs)
-    dry_entries = _inspect_entries(entries, mode="dry-run", tool_sha=tool_sha)
-    apply_entries = _inspect_entries(entries, mode="apply", tool_sha=tool_sha)
-    apply_entries.sort(
-        key=lambda entry: (
-            str(entry["run"].get("createdAt")),
-            int(entry["run"].get("databaseId") or 0),
-        )
-    )
-    if dry_entries:
-        entry = dry_entries[0]
-        parsed = entry["parsed"]
+    # Every phase row is derived from the phase artefact this acceptance wrote, and the
+    # recorded run is re-read from the API. The newest-N-runs query above is only for the
+    # evidence document; it can never satisfy a row.
+    phase_errors: dict[str, list[str]] = {"dry-run": [], "apply": []}
+    dry_verified: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for record in _phase_records(out_dir, "dry-run", session if isinstance(session, str) else None):
+        if tool_sha is None:
+            phase_errors["dry-run"].append("prepare.json has no pinned tool SHA")
+            break
+        parsed, error = _verify_phase_record(record, tool_sha=tool_sha)
+        if parsed is None:
+            phase_errors["dry-run"].append(error)
+        else:
+            dry_verified.append((record, parsed))
+    apply_verified: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for record in _phase_records(out_dir, "apply", session if isinstance(session, str) else None):
+        if tool_sha is None:
+            phase_errors["apply"].append("prepare.json has no pinned tool SHA")
+            break
+        parsed, error = _verify_phase_record(record, tool_sha=tool_sha)
+        if parsed is None:
+            phase_errors["apply"].append(error)
+        else:
+            apply_verified.append((record, parsed))
+    if not _phase_records(out_dir, "dry-run", session if isinstance(session, str) else None):
+        phase_errors["dry-run"].append("no dry-run.json phase artefact for this acceptance session")
+    if not _phase_records(out_dir, "apply", session if isinstance(session, str) else None):
+        phase_errors["apply"].append("no apply.json phase artefact for this acceptance session")
+
+    if dry_verified:
+        record, parsed = max(dry_verified, key=lambda item: float(item[0].get("dispatched_at_epoch") or 0.0))
         observations["dry-run"] = Observation(
             row="dry-run",
             row_type="dry_run",
@@ -2469,8 +3288,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
             exit_code=parsed["scan_exit_code"],
             planned=parsed["summary"]["planned"],
             created=parsed["summary"]["created"],
-            run_conclusion=str(entry["run"].get("conclusion")),
-            run_url=str(entry["run"].get("url")),
+            run_conclusion=str(record["run"].get("conclusion")),
+            run_url=str(record["run"].get("url")),
             log_verified=True,
         )
     else:
@@ -2478,82 +3297,32 @@ def cmd_collect(args: argparse.Namespace) -> int:
             row="dry-run",
             row_type="dry_run",
             executed=False,
-            notes="no completed dry-run log proved contract OK and the pinned install together",
+            notes="; ".join(phase_errors["dry-run"][:3])
+            or "no verified dry-run phase from this acceptance session",
         )
-    if apply_entries:
-        creating = [entry for entry in apply_entries if entry["parsed"]["summary"]["created"] >= 1]
-        if creating:
-            entry = creating[-1]
-            parsed_apply = entry["parsed"]
-            observations["apply-create"] = Observation(
-                row="apply-create",
-                row_type="apply",
-                executed=True,
-                scan_mode=parsed_apply["scan_mode"],
-                exit_code=parsed_apply["scan_exit_code"],
-                planned=parsed_apply["summary"]["planned"],
-                created=parsed_apply["summary"]["created"],
-                expected_created=1,
-                run_conclusion=str(entry["run"].get("conclusion")),
-                run_url=str(entry["run"].get("url")),
-            )
-        else:
-            observations["apply-create"] = Observation(
-                row="apply-create",
-                row_type="apply",
-                executed=False,
-                notes="no completed apply log reported a created issue",
-            )
-        repeats = [
-            entry
-            for index, entry in enumerate(apply_entries)
-            if entry["parsed"]["summary"]["created"] == 0
-            and any(later["parsed"]["summary"]["created"] >= 1 for later in apply_entries[:index])
-        ]
-        if repeats:
-            observations["apply-repeat"] = Observation(
-                row="apply-repeat",
-                row_type="apply_repeat",
-                executed=True,
-                scan_mode="apply",
-                exit_code=0,
-                created=0,
-                run_conclusion=str(repeats[-1]["run"].get("conclusion")),
-                run_url=str(repeats[-1]["run"].get("url")),
-            )
-        else:
-            observations["apply-repeat"] = Observation(
-                row="apply-repeat",
-                row_type="apply_repeat",
-                executed=False,
-                notes="no apply run after a previous one created zero issues",
-            )
+    if apply_verified:
+        observations["apply-create"] = _apply_create_observation(
+            apply_verified, issues=issues, prepare=prepare if isinstance(prepare, dict) else None
+        )
+        observations["apply-repeat"] = _apply_repeat_observation(apply_verified)
+        observations["remote-ledger-ref"] = _remote_ledger_observation(apply_verified, current=remote_state)
     else:
         observations["apply-create"] = Observation(
             row="apply-create",
             row_type="apply",
             executed=False,
-            notes="no completed apply log proved a real issue creation",
+            notes="; ".join(phase_errors["apply"][:3]) or "no verified apply phase from this session",
         )
-    if remote_state.get("exists"):
-        object_sha = (remote_state.get("object") or {}).get("sha")
-        observations["remote-ledger-ref"] = Observation(
-            row="remote-ledger-ref",
-            row_type="ledger_ref",
-            executed=True,
-            notes=(
-                "gh api repos/<target>/git/ref/heads/upstream-state returned ref "
-                f"{remote_state.get('ref')} at {object_sha}"
-            ),
+        observations["apply-repeat"] = Observation(
+            row="apply-repeat",
+            row_type="apply_repeat",
+            executed=False,
+            notes="; ".join(phase_errors["apply"][:3]) or "no verified apply phase from this session",
         )
-    else:
         observations["remote-ledger-ref"] = Observation(
             row="remote-ledger-ref",
             row_type="unit",
-            blocked_reason=(
-                "the remote upstream-state ref does not exist yet; run the apply phase with the "
-                "STATE_TOKEN secret configured"
-            ),
+            notes="; ".join(phase_errors["apply"][:3]) or "no verified apply phase recorded the remote ref",
         )
 
     evidence: list[dict[str, Any]] = []
@@ -2570,6 +3339,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         evidence.append(item)
     payload = {
         "generated_at": utc_now(),
+        "session": session,
         "authenticated_login": login,
         "repositories": {
             "upstream": UPSTREAM_REPOSITORY,
@@ -2580,6 +3350,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "runs": runs,
         "issues": issues,
         "remote_state": remote_state,
+        "phase_errors": phase_errors,
         "secret_names": [] if secret_names is None else list(secret_names),
         "evidence_classes": [REAL, MOCK, BLOCKED, NOT_TESTED],
         "acceptance": evidence,
@@ -2720,6 +3491,38 @@ def build_parser() -> argparse.ArgumentParser:
     remote.add_argument("--config", required=True, help="the target configuration (state_mode remote)")
     remote.add_argument("--out", default=None, help="work directory (default: out/e2e)")
     remote.set_defaults(func=cmd_remote_export)
+
+    concurrency = sub.add_parser(
+        "concurrency",
+        help="dispatch both callers together and prove the ledger's single-writer lease",
+    )
+    concurrency.add_argument("--tool-sha", required=True, help="full 40-character tool commit SHA")
+    concurrency.add_argument(
+        "--expect-created", type=int, default=1, help="created count of the winning apply"
+    )
+    concurrency.add_argument("--out", default=None, help="work directory (default: out/e2e)")
+    concurrency.set_defaults(func=cmd_concurrency)
+
+    interrupt = sub.add_parser(
+        "interrupt",
+        help="kill a real apply mid-flight and optionally prove a later apply recovers it",
+    )
+    interrupt.add_argument("--tool-sha", required=True, help="full 40-character tool commit SHA")
+    interrupt.add_argument(
+        "--kill-after-ms", type=int, default=800, help="kill the scan process after this many ms"
+    )
+    interrupt.add_argument(
+        "--recover",
+        action="store_true",
+        help="dispatch the recovery apply and require a clean ledger",
+    )
+    interrupt.add_argument(
+        "--config",
+        default=str(DEFAULT_OUT / "target" / "upstream-sync.toml"),
+        help="the target configuration (default: the one prepare rendered)",
+    )
+    interrupt.add_argument("--out", default=None, help="work directory (default: out/e2e)")
+    interrupt.set_defaults(func=cmd_interrupt)
 
     negative = sub.add_parser("negative", help="the safe negative scenarios on the test repositories")
     negative.add_argument(
