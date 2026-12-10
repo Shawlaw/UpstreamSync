@@ -462,7 +462,7 @@ def test_remote_export_refuses_a_foreign_config_repository(e2e, monkeypatch, tmp
         encoding="utf-8",
     )
     fake = _install(e2e, monkeypatch)
-    with pytest.raises(e2e.GuardError):
+    with pytest.raises(e2e.GuardError, match="not one of the two dedicated"):
         e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(tmp_path)}))
     assert fake.calls == []
 
@@ -482,7 +482,7 @@ def test_negative_refuses_a_foreign_config_repository(e2e, monkeypatch, tmp_path
         encoding="utf-8",
     )
     fake = _install(e2e, monkeypatch)
-    with pytest.raises(e2e.GuardError):
+    with pytest.raises(e2e.GuardError, match="not one of the two dedicated"):
         e2e.cmd_negative(
             argparse_namespace({"config": str(config), "out": str(out_dir), "rewrite_upstream": False})
         )
@@ -500,7 +500,7 @@ def test_local_flow_refuses_a_foreign_rendered_configuration(e2e, monkeypatch, t
     )
     monkeypatch.setattr(e2e, "render_local_config", lambda _sha: text)
     fake = _install(e2e, monkeypatch)
-    with pytest.raises(e2e.GuardError):
+    with pytest.raises(e2e.GuardError, match="not one of the two dedicated"):
         e2e.cmd_local_flow(
             argparse_namespace(
                 {
