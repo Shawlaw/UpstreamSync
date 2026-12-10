@@ -236,6 +236,10 @@ task is outside its contract.
   claim store, Windows Task Scheduler / cron, executor migration.
 * [`docs/PINS.md`](docs/PINS.md) — pin block format, `tools/pins.py`, SBOM and what the
   fresh-install proof does and does not prove.
+* [`docs/e2e.md`](docs/e2e.md) and [`e2e/README.md`](e2e/README.md) — the real end-to-end
+  acceptance on two dedicated GitHub test repositories: the guarded orchestrator
+  (`e2e/e2e.py`), the exact phase order, the manual `STATE_TOKEN` secret step and the
+  evidence classes.
 * [`CHANGELOG.md`](CHANGELOG.md) — what changed, and the known limitations.
 * [`contracts/issue-task/v1/PROTOCOL.md`](contracts/issue-task/v1/PROTOCOL.md) — the frozen
   protocol.
@@ -248,8 +252,8 @@ task is outside its contract.
 $ uv venv
 $ uv pip install -e ".[dev]"
 $ python -m pytest -q
-$ python -m ruff check src tests tools
-$ python -m ruff format --check src tests tools
+$ python -m ruff check src tests examples tools e2e
+$ python -m ruff format --check src tests examples tools e2e
 ```
 
 Release tooling (never publishes anything):
