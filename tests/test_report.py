@@ -391,6 +391,52 @@ def test_u08_status_reports_ledger_rows_the_configuration_does_not_cover(tmp_pat
 
 
 # --------------------------------------------------------------------------
+# status notes keep the scanner and executor roles apart
+# --------------------------------------------------------------------------
+def _role_status_notes(tmp_path: Path, *, scan_owner: str, execution_owner: str) -> list[str]:
+    text = _CONFIG.replace('scan_owner = "local"', f'scan_owner = "{scan_owner}"').replace(
+        'execution_owner = "disabled"', f'execution_owner = "{execution_owner}"'
+    )
+    return report.status(_config(tmp_path, text), None)["notes"]
+
+
+def test_roles_status_notes_cloud_scanner_does_not_mean_a_cloud_executor(tmp_path: Path) -> None:
+    """cloud/local: a scanner note, and *no* "queue owned by the cloud executor" note."""
+    notes = _role_status_notes(tmp_path, scan_owner="cloud", execution_owner="local")
+    scanner_notes = [note for note in notes if "scan_owner = 'cloud'" in note]
+    assert len(scanner_notes) == 1
+    assert "reusable workflow" in scanner_notes[0]
+    assert not any("queue is owned by the cloud executor" in note for note in notes), notes
+
+
+def test_roles_status_notes_local_scanner_cloud_executor_reports_the_executor(tmp_path: Path) -> None:
+    """local/cloud: the executor note, and no scanner note about the local scanner."""
+    notes = _role_status_notes(tmp_path, scan_owner="local", execution_owner="cloud")
+    executor_notes = [note for note in notes if "queue is owned by the cloud executor" in note]
+    assert len(executor_notes) == 1
+    assert "must not claim tasks" in executor_notes[0]
+    assert not any("scan_owner = 'cloud'" in note for note in notes), notes
+
+
+def test_roles_status_notes_local_local_reports_neither_role_note(tmp_path: Path) -> None:
+    notes = _role_status_notes(tmp_path, scan_owner="local", execution_owner="local")
+    assert not any("cloud executor" in note or "scan_owner = 'cloud'" in note for note in notes)
+
+
+def test_roles_status_notes_disabled_executor_is_not_an_authorization(tmp_path: Path) -> None:
+    notes = _role_status_notes(tmp_path, scan_owner="local", execution_owner="disabled")
+    disabled_notes = [note for note in notes if "execution_owner = 'disabled'" in note]
+    assert len(disabled_notes) == 1
+    assert "no executor is authorized" in disabled_notes[0]
+
+
+def test_roles_status_notes_both_cloud_roles_get_their_own_note(tmp_path: Path) -> None:
+    notes = _role_status_notes(tmp_path, scan_owner="cloud", execution_owner="cloud")
+    assert any("scan_owner = 'cloud'" in note and "reusable workflow" in note for note in notes)
+    assert any("queue is owned by the cloud executor" in note for note in notes)
+
+
+# --------------------------------------------------------------------------
 # export
 # --------------------------------------------------------------------------
 def test_u08_export_emits_only_recorded_tasks_in_ledger_order(tmp_path: Path) -> None:

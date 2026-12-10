@@ -61,7 +61,7 @@ means a human has to look.
   "config_path": "C:\\work\\upstream-sync.toml",
   "state_mode": "local",
   "scan_owner": "local",
-  "execution_owner": "disabled",
+  "execution_owner": "local",
   "ledger": {
     "available": true,
     "backend": "local-sqlite",
@@ -74,7 +74,7 @@ means a human has to look.
     "state": "not-observable",
     "held": null,
     "executor_mode": "local",
-    "execution_owner": "disabled",
+    "execution_owner": "local",
     "scan_owner": "local",
     "message": "..."
   },
@@ -129,6 +129,14 @@ Field notes:
   fail. The projection therefore reports the coordination facts it can prove (`executor_mode`,
   the configured owners) and never guesses liveness. A `scan` run reports live lease state
   (`took_over`) itself.
+* `ledger.executor_mode` is the **ledger writer kind** (`local` SQLite or `cloud` the remote
+  `upstream-state` document), asserted by the scan driver so two scanners cannot share one
+  ledger unannounced. It is the *scanner/ledger* fence and is unrelated to `execution_owner`
+  and to the consumer's claim leases.
+* `scan_owner` and `execution_owner` are independent roles, so `notes` reports their
+  consequences separately: a `cloud` `execution_owner` produces the executor note, a `cloud`
+  `scan_owner` produces a scanner note ("a local `scan --apply` is refused; use the reusable
+  workflow"), and neither implies the other.
 * `blocked[].detail` is the local-only human explanation of a BLOCKED intent. The remote
   `upstream-state` document never contains it, and `next_action` is the machine-readable
   suggestion derived from the block reason.
@@ -290,10 +298,41 @@ compatible. The reference example is
 library only, imports `upstream_sync` for the contract authorities, no `subprocess`, no
 network.
 
+## Claim authorization: `execution_owner` only
+
+`scan_owner` and `execution_owner` are independent roles. The example consumer claims a task
+only when `execution_owner = "local"`; it never consults `scan_owner`, so a **cloud scanner +
+local executor** configuration claims exactly like a fully local one.
+
+| configured `execution_owner` | `consumer.py` claim | exit code |
+|---|---|---|
+| `local` | allowed (with `state_mode = "local"`) | `0` |
+| `cloud` | refused: the cloud executor owns the queue | `7` |
+| `disabled` | refused: `disabled` is not an authorization to auto-execute | `7` |
+
+`state_mode = "local"` is still required: the example verifies every payload against the local
+SQLite ledger. `scan_owner = "cloud"` changes nothing here (the scanner role is independent);
+`scan_owner = "disabled"` does not revoke an execution authorization either.
+
+The old documented local deployment (`scan_owner = "local"` with
+`execution_owner = "disabled"`) is therefore no longer an authorization: set
+`execution_owner = "local"` before the consumer runs. `disabled` is the `init` default because
+nothing is authorized to execute until an operator says so — not because a scanner role could
+stand in for it.
+
+**Known limit (stated, not hidden).** With a cloud scanner the durable state is the remote
+`upstream-state` document, which stores payload *digests* only. `export` from remote state
+fails closed (exit `6`) and the example consumer refuses `state_mode = "remote"` (exit `7`).
+A real local executor consumes the queue from the repository's issues, whose envelope carries
+the task payload, so "cloud scanner + local executor" is a valid configuration; making *this
+example* verify an export from remote state (a digest-checked export through the target's
+issues) is a separate follow-up, not a reason to weaken the payload check.
+
 ## Claiming, leases and the single-owner rule
 
 `PROTOCOL.md` §Claim 与证据 requires one `execution_owner` per repository, a lease and a
-monotone revision. The example consumer implements the local half:
+monotone revision. The example consumer implements the local half (and refuses a queue that is
+not authorized to this machine, see above):
 
 * its claim store is one SQLite file with `claims(task_id PRIMARY KEY, state, executor,
   lease_until, revision, snapshot)`, i.e. **one row per task id** — switching `--executor`
@@ -336,7 +375,8 @@ with the executor, or the old claims must be released first.
   store contain no secret material; the example reads no environment secret.
 * **Fail closed.** A missing ledger is reported as "no state yet" (exit `0`), not as "nothing
   to do"; an unverifiable payload is an error, not a skip; an unreadable store or an unproven
-  liveness check refuses the claim (exit `6`); a cloud-owned queue is refused (exit `7`).
+  liveness check refuses the claim (exit `6`); a queue whose `execution_owner` is not `local`
+  (cloud-owned, or disabled and therefore not authorized) is refused (exit `7`).
 
 ## Related documents
 

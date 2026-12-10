@@ -67,14 +67,18 @@ The important values for a local deployment:
 ```toml
 repository      = "Example/PrivateConsumer"   # the private target that receives issues
 scan_owner      = "local"                     # this machine runs scan --apply
-execution_owner = "disabled"                  # config allows one concrete owner role; see below
+execution_owner = "local"                     # this machine's consumer may claim the queue
 state_mode      = "local"                     # SQLite ledger next to the config file
 ```
 
-`config.py` rejects `scan_owner` and `execution_owner` both being concrete executors, so the
-local deployment is expressed as `scan_owner = "local"` and `execution_owner = "disabled"`.
-The consumer enforces the single-owner rule that matters for correctness itself: **one claim
-store per repository, one row per task id, one OS lock at a time** (see §6).
+`scan_owner` and `execution_owner` are **independent roles**: `scan_owner` decides who scans
+the upstreams, `execution_owner` decides who may claim the queue. This machine does both, so
+both are `"local"`. A cloud scanner with a local executor is supported (set
+`scan_owner = "cloud"` and let the reusable workflow scan); `execution_owner = "local"` is what
+authorizes `consumer.py` to claim, and `"disabled"` (the `init` default) authorizes nothing to
+execute. The consumer enforces the executor single-owner rule that matters for correctness
+itself: **one claim store per repository, one row per task id, one OS lock at a time** (see
+§6).
 
 State lives in `<config dir>/.upstream-sync/ledger.sqlite` (plus `-wal`/`-shm` sidecars).
 The consumer's claim store defaults to `<config dir>/.local-consumer/claims.sqlite`; the
@@ -97,9 +101,10 @@ refusal, not a bug. Exit `6` means the ledger is BLOCKED and a human must resolv
 
 ## 3. Schedule `scan --apply`
 
-**Only when `scan_owner = "local"`** (`scan` enforces this; a cloud-owned repository refuses a
-local `--apply`). Never schedule two scanners for one repository: the ledger holds an exclusive
-OS lock and the second writer fails fast (exit `6`) instead of duplicating issues.
+**Only when `scan_owner = "local"`** (`scan` enforces this; a `scan_owner = "cloud"`
+repository refuses a local `--apply` and scans through the reusable workflow instead). Never
+schedule two scanners for one repository: the ledger holds an exclusive OS lock and the second
+writer fails fast (exit `6`) instead of duplicating issues.
 
 ### Windows Task Scheduler (`schtasks`)
 
@@ -195,6 +200,14 @@ For each task the consumer:
    bounded by the ledger's `0 < seconds <= 86400` rule, a monotone revision;
 5. writes the two hand-off artefacts and **stops**.
 
+Claiming is authorized by `execution_owner` **only**: `execution_owner = "local"` allows it,
+`"cloud"` means the cloud executor owns the queue (exit `7`), and `"disabled"` is not an
+authorization to auto-execute (exit `7`). `scan_owner` is never consulted for claiming, so a
+cloud scanner with a local executor claims normally. The consumer also requires
+`state_mode = "local"`, because it verifies each payload against the local ledger; from remote
+state it refuses (exit `7`) — see the known limit in
+[`../../docs/local-consumer.md`](../../docs/local-consumer.md#claim-authorization-execution_owner-only).
+
 ```text
 C:\work\handoff\task-<64 hex>.task.json    # the contract task payload (task.schema.json)
 C:\work\handoff\task-<64 hex>.state.json   # the claim snapshot  (state.schema.json)
@@ -219,7 +232,8 @@ Useful flags:
 
 Exit codes: `0` ok, `2` usage/config, `3` contract violation (bad line, schema, identity), `6`
 state conflict (live lease, unproven liveness, ledger disagrees, hand-off IO failure), `7`
-policy refusal (maintainer task, foreign target, upstream not allow-listed, cloud-owned queue).
+policy refusal (maintainer task, foreign target, upstream not allow-listed, a queue this
+machine may not claim: `execution_owner` is `cloud`/`disabled`, or `state_mode = "remote"`).
 A scheduler rule should treat `6`/`7` as "a human must look", never retry blindly.
 
 ### 4c. Worktree and implementation (your executor)
@@ -278,7 +292,9 @@ task. Keep exactly one store per repository.
 ## 5. Executor migration (single `execution_owner` per repository)
 
 `PROTOCOL.md` §Claim 与证据: cloud and local executors never consume one repository's queue at
-the same time, and a migration is an ordered, evidence-backed operation. The procedure:
+the same time, and a migration is an ordered, evidence-backed operation. `execution_owner` is
+the executor role; `scan_owner` is independent and does not have to change when the executor
+moves. The procedure:
 
 1. **Stop the old executor.** Disable/delete its scheduler entry (Task Scheduler "Disable",
    `crontab -e`, or the Dispatcher's own pause switch) and stop its running worker. Wait for
@@ -349,7 +365,9 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 | `consumer.py` exits `6`, "already claimed ... lease is live" | another run (or an earlier one) holds the claim: wait for the lease or release it |
 | `consumer.py` exits `6`, "liveness is unproven" | the lease expired but nobody proved the old owner is gone; check by hand, then `--take-over-expired` |
 | `consumer.py` exits `6`, "hand-off directory" / "hand-off artefacts" | `--handoff-dir` is unusable (a file, an uncreatable parent, no permission): fix it and re-run; nothing was claimed, or the claim was released for you |
-| `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor; only `status`/`export`/`reconcile` may run here |
+| `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor (`execution_owner = "cloud"`); only `status`/`export`/`reconcile` may run here |
+| `consumer.py` exits `7`, "does not authorize execution" | `execution_owner` is `disabled` (or otherwise not `local`): set `execution_owner = "local"` before the consumer may claim |
+| `consumer.py` exits `7`, "without a local ledger" | `state_mode = "remote"`: the example consumer verifies payloads against the local ledger; see the known limit in `docs/local-consumer.md` |
 
 
 

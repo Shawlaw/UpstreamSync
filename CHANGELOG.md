@@ -11,6 +11,25 @@ require the operator's explicit authorization.
 
 ## [Unreleased]
 
+### Changed
+
+- **`scan_owner` and `execution_owner` are independent roles.** The scanner of the upstreams and
+  the consumer of the task queue are configured separately, each `local`, `cloud` or `disabled`;
+  every one of the nine combinations is a valid configuration, including **cloud scanner + local
+  executor**. `config.py` no longer rejects a configuration where both owners are concrete.
+  The scan policy gate is unchanged and still reads only `scan_owner`; the ledger's writer
+  lock/lease and `executor_mode` are unchanged and remain the scanner/ledger fence, independent
+  of the executor's claim leases.
+
+  **Migration note:** a local consumer now needs `execution_owner = "local"`. The example local
+  deployment used to be expressed as `scan_owner = "local"` with `execution_owner = "disabled"`;
+  that configuration still loads, but `execution_owner = "disabled"` no longer authorizes
+  claiming (it is a policy refusal, exit `7`), and `scan_owner` is never consulted for claiming.
+  `execution_owner = "cloud"` keeps refusing a local claim. The example consumer still requires
+  `state_mode = "local"`, because it verifies payloads against the local ledger; a
+  cloud-scanner deployment keeps its state remotely and the example consumer refuses that mode
+  until a digest-verified export through the target's issues is implemented.
+
 ## [1.0.0rc1] — not released
 
 A release candidate for the first complete version: the frozen contract, a deterministic CLI,

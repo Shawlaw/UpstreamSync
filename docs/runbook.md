@@ -217,10 +217,16 @@ Writes are serialised by the ledger itself, not by hope:
 * A lease takeover requires a liveness answer, not just an expired clock: an expired lease is
   only reclaimed when the configured reclaimer proves the owner is gone (a reclaimer that raises
   counts as "alive": fail closed).
-* `local` and `cloud` are mutually exclusive executor modes for one ledger; opening a store with
-  the other mode is refused with exit `6`. Pick one writer per repository and enforce it with
-  the concurrency group in [`workflow.md`](workflow.md#one-scan-at-a-time) or with your local
-  scheduler.
+* `local` and `cloud` are mutually exclusive **ledger writer** modes for one store; opening a
+  store with the other `executor_mode` is refused with exit `6`. Pick one writer per repository
+  and enforce it with the concurrency group in
+  [`workflow.md`](workflow.md#one-scan-at-a-time) or with your local scheduler.
+* Two independent roles are configured separately and must not be confused with that ledger
+  field: `scan_owner` decides who may scan (the policy gate reads only it) and `execution_owner`
+  decides who may claim the queue (the consumer reads only it). A cloud scanner with a local
+  executor is supported; `execution_owner = "disabled"` authorizes nothing to execute. The
+  ledger's `executor_mode` is the scanner/ledger fence and is unrelated to the executor's claim
+  leases (see [`design.md`](design.md#configuration-model)).
 
 `status` never takes a lease (a read-only projection must not make the writer fail), so it
 reports lease state as `not-observable`. A live scan reports its own lease result

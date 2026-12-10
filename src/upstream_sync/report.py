@@ -463,12 +463,28 @@ def _lease_view(config: Config, ledger: Ledger | None) -> dict[str, Any]:
 
 
 def _status_notes(config: Config, unconfigured: tuple[tuple[str, str, str], ...]) -> list[str]:
-    """Operator-facing notes about the configuration/state combination."""
+    """Operator-facing notes about the configuration/state combination.
+
+    ``scan_owner`` and ``execution_owner`` are independent roles, so they get independent
+    notes: an executor note keyed on ``execution_owner`` only, and a scanner note keyed on
+    ``scan_owner`` only.  Reporting one owner's consequence as the other's was the
+    conflation the role fix removed (a cloud scanner no longer means a cloud executor).
+    """
     notes: list[str] = []
-    if "cloud" in (config.scan_owner, config.execution_owner):
+    if config.execution_owner == "cloud":
         notes.append(
-            "this queue is owned by the cloud executor ('cloud' owner configured): a local "
+            "this queue is owned by the cloud executor (execution_owner = 'cloud'): a local "
             "machine may project state (`status`/`export`/`reconcile`) but must not claim tasks"
+        )
+    elif config.execution_owner == "disabled":
+        notes.append(
+            "execution_owner = 'disabled': no executor is authorized to claim this queue; set it "
+            "to 'local' (or 'cloud') before a consumer runs"
+        )
+    if config.scan_owner == "cloud":
+        notes.append(
+            "scan_owner = 'cloud': a local `scan --apply` is refused; the scan runs through the "
+            "reusable workflow (the read-only projections and `scan --dry-run` stay available)"
         )
     if config.state_mode == "remote":
         notes.append(

@@ -45,8 +45,8 @@ See `errors.py`. `0` ok, `2` usage/config, `3` contract, `4` network, `5` auth, 
 ```toml
 schema_version = "1.0.0"
 repository     = "Owner/Target"       # owning/consuming repository (canonical full_name)
-scan_owner     = "local"              # local | cloud | disabled
-execution_owner= "disabled"           # local | cloud | disabled
+scan_owner     = "local"              # local | cloud | disabled -- who scans the upstreams
+execution_owner= "local"              # local | cloud | disabled -- who may claim the queue
 priority       = "P2"                 # default priority hint
 state_mode     = "local"              # local | remote
 [watch]
@@ -59,9 +59,15 @@ track      = ["commits", "releases", "security"]
 baseline   = "explicit"               # explicit | head
 ```
 
-* Unknown keys at any level, duplicate `upstream.id`, unknown `track` values, `scan_owner`
-  and `execution_owner` both set to a concrete executor value, malformed repos, and refs
-  that are not `default`/`refs/heads/*`/`refs/tags/*` are **rejected** (`ConfigError`).
+* `scan_owner` and `execution_owner` are **independent roles** (`local | cloud | disabled`
+  each): the scanner of the upstreams and the consumer of the task queue. Every one of the nine
+  combinations is a valid configuration — a cloud scanner with a local executor is a supported
+  topology. The scan policy gate reads only `scan_owner`; the example consumer's claim
+  authorization reads only `execution_owner`; the ledger's writer lock/lease keeps two
+  uncoordinated scanners apart.
+* Unknown keys at any level, duplicate `upstream.id`, unknown `track` values, malformed repos,
+  and refs that are not `default`/`refs/heads/*`/`refs/tags/*` are **rejected**
+  (`ConfigError`).
 * Dataclasses: `Config`, `WatchConfig`, `UpstreamConfig` (all frozen). `load_config(path)`
   returns `Config`; `config_path` is recorded on the object.
 * `render_example_config()` produces the template used by `init`.
@@ -187,6 +193,11 @@ issue writer.
   translates it to the "no state yet" semantics the read-only commands document. This is what
   lets `scan --dry-run`, `status`, `export` and `reconcile` share the writer's ledger without
   disturbing it.
+* **`executor_mode` is the scanner/ledger fence.** The store records which *ledger writer kind*
+  owns it (`local` for the SQLite store, `cloud` for the remote document) and refuses a re-open
+  in the other mode, so two scanners cannot share one ledger unannounced. It is unrelated to the
+  configured executor role (`execution_owner`) and to the consumer's claim leases, which live in
+  a separate claim store owned by the executor.
 * Ordering invariant for a scan: `intent(pending)` → create issue → `verify` issue body contains
   the exact `task_id` → `commit_cursor`. A lost response leaves the intent pending; the next
   run must find the existing marker instead of re-creating.

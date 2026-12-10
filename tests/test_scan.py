@@ -77,13 +77,14 @@ def _config(
     baseline: str = "explicit",
     state_mode: str = "local",
     scan_owner: str = "local",
+    execution_owner: str = "disabled",
     upstream_ref: str = "default",
 ) -> Config:
     return Config(
         schema_version="1.0.0",
         repository=TARGET,
         scan_owner=scan_owner,
-        execution_owner="disabled",
+        execution_owner=execution_owner,
         priority="P2",
         state_mode=state_mode,
         watch=WatchConfig(interval_hours=6),
@@ -863,6 +864,59 @@ def test_scan_cloud_apply_with_remote_state_succeeds_inside_actions(tmp_path: Pa
     assert STATE_LEDGER_PATH in harness.fake.repo(TARGET).files.get(STATE_REF, {})
     assert report.as_dict()["state_source"] == "ledger"
     assert report.as_dict()["in_actions"] is True
+
+
+@pytest.mark.parametrize("execution_owner", ["local", "cloud", "disabled"])
+def test_scan_policy_gate_is_keyed_on_scan_owner_only(tmp_path: Path, execution_owner: str) -> None:
+    """``execution_owner`` never influences the scan gate (it is the executor role).
+
+    ``scan_owner = "local"`` scans locally -- dry run and apply -- whatever the independent
+    ``execution_owner`` says.  This is what makes a local scanner with a cloud executor (and
+    the required cloud-scanner/local-executor split, tested the other way below) expressible.
+    """
+    harness = _harness(
+        tmp_path,
+        track=("commits",),
+        baseline="head",
+        scan_owner="local",
+        execution_owner=execution_owner,
+    )
+    assert harness.run(apply=False).exit_code == 0
+    # A first apply pins the baseline at head (nothing to create yet); then one new commit
+    # must produce exactly one range issue, whatever the independent executor role is.
+    assert harness.run(apply=True).exit_code == 0
+    harness.upstream.add_chain(1)
+    report = harness.run(apply=True)
+    assert report.exit_code == 0
+    assert len(harness.issues()) == 1
+
+
+@pytest.mark.parametrize("execution_owner", ["local", "cloud", "disabled"])
+def test_scan_policy_gate_cloud_scanner_is_refused_regardless_of_execution_owner(
+    tmp_path: Path, execution_owner: str
+) -> None:
+    """The cloud-scanner gate reads only ``scan_owner``: Actions + remote state is required.
+
+    Adding a local executor must not smuggle a local ``--apply`` past the gate, and a cloud
+    executor must not change the refusal class either.
+    """
+    harness = _harness(
+        tmp_path / execution_owner,
+        track=("commits",),
+        baseline="head",
+        scan_owner="cloud",
+        state_mode="local",
+        execution_owner=execution_owner,
+    )
+    with pytest.raises(PolicyError) as outside:
+        harness.run(apply=True, in_actions=False)
+    assert "reusable workflow" in str(outside.value)
+    with pytest.raises(ConfigError) as local_state:
+        harness.run(apply=True, in_actions=True)
+    assert local_state.value.exit_code == 2
+    assert "shared remote state" in str(local_state.value)
+    assert harness.fake.requests == [], "the policy gate precedes every read"
+    assert harness.run(apply=False, in_actions=False).exit_code == 0
 
 
 def test_scan_default_owner_is_legal_for_the_ledger(tmp_path: Path) -> None:

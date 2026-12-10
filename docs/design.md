@@ -54,8 +54,29 @@ required, unknown keys are rejected at every level, and values are validated bef
 access:
 
 * `repository` — the target repository that receives issues, as a canonical `Owner/Name`.
-* `scan_owner`, `execution_owner` — each `local`, `cloud` or `disabled`; they may not both name a
-  concrete executor, because one repository has one writer and one consumer queue.
+* `scan_owner`, `execution_owner` — each `local`, `cloud` or `disabled`, and **independent
+  roles**: `scan_owner` is the scanner of the upstreams, `execution_owner` is the consumer of
+  the task queue. All nine combinations are valid configurations:
+
+  | `scan_owner` \ `execution_owner` | `local` | `cloud` | `disabled` |
+  |---|---|---|---|
+  | `local` | local scan + local execution (the documented example deployment) | local scan + cloud execution | local scan; nothing may claim |
+  | `cloud` | cloud scan (reusable workflow) + local execution (the required topology) | cloud scan + cloud execution | cloud scan; nothing may claim |
+  | `disabled` | no scan; the local executor may claim a queue filled earlier | no scan; the cloud executor may claim | neither role runs |
+
+  Two invariants keep the roles from colliding, and each is enforced where it belongs:
+  * **one scanner per repository** (rule 6): a configuration names one `scan_owner`, and a scan
+    additionally takes the ledger's exclusive writer lock and scan lease (local SQLite) or
+    compares-and-swaps the `upstream-state` document (remote), so two uncoordinated scanners
+    cannot both advance progress; the deduplicating issue writer closes the remaining window.
+  * **one executor per queue** (rule 7): a configuration names one `execution_owner`, the
+    consumer claims only when it is `local`, and the claim store holds one row per task id
+    under one OS lock — so local and cloud executors never consume one queue at the same time.
+    The ledger's `executor_mode` field is the *scanner/ledger* fence (local SQLite vs remote
+    document) and is unrelated to the executor's claim leases.
+
+  `execution_owner = "disabled"` is the `init` default and authorizes nothing to execute: it
+  is a policy refusal (exit `7`), never an implicit permission.
 * `priority` — the default priority hint (`P0`–`P4`).
 * `state_mode` — `local` (SQLite ledger) or `remote` (a dedicated state ref); the two are mutually
   exclusive for one repository.
@@ -193,14 +214,20 @@ dedicated fine-grained token (see [`workflow.md`](workflow.md)).
 
 ## Single writer, leases and recovery
 
-One repository has one writer. A scan takes a global scan lease and a per-repository lease before
-any write; a second writer fails fast with a state-conflict exit code instead of waiting and then
-acting on stale state. Leases have an expiry (the code default is 900 seconds,
+One repository has one **scanner** writer. A scan takes a global scan lease and a per-repository
+lease before any write; a second writer fails fast with a state-conflict exit code instead of
+waiting and then acting on stale state. Leases have an expiry (the code default is 900 seconds,
 `DEFAULT_LEASE_SECONDS` in `upstream_sync.ledger.records`; callers may set any value from one
 second up to one day). A takeover is not justified by the clock alone: it requires a liveness
 answer for the previous owner, and a liveness check that raises is treated as "still alive"
 (fail closed). The local backend additionally holds an OS file lock, so a killed process is
 detected and its leases are reclaimed on the next open instead of waiting out the expiry.
+
+These leases fence the **ledger**, not the execution queue. The executor role
+(`execution_owner`) has its own coordination: the reference consumer keeps a separate claim
+store with one row per task id under its own OS lock and its own leases, so a claim never waits
+on a scan lease and a scan never waits on a claim (the two are proved independent by the test
+suite). `execution_owner = "disabled"` authorizes no claims at all.
 
 Read-only projections never take a lease: a `status`, `export`, `reconcile` or dry run must not
 make a concurrent `--apply` fail.

@@ -282,11 +282,6 @@ _REJECTION_CASES: list[tuple[str, str, str]] = [
         "execution_owner: must be one of local, cloud, disabled",
     ),
     (
-        "both-owners-concrete",
-        BASE.replace('execution_owner = "disabled"', 'execution_owner = "cloud"'),
-        "cannot both be concrete executors",
-    ),
-    (
         "bad-state-mode",
         BASE.replace('state_mode = "local"', 'state_mode = "database"'),
         "state_mode: must be one of local, remote",
@@ -448,6 +443,37 @@ def test_u01_state_mode_remote_and_cloud_owner_are_accepted(tmp_path: Path) -> N
     config = load_config(_write(tmp_path, text))
     assert config.scan_owner == "cloud"
     assert config.state_mode == "remote"
+
+
+# --------------------------------------------------------------------------
+# scan_owner and execution_owner are independent roles: all nine combinations
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("scan_owner", ["local", "cloud", "disabled"])
+@pytest.mark.parametrize("execution_owner", ["local", "cloud", "disabled"])
+def test_roles_every_owner_combination_is_a_valid_configuration(
+    tmp_path: Path, scan_owner: str, execution_owner: str
+) -> None:
+    """The two owner fields are independent; no combination is rejected.
+
+    In particular ``cloud``/``local`` (cloud scanner + local executor) and
+    ``local``/``local`` must load -- the old "set exactly one to disabled" rule is gone.
+    """
+    text = BASE.replace('scan_owner = "local"', f'scan_owner = "{scan_owner}"').replace(
+        'execution_owner = "disabled"', f'execution_owner = "{execution_owner}"'
+    )
+    config = load_config(_write(tmp_path, text))
+    assert config.scan_owner == scan_owner
+    assert config.execution_owner == execution_owner
+
+
+def test_roles_the_init_template_does_not_restate_the_old_mutual_exclusion(tmp_path: Path) -> None:
+    """``init`` writes a template whose comment explains the roles, not the deleted rule."""
+    text = render_example_config("Example/Consumer")
+    assert "independent roles" in text
+    assert "may not both" not in text
+    assert "concrete executor" not in text
+    config = load_config(_write(tmp_path, text))
+    assert (config.scan_owner, config.execution_owner) == ("local", "disabled")
 
 
 def test_u01_repository_components_with_dots_are_accepted(tmp_path: Path) -> None:
