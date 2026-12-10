@@ -154,11 +154,15 @@ form:
 
 Configuration files stay valid: `scan_owner = "local"` with `execution_owner = "disabled"` (the
 old local template) still loads, and it still means "nothing is authorized to execute". What
-changed is the consumer: the reference consumer now claims **only** when
-`execution_owner = "local"`; it no longer treats `scan_owner = "local"` as a claim
-authorization. To keep a local consumer running, set `execution_owner = "local"` in the
-configuration; to keep it stopped, leave it `disabled` (and expect the consumer to refuse with
-exit `7` instead of silently doing nothing).
+changed is the consumer. **Before this fix** the reference consumer was authorized by
+`scan_owner = "local"` alone, so that configuration **claimed** the exported tasks (exit `0`, a
+claim store and hand-off artefacts were created) even though `execution_owner` said `disabled`.
+**Now** the same configuration is refused with exit `7` until `execution_owner = "local"` is set:
+`disabled` is no longer read as a permission, and `scan_owner` is never consulted for claiming.
+Nothing is lost — the queue and the ledger are untouched; it is simply not consumed until an
+operator names a local executor. To keep a local consumer running, set
+`execution_owner = "local"` in the configuration; to keep it stopped, leave it `disabled` (and
+expect the consumer to refuse with exit `7`).
 
 ## Pinning as a consumer (upgrades of the dependency)
 
