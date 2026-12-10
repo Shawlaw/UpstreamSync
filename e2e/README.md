@@ -50,6 +50,38 @@ the documented CLI token source (`GITHUB_TOKEN` in the environment or the GitHub
 * Network operations are retried with bounded backoff. A run may take 30-45 minutes; the
   orchestrator polls the Actions run and fails closed on timeout.
 
+## Adopting an existing hand-made test repository
+
+The two dedicated repositories can exist before this tooling does. They were in fact created by hand
+first, and the operator then committed the marker file into each of them by hand (upstream head
+`74de58e`, target head `a8d5848` at the time of writing). `prepare` **adopts** such a repository; it
+never rewrites it.
+
+For a repository that does not carry the marker yet, do this once by hand (exactly the step the
+operator performed):
+
+```console
+$ git clone git@github.com:Shawlaw/UpstreamSync-E2E-Upstream.git
+$ cp path/to/UpstreamSync/e2e/marker/UPSTREAMSYNC-E2E-MARKER .
+$ git add UPSTREAMSYNC-E2E-MARKER
+$ git commit -m "e2e: mark this repository as dedicated UpstreamSync end-to-end test data"
+$ git push origin main
+```
+
+and the same for `Shawlaw/UpstreamSync-E2E-Target`. The marker is the only thing that makes
+`prepare` willing to reuse a non-empty repository; without it the repository is refused, never
+overwritten.
+
+`prepare` is then idempotent and non-destructive on the current real state:
+
+* an upstream that already has commits is **not** re-seeded: `seed_upstream` reads the head and tags,
+  returns `seeded=false`, and makes no commit, tag or push at all (the only history change is the
+  explicit `advance-upstream` phase);
+* `prepare` never force-pushes and has no delete path;
+* the target files are rendered from `e2e/target/*.tmpl` and committed plus pushed **only when the
+  bytes differ** from what the repository already contains; a matching checkout reports
+  `changed=false` and pushes nothing.
+
 ## The exact order of phases
 
 Run every command from the repository root with the project's Python. The work directory defaults
@@ -57,7 +89,7 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 
 | # | command | what it proves |
 |---|---|---|
-| 1 | `python e2e/e2e.py prepare --tool-sha <SHA>` | creates-or-reuses both repositories (idempotent; a non-empty repository without the marker is refused), seeds the upstream (commits + `v0.1.0` + `v0.2.0`), renders and pushes the target files from `e2e/target/*.tmpl` |
+| 1 | `python e2e/e2e.py prepare --tool-sha <SHA>` | creates-or-reuses both repositories (idempotent; a hand-made one is adopted once the marker is committed, and a non-empty repository without the marker is refused), seeds only an empty upstream (commits + `v0.1.0` + `v0.2.0`), renders and pushes the target files from `e2e/target/*.tmpl` only when they differ |
 | 2 | `python e2e/e2e.py dry-run --tool-sha <SHA>` | first-baseline dry run: real read-only API calls, `contract OK`, the pinned install line, `planned=0, created=0` |
 | 3 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | the first apply pins the remote ledger (a `baseline = "head"` first scan plans nothing) |
 | 4 | `python e2e/e2e.py advance-upstream --commits 1 --tag v0.3.0` | adds real upstream history (and a tag) after the pinned baseline |
@@ -65,7 +97,7 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 | 6 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 1` | **real issue creation** plus the remote ledger CAS |
 | 7 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | duplicate suppression: the same range creates no second issue |
 | 8 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate, explicit-baseline dry run, `scan --apply` (one issue in the target, adopted on a re-run), `status`, `export`, `reconcile` and the example consumer claim (throw-away local ledger). `reconcile` may legitimately exit `6`: it reports the target's cloud-ledger issues as drift and never repairs them |
-| 9 | `python e2e/e2e.py remote-export --config out/e2e/target/upstream-sync.toml` | `export`/`reconcile`/claim against the **remote** ledger with a read-only token (see [Known limits](#known-limits)) |
+| 9 | `python e2e/e2e.py remote-export --config out/e2e/target/upstream-sync.toml` | `export` from the **remote** ledger, `reconcile`, and the example consumer claim: export must exit `0` with at least one recovered task and the consumer must write the hand-off artefacts. A non-zero export is a failure, never a blocked row |
 | 10 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored |
 | 11 | `python e2e/e2e.py collect --out out/e2e` | writes the JSON and Markdown evidence under `out/e2e/`: runs, issue numbers/URLs, the `upstream-state` ref revision and one evidence class per acceptance row |
 
@@ -124,6 +156,9 @@ caller:
 * `planned=0, created=0` is never real issue creation;
 * a `created` count that differs from `--expect-created` is not accepted;
 * a local SQLite ledger is never presented as the remote ledger;
+* a `remote-export` row is only `REAL` when the remote export exited `0` with at least one recovered
+  task **and** the consumer wrote the hand-off artefacts; a non-zero export is `NOT TESTED`, never
+  `BLOCKED` (the digest-only limitation is gone, so no row may be blocked for it);
 * `MOCK` requires the offline test that covers the row to be named;
 * `BLOCKED` requires the operator action to be named;
 * a negative scenario is only `REAL` when the repository was verifiably restored afterwards.
@@ -144,22 +179,29 @@ demonstrated it.
 | `apply-repeat` | a later apply run with `planned=0, created=0` |
 | `remote-ledger-ref` | `gh api repos/<target>/git/ref/heads/upstream-state` |
 | `local-flow` | phase 8: all local CLI exit codes are `0` and the consumer claimed the task |
-| `remote-export` | phase 9; `BLOCKED` until the remote export follow-up (see below) |
+| `remote-export` | phase 9: `export` exited `0` with at least one recovered task, `reconcile`'s real exit code is recorded, and the consumer claimed the task (hand-off artefacts exist) |
 | `negative-*` | phase 10: each scenario detected the change and restored the state |
 | `fault-injection` | the offline network/ledger fault-injection suites (`MOCK`) |
 
 ## Known limits
 
-* **Remote export from a digest-only ledger.** The remote `upstream-state` document stores payload
-  digests only, so `export` with `state_mode = "remote"` fails closed with exit `6` and the example
-  consumer refuses remote state with exit `7`. The `remote-export` row is therefore `BLOCKED` until
-  the digest-checked export through the target's issues lands (a separate follow-up change). Phase 9
-  records the real exit codes instead of pretending the row passed.
+* **Remote export verifies the whole chain and needs read access only.** With
+  `state_mode = "remote"` the export recovers each recorded payload from the target issue the trusted
+  record points at and re-proves the ledger digest, the issue association, the body digest, the
+  schema and the identity. Any mismatch is fatal (`6` for a missing/moved issue or a moved ledger,
+  `3` for an envelope/schema/identity/digest mismatch) and it prints no task at all; it issues
+  `GET` requests only and never needs the dedicated state write token. Phase 9 is therefore a real
+  acceptance row: `export` must exit `0` with at least one task and the consumer must claim it. If
+  the target repository's history has no recorded task yet, the export legitimately emits nothing —
+  that is `NOT TESTED`, and phases 1-7 must run first.
 * **A dry run writes no state.** Every Actions dry run before the first apply shows the
   first-baseline plan (`planned=0, created=0`); that is expected and is never counted as creation.
 * **Commit SHAs are recorded, not fixed.** The seeded upstream's SHAs depend on the commit
   timestamps, so every phase prints and stores them in `out/e2e/prepare.json`. The hand-performed
-  first run's SHAs (`1fb0393...` and `9b7e01c...`) are historical evidence, not reproducible bytes.
+  first run's SHAs (`1fb0393...` and `9b7e01c...`) and the hand-created repository heads
+  (`74de58e` upstream, `a8d5848` target) are historical evidence, not reproducible bytes; on the
+  current real state `prepare` adopts those heads and reports `seeded=false, changed=false` unless a
+  template or the pinned SHA actually changed.
 * **macOS is untested** for this tooling (it uses only the standard library and `pathlib`).
 * The `gh` CLI must support `gh run list --json`, `gh issue list --json` and
   `gh api repos/<owner>/<repo>`; these are the stable integration points of this runbook.

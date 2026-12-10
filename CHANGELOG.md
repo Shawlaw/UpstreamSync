@@ -28,7 +28,9 @@ require the operator's explicit authorization.
   of a remote-state export. A runbook (`e2e/README.md`, entry point `docs/e2e.md`) documents the
   phase order, the manual fine-grained `STATE_TOKEN` secret step, adoption of a hand-made test
   repository, troubleshooting and teardown; offline tests cover the allowlist, templates, log
-  parsers and classifier.
+  parsers and classifier. `prepare` is idempotent and non-destructive on the current real state: a
+  hand-made repository is adopted once its marker file is committed, an existing upstream is never
+  re-seeded or force-pushed, and the target files are re-rendered only when they differ.
 
 ### Changed
 
