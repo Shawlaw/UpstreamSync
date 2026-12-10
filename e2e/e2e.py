@@ -568,6 +568,26 @@ def inspect_scan_log(
     }
 
 
+def count_jsonl_tasks(stdout: str) -> int:
+    """The number of contract tasks an ``export --format jsonl`` stream really emitted.
+
+    The CLI verifies everything before it prints a single line, so a malformed stream is
+    not a partial success: it counts as zero and the command fails.
+    """
+    count = 0
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            return 0
+        if not isinstance(payload, dict) or not isinstance(payload.get("task_id"), str):
+            return 0
+        count += 1
+    return count
+
+
 def save_log(out_dir: Path, label: str, run: Mapping[str, Any], log: str) -> Path:
     runs_dir = out_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -798,7 +818,12 @@ def seed_upstream(commits: int = 3, *, out_dir: Path) -> dict[str, Any]:
 
 
 def push_target_files(tool_sha: str, *, out_dir: Path) -> dict[str, Any]:
-    """Render the target files from ``e2e/target/*.tmpl`` and push them."""
+    """Render the target files from ``e2e/target/*.tmpl`` and push them if they differ.
+
+    A hand-made or earlier-rendered target repository is adopted, not overwritten: the
+    rendered bytes are compared with the checkout, and a commit plus a normal (never
+    forced) push happens only when something actually changed.
+    """
     require_allowed(TARGET_REPOSITORY, operation="push the target files")
     require_sha(tool_sha)
     rendered = render_target_files(tool_sha)
@@ -1000,6 +1025,8 @@ class Observation:
     state_mode: str | None = None
     steps: Mapping[str, Any] | None = None
     restored: bool | None = None
+    task_count: int | None = None
+    handoff_artifacts: int | None = None
     blocked_reason: str | None = None
     mock_tests: tuple[str, ...] = ()
     notes: str = ""
@@ -1172,21 +1199,38 @@ def classify(observation: Observation) -> Evidence:
             )
         if not observation.executed:
             return _mock(observation)
-        if observation.exit_code == EXIT_STATE:
+        if observation.exit_code != 0:
             return Evidence(
                 row,
-                BLOCKED,
-                "the remote upstream-state document stores payload digests only, so export from "
-                "remote state fails closed with exit 6 until a digest-checked export through the "
-                "target's issues lands (a separate follow-up change)",
+                NOT_TESTED,
+                f"the remote export exited {observation.exit_code}; a non-zero export is a "
+                "failure, never a blocked row",
             )
-        if observation.exit_code != 0:
-            return Evidence(row, NOT_TESTED, f"the remote-export step exited {observation.exit_code}")
+        if observation.task_count is None or observation.task_count < 1:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the remote export emitted no recovered task, so nothing was proven",
+            )
+        if observation.handoff_artifacts is None or observation.handoff_artifacts < 1:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the example consumer claimed no task (no hand-off artefacts were written)",
+            )
+        steps = dict(observation.steps or {})
+        drift = (
+            "; reconcile exited 6 (drift reported, never repaired)"
+            if steps.get("reconcile") == EXIT_STATE
+            else ""
+        )
         return Evidence(
             row,
             REAL,
-            "export, reconcile and the example claim ran against the remote ledger with a read-only token",
-            {"steps": dict(observation.steps or {})},
+            f"the remote export recovered {observation.task_count} task(s) from the target issue "
+            f"envelopes and the example consumer wrote {observation.handoff_artifacts} hand-off "
+            f"artefact(s){drift}",
+            {"steps": steps, "tasks": observation.task_count},
         )
     if observation.row_type == "secret":
         if not observation.executed:
@@ -1262,6 +1306,13 @@ def _out_dir(value: str | None) -> Path:
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
+    """Create-or-reuse both dedicated repositories and seed whatever is still empty.
+
+    Idempotent and non-destructive by construction: an existing upstream with commits is
+    adopted byte-for-byte (``seed_upstream`` returns without a commit, tag or push), and
+    the target files are committed and pushed only when the rendered bytes differ from
+    what the repository already contains.  There is no force push and no delete path.
+    """
     tool_sha = require_sha(args.tool_sha)
     commits = require_count(args.upstream_commits, what="upstream commits", minimum=1, maximum=50)
     out_dir = _out_dir(args.out)
@@ -1293,8 +1344,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     }
     path = write_json(out_dir / "prepare.json", payload)
     print(f"prepare OK  authenticated as {login}")
-    print(f"  upstream  {UPSTREAM_REPOSITORY}  head={upstream['head']}  tags={sorted(upstream['tags'])}")
-    print(f"  target    {TARGET_REPOSITORY}  head={target['head']}  changed={target['changed']}")
+    print(
+        f"  upstream  {UPSTREAM_REPOSITORY}  head={upstream['head']}  "
+        f"tags={sorted(upstream['tags'])}  seeded={upstream['seeded']}"
+    )
+    print(
+        f"  target    {TARGET_REPOSITORY}  head={target['head']}  "
+        f"changed={target['changed']} (re-rendered only when the committed files differ)"
+    )
+    if not upstream["seeded"]:
+        print("  upstream  reused: prepare made no commit, tag or force-push on its existing history")
+    if payload["v0_1_0"] is None:
+        print("  warning   the upstream has no v0.1.0 tag; local-flow needs that explicit baseline")
     print(f"  v0.1.0    {payload['v0_1_0']}")
     print(f"  v0.2.0    {payload['v0_2_0']}")
     print(f"  evidence  {path}")
@@ -1626,9 +1687,19 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
         )
     out_dir = _out_dir(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    handoff_dir = out_dir / "remote" / "handoff"
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    for stale in handoff_dir.glob("task-*.task.json"):
+        stale.unlink()
+    # The claim store is throw-away acceptance state under out/e2e: drop it so a re-run is not
+    # refused by the previous run's still-live lease.
+    claim_store = out_dir / "remote" / "claims.sqlite"
+    for suffix in ("", "-wal", "-shm", ".lock"):
+        Path(str(claim_store) + suffix).unlink(missing_ok=True)
     steps: dict[str, int] = {}
     export = _cli(["export", "--config", str(config_path), "--format", "jsonl"])
     steps["export"] = export.returncode
+    tasks = count_jsonl_tasks(export.stdout)
     reconcile = _cli(["reconcile", "--config", str(config_path), "--json"])
     steps["reconcile"] = reconcile.returncode
     claim = _consumer(
@@ -1638,44 +1709,56 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
             "--store",
             str(out_dir / "remote" / "claims.sqlite"),
             "--executor",
-            "e2e-readonly",
+            "e2e-remote",
             "--handoff-dir",
-            str(out_dir / "remote" / "handoff"),
-            "--dry-run",
+            str(handoff_dir),
         ],
         input_text=export.stdout,
     )
     steps["consumer"] = claim.returncode
-    observations = {
-        "export": {"exit_code": export.returncode, "stderr": _tail(export.stderr)},
-        "reconcile": {"exit_code": reconcile.returncode},
-        "consumer": {"exit_code": claim.returncode, "tasks": len(export.stdout.splitlines())},
-        "read_only_token": (
-            "the CLI resolves a read-only GitHub token from the environment or the gh store; "
-            "this script never reads it"
-        ),
-    }
+    handoffs = sorted(handoff_dir.glob("task-*.task.json"))
     payload = {
         "generated_at": utc_now(),
         "config": str(config_path),
         "repository": repository,
         "state_mode": "remote",
         "steps": steps,
-        "observations": observations,
+        "tasks": tasks,
+        "handoff_artifacts": len(handoffs),
+        "observations": {
+            "export": {"exit_code": export.returncode, "stderr": _tail(export.stderr)},
+            "reconcile": {"exit_code": reconcile.returncode},
+            "consumer": {"exit_code": claim.returncode, "stderr": _tail(claim.stderr)},
+            "handoff": [path.name for path in handoffs],
+            "read_only_token": (
+                "the CLI resolves a read-only GitHub token from the environment or the gh store; "
+                "this script never reads it"
+            ),
+        },
     }
     path = write_json(out_dir / "remote-export.json", payload)
     print("remote-export  " + ", ".join(f"{name}={code}" for name, code in steps.items()))
+    print(f"  tasks emitted {tasks}  hand-off artefacts {len(handoffs)}")
     print(f"  evidence {path}")
-    if steps["export"] == EXIT_STATE:
+    if steps["export"] != 0 or tasks < 1:
         print(
-            "  BLOCKED: the remote ledger stores payload digests only; export from remote state "
-            "fails closed until a digest-checked export through the target's issues lands"
+            "  FAILED: export from the remote ledger must exit 0 with at least one recovered task",
+            file=sys.stderr,
         )
-        return EXIT_OK
-    if steps["export"] == 0 and steps["consumer"] == 0:
-        print("  REAL: export and the example claim ran against the remote ledger")
-        return EXIT_OK
-    return EXIT_STATE
+        return EXIT_STATE
+    if steps["consumer"] != 0 or not handoffs:
+        print(
+            "  FAILED: the example consumer must claim the exported task and write the hand-off artefacts",
+            file=sys.stderr,
+        )
+        return EXIT_STATE
+    if steps["reconcile"] != 0:
+        print(
+            "  note: reconcile exited "
+            f"{steps['reconcile']} (drift is reported, never repaired); recorded in the evidence"
+        )
+    print("  REAL: export recovered the task from the remote ledger and the consumer claimed it")
+    return EXIT_OK
 
 
 # --------------------------------------------------------------------------
@@ -2281,6 +2364,8 @@ def _observations_from_artifacts(out_dir: Path) -> dict[str, Observation]:
             executed=True,
             state_mode=str(remote.get("state_mode")),
             exit_code=int((remote.get("steps") or {}).get("export", EXIT_INTERNAL)),
+            task_count=int(remote.get("tasks") or 0),
+            handoff_artifacts=int(remote.get("handoff_artifacts") or 0),
             steps={str(name): int(code) for name, code in (remote.get("steps") or {}).items()},
         )
     negative = read_json(out_dir / "negative.json")
