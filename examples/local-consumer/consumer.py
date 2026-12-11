@@ -28,9 +28,34 @@ existing Dispatcher):
    ledger recorded for the task).
 
 Nothing else crosses the boundary, and nothing here is executed: this program never runs a
-model, a shell, a subprocess, ``git`` or upstream code, and never opens a network connection
-(all modules it imports are the standard library plus ``upstream_sync``).  Deciding *how* to
+model, a shell, a subprocess, ``git`` or upstream code, and it never opens a network connection
+itself.  It does read the target's issues once per batch at claim time, but only through the
+product's own read-only adapter (``upstream_sync.report.issue_standing`` over the
+``GitHubClient`` built by ``upstream_sync.runtime``), so the network call still lives inside
+``upstream_sync.github`` and this example imports no network module.  Deciding *how* to
 implement a task belongs to the operator's executor; see ``README.md``.
+
+The claim-time re-check (and the race it cannot close)
+-----------------------------------------------------
+A successful export proves what the *trusted ledger* recorded; it does not prove that the task
+is still claimable.  An issue can be closed, deleted, edited, moved, emptied of its envelope, or
+its queue's authorization revoked between the export and the claim.  Immediately before the
+first claim of a batch this consumer therefore re-reads the configuration file from disk
+(``execution_owner`` is evaluated at claim time, so a revocation made while the consumer runs is
+honoured), walks the target repository's issues **once** and refuses every task whose recorded
+issue is missing, not the canonical ``https://github.com/<target>/issues/<number>`` URL, not
+``open``, edited (its current body digest differs from the ledger's verified ``body_digest``) or
+no longer an envelope carrying the same task id.  A transport error, an HTTP error, a
+missing/unauthorized token or any other failure to *confirm* the state fails closed before any
+claim in the batch: nothing is claimed.
+
+The check and the claim are **not one atomic transaction** across GitHub and this claim store,
+and this example does not claim otherwise.  An issue closed or an authorization revoked in the
+window between the re-check and the claim row is not detected; the snapshot's ``CLAIMED`` state
+is not proof that the issue is still open.  That residual window is the executor's responsibility:
+the executor re-confirms the authorization before it starts work, and cancelling a task that is
+already running (issue closed by hand, queue moved to the cloud executor) is the executor's job.
+There is no scheduler and no cancellation system here.
 
 Why claim at all
 ----------------
@@ -56,8 +81,13 @@ Exit codes (the ``upstream_sync.errors`` taxonomy, so a scheduler can branch on 
 0     every task on stdin was verified (and claimed, unless ``--dry-run``)
 2     usage/configuration problem (bad option, bad lease, bad config file)
 3     contract violation (bad JSONL line, schema, or task identity)
-6     state conflict (claim refused, unproven liveness, ledger disagrees,
-      hand-off directory/IO failure — the claim is released or never taken)
+4     the claim-time re-check could not read the target's issues (network/HTTP
+      failure, issue walk not visible): nothing was claimed
+5     the claim-time re-check was rejected by GitHub (missing/unauthorized token):
+      nothing was claimed
+6     state conflict (claim refused, unproven liveness, ledger disagrees, the
+      task's issue is no longer claimable, hand-off directory/IO failure — the
+      claim is released or never taken)
 7     policy refusal (maintainer task, foreign target, upstream not allow-listed,
       a queue this machine may not claim: execution_owner is not "local")
 ===== ==========================================================================
@@ -77,7 +107,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from upstream_sync import CONTRACT_VERSION, contracts, runtime, taskgen
+from upstream_sync import CONTRACT_VERSION, contracts, report, runtime, taskgen
 from upstream_sync.config import Config, load_config
 from upstream_sync.errors import (
     EXIT_OK,
@@ -748,22 +778,37 @@ def _run(args: argparse.Namespace) -> int:
     ledger = _open_ledger(config, args.state)
     try:
         tasks = parse_tasks(sys.stdin.read())
+        # An empty queue from a ledger that was never initialised is not "nothing left to do";
+        # the consumer cannot tell the two apart, so it refuses before verifying anything.
+        _require_initialised_ledger(ledger)
         if not tasks:
             print(
                 f"{PROG}: no tasks on stdin (pipe `upstream-sync export --format jsonl`)",
                 file=sys.stderr,
             )
             return EXIT_OK
+        # Verification is one pass over the whole batch: a task that fails it aborts the run
+        # before any claim is attempted.
+        intents = {str(payload["task_id"]): verify_task(payload, config, ledger) for payload in tasks}
+        handoff_dir = _handoff_dir(config, args.handoff_dir)
+        dry_run = bool(args.dry_run)
+        if dry_run:
+            # ``--dry-run`` writes no claim, so it makes no claim-time network call: it is a
+            # claim-store preview and says so (see ``_consume``).
+            standing: dict[str, report.IssueStanding] = {}
+        else:
+            config, standing = _recheck_before_claim(config, tasks, ledger, handoff_dir)
         for payload in tasks:
             _consume(
                 payload,
+                intent=intents[str(payload["task_id"])],
+                standing=standing.get(str(payload["task_id"])),
                 config=config,
-                ledger=ledger,
                 store=store,
                 executor=executor,
                 lease_seconds=lease_seconds,
-                handoff_dir=_handoff_dir(config, args.handoff_dir),
-                dry_run=bool(args.dry_run),
+                handoff_dir=handoff_dir,
+                dry_run=dry_run,
                 liveness=owner_gone_asserted if args.take_over_expired else owner_liveness_unknown,
             )
     finally:
@@ -772,11 +817,162 @@ def _run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _recheck_before_claim(
+    config: Config,
+    payloads: Sequence[Mapping[str, Any]],
+    ledger: Any | None,
+    handoff_dir: str,
+) -> tuple[Config, dict[str, report.IssueStanding]]:
+    """Re-read the authorization and the issues immediately before the batch's first claim.
+
+    Four things happen here, in this order, and nothing is claimed if any of them fails:
+
+    1. the configuration file is **reloaded from disk**, so an ``execution_owner`` change made
+       while the consumer was running is honoured (an export is never an authorization);
+    2. :func:`_require_local_deployment` is re-run on that reloaded configuration, so a revoked
+       queue is refused with the existing policy error (exit ``7``) before GitHub is contacted;
+    3. the hand-off directory is proven usable, so a locally broken path (exit ``6``) is
+       diagnosed without needing a token or a network call;
+    4. one :func:`~upstream_sync.report.issue_standing` call walks the target's issues once for
+       the whole batch with the product's own client (``runtime.build_client``).  A transport,
+       HTTP, authentication or state failure propagates unchanged (exit ``4``/``5``/``6``) and
+       the caller has not claimed anything yet: the failure claims nothing for the whole batch.
+
+    The reloaded configuration is returned so the claims use the same authorization that was just
+    evaluated.  The ledger handle opened at startup is **not** reopened (a ``state_mode`` change
+    applies to the next run); ``state_mode`` is not an authorization, so it cannot revoke a claim.
+    """
+    reloaded = _reload_config(config)
+    _require_local_deployment(reloaded)
+    prepare_handoff_directory(handoff_dir)
+    standing = report.issue_standing(
+        reloaded,
+        [str(payload["task_id"]) for payload in payloads],
+        ledger,
+        runtime.build_client(),
+    )
+    return reloaded, standing
+
+
+def _reload_config(config: Config) -> Config:
+    """Read the configuration file again, so the claim-time gates see what is on disk now.
+
+    An unreadable or invalid file is a usage/configuration failure (exit ``2``) and claims
+    nothing, which is the fail-closed answer: an authorization that cannot be read is not an
+    authorization.
+    """
+    if config.config_path is None:  # pragma: no cover - ``main`` always loads from --config
+        return config
+    return load_config(config.config_path)
+
+
+def _require_initialised_ledger(ledger: Any | None) -> None:
+    """Refuse an uninitialised ledger before consuming anything.
+
+    A ledger backend that exposes no ``initialised`` flag is treated as initialised (the flag is
+    the ledger layer's own; this example only reads it).
+    """
+    if getattr(ledger, "initialised", True):
+        return
+    raise StateError(
+        "the ledger is not initialised; an empty export does not mean all tasks were processed",
+        detail="initialise or restore the trusted ledger before consuming; nothing was claimed",
+    )
+
+
+def _require_claimable(
+    task_id: str,
+    *,
+    intent: Any,
+    standing: report.IssueStanding,
+    repository: str,
+) -> None:
+    """Refuse a task whose recorded issue is not provably claimable *now* (exit ``6``).
+
+    The export proved what the ledger recorded; this proves the tracker has not moved since.
+    Every failure is the same user-facing refusal with a specific ``detail`` -- no claim row and
+    no hand-off artefact is written for any of them:
+
+    * the record carries no issue number, or it disagrees with the verified intent;
+    * the issue is missing from a complete walk (deleted or transferred);
+    * the issue is not exactly ``https://github.com/<target>/issues/<number>`` (foreign URL);
+    * the issue is not ``open`` (closed -- a closed task is not re-executed);
+    * the current body digest differs from the ledger's verified ``body_digest`` (edited);
+    * the body no longer parses as an envelope carrying this task id (replaced/maintainer/
+      malformed), or the verified intent records no body digest to compare against.
+    """
+    number = standing.issue_number
+    if number is None:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=f"{task_id}: the trusted disposition record carries no issue number",
+        )
+    if intent.issue_number != number:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: the record points at {repository}#{number} but the verified intent "
+                f"recorded #{intent.issue_number}"
+            ),
+        )
+    expected_url = f"https://github.com/{repository}/issues/{number}"
+    if not standing.exists:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: {repository}#{number} was not returned by a complete issue walk; "
+                "the issue may have been deleted or transferred"
+            ),
+        )
+    if not standing.canonical_url:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: the recorded issue reports {standing.url!r}; expected exactly {expected_url}"
+            ),
+        )
+    if standing.state != "open":
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: {repository}#{number} is {standing.state!r}; only an open issue may "
+                "be claimed (a closed task is not re-executed)"
+            ),
+        )
+    recorded_digest = intent.body_digest
+    if not isinstance(recorded_digest, str) or not recorded_digest:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: the verified intent records no body digest, so the current issue "
+                "body cannot be confirmed"
+            ),
+        )
+    if standing.body_digest != recorded_digest:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: {repository}#{number} body digest "
+                f"{str(standing.body_digest)[:12]}… != the ledger's verified "
+                f"{recorded_digest[:12]}…; the issue was edited after it was exported"
+            ),
+        )
+    if not standing.carries_task_id:
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=(
+                f"{task_id}: {repository}#{number} no longer parses as an issue-task envelope "
+                "carrying this task id"
+            ),
+        )
+
+
 def _consume(
     payload: Mapping[str, Any],
     *,
+    intent: Any,
+    standing: report.IssueStanding | None,
     config: Config,
-    ledger: Any | None,
     store: ClaimStore,
     executor: str,
     lease_seconds: float,
@@ -784,8 +980,13 @@ def _consume(
     dry_run: bool,
     liveness: LivenessCheck,
 ) -> None:
-    """Verify, (dry-)claim and hand off one task; print what was done and stop there."""
-    intent = verify_task(payload, config, ledger)
+    """(Dry-)claim and hand off one task; print what was done and stop there.
+
+    The caller has already verified the payload against the trusted ledger (one pass over the
+    batch) and, unless this is a dry run, has just re-confirmed the issue's standing and the
+    execution authorization.  A claim is refused here if that snapshot does not prove the task
+    is still claimable.
+    """
     task_id = str(payload["task_id"])
     upstream = payload["upstream"]
     print(
@@ -794,6 +995,10 @@ def _consume(
     )
     print("  verified  contract schema, task identity and the trusted ledger digest match")
     if dry_run:
+        print(
+            "  standing  not checked: --dry-run takes no claim, so it does not contact GitHub; "
+            "a real claim re-reads the issue"
+        )
         current = store.peek(task_id)
         if current is None:
             state = "claimable (no claim recorded)"
@@ -803,6 +1008,16 @@ def _consume(
             state = f"expired lease of {current.executor!r} (takeover needs a proven liveness check)"
         print(f"  dry-run   would hand off revision 1: {state}")
         return
+    if standing is None:  # pragma: no cover - the batch re-check covers every task id
+        raise StateError(
+            "the task's issue is no longer claimable",
+            detail=f"{task_id}: the claim-time issue check did not cover this task",
+        )
+    _require_claimable(task_id, intent=intent, standing=standing, repository=config.repository)
+    print(
+        f"  standing  {config.repository}#{standing.issue_number} is open, canonical and its body "
+        "still matches the ledger (checked at claim time)"
+    )
 
     def snapshot_for(revision: int, lease_until: str) -> Mapping[str, Any]:
         return build_handoff_snapshot(

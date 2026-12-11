@@ -18,6 +18,13 @@
 # `execution_owner = "local"`.
 # The consumer enforces the executor side itself: one claim store per repository, one row per
 # task id, one OS lock at a time (one authoritative local Dispatcher; no cross-machine lease).
+#
+# Before its first claim of a batch the consumer re-reads THIS file (so an `execution_owner`
+# change is honoured at claim time), walks the target repository's issues once and refuses a task
+# whose recorded issue is closed, deleted, edited, moved or no longer carries the task id. A read
+# failure claims nothing for the batch. That walk needs a read-only token (GITHUB_TOKEN or
+# GH_TOKEN, or `gh auth login`) - or anonymous read access - that can list the target's issues;
+# without one the consumer claims nothing. Never put a token in this file or on a command line.
 
 schema_version = "1.0.0"
 

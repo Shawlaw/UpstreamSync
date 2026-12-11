@@ -254,6 +254,18 @@ Writes are serialised by the ledger itself, not by hope:
   executor is supported; `execution_owner = "disabled"` authorizes nothing to execute. The
   ledger's `executor_mode` is the scanner/ledger fence and is unrelated to the executor's claim
   leases (see [`design.md`](design.md#configuration-model)).
+* A local consumer re-checks a task **before it claims it**: it re-reads its configuration file
+  (`execution_owner` is evaluated at claim time), walks the target's issues once for the whole
+  batch through the product's read-only adapter and refuses a task whose recorded issue is
+  closed, missing, edited, moved to another repository or no longer an envelope for the task id
+  (exit `6`), or whose queue authorization was revoked (exit `7`). A transport, HTTP or
+  authentication failure while reading the issues claims **nothing** for the batch (exit `4`/`5`),
+  so a consumer with no read access to the target's issues claims nothing at all.
+* That re-check and the claim are **not** one atomic transaction across GitHub and the claim
+  store: a close or a revocation in the window between them is not detected, and a snapshot that
+  says `CLAIMED` is not proof that the issue is still open. The executor re-confirms the
+  authorization before it starts and owns cancelling a task that is already running; there is no
+  scheduler or cancellation system here.
 
 `status` never takes a lease (a read-only projection must not make the writer fail), so it
 reports lease state as `not-observable`. A live scan reports its own lease result

@@ -121,7 +121,7 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -1388,3 +1388,118 @@ __all__ = [
     "reconcile",
     "status",
 ]
+
+
+# --------------------------------------------------------------------------
+# claim-time issue standing (the re-check before an execution claim)
+# --------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class IssueStanding:
+    """The tracker's *current* state of the issue a disposition record points at.
+
+    A claim must be decided from this snapshot, never from the export: the export proves what
+    the ledger recorded, not that the issue still exists, is still open, is still the target
+    repository's canonical issue, still has the body the scanner verified and still carries this
+    task id.  Every field is either a fact read from one complete issue walk or the issue number
+    the trusted record carries.
+
+    A missing issue is reported as ``exists=False`` and an unparseable or replaced body as
+    ``carries_task_id=False`` — never as an exception.  An issue body is hostile data, so
+    "cannot confirm" and "not claimable" are deliberately the same shape here and the caller
+    decides, fail-closed, what to do with it.
+    """
+
+    task_id: str
+    issue_number: int | None
+    exists: bool
+    state: str | None
+    url: str | None
+    canonical_url: bool
+    body_digest: str | None
+    carries_task_id: bool
+
+
+def issue_standing(
+    config: Config,
+    task_ids: Iterable[str],
+    ledger: Ledger | None,
+    client: GitHubClient,
+) -> dict[str, IssueStanding]:
+    """Read the **current** state of every requested task's issue with one issue walk.
+
+    ``ledger`` is required because the issue that carries a task is the one its *disposition
+    record* points at (:func:`_recorded_issue_number`), exactly as the remote export resolves
+    it: the intent's copy is verification bookkeeping and must not be able to redirect the
+    re-check to a different issue.  The records are read once for the whole batch
+    (``list_records``) instead of once per task id, because a remote ledger re-reads its
+    document on every lookup.
+
+    The walk is the remote export's own: ``client.iter_issues(config.repository, state="all")``
+    to exhaustion with pull requests excluded (:func:`_issue_index`), so "the issue is missing"
+    can never mean "a truncated page".  The association check is
+    :func:`_is_canonical_issue_url`, the body anchor is :func:`~upstream_sync.ledger.digest_text`
+    and the envelope is parsed by the authoritative
+    :func:`~upstream_sync.taskgen.parse_issue_body`; no rule is implemented twice here.
+
+    The client is passed in (this module never builds one and never reads a token): every call
+    it makes is a ``GET``.  A transport, HTTP, authentication or state failure is raised
+    unchanged so the caller can fail closed before it claims anything.
+
+    Raises:
+        ConfigError: ``config`` is not a validated :class:`~upstream_sync.config.Config`.
+        StateError: no ledger is supplied, so no issue can be associated with any task.
+    """
+    if not isinstance(config, Config):
+        raise ConfigError("issue_standing requires a validated Config", detail=type(config).__name__)
+    if ledger is None:
+        raise StateError(
+            "the trusted ledger is missing, so the tasks' issues cannot be located",
+            detail="a claim-time re-check needs the issue number the disposition record carries",
+        )
+    requested = list(dict.fromkeys(str(task_id) for task_id in task_ids))
+    records = {record.task_id: record for record in ledger.list_records()}
+    issues = _issue_index(client, config.repository)
+    standing: dict[str, IssueStanding] = {}
+    for task_id in requested:
+        record = records.get(task_id)
+        number = None if record is None else _recorded_issue_number(record)
+        issue = None if number is None else issues.get(number)
+        if issue is None:
+            standing[task_id] = IssueStanding(
+                task_id=task_id,
+                issue_number=number,
+                exists=False,
+                state=None,
+                url=None,
+                canonical_url=False,
+                body_digest=None,
+                carries_task_id=False,
+            )
+            continue
+        body = issue.body or ""
+        standing[task_id] = IssueStanding(
+            task_id=task_id,
+            issue_number=number,
+            exists=True,
+            state=issue.state,
+            url=issue.html_url,
+            canonical_url=_is_canonical_issue_url(issue.html_url, config.repository, number),
+            body_digest=digest_text(body),
+            carries_task_id=_body_carries_task_id(body, task_id),
+        )
+    return standing
+
+
+def _body_carries_task_id(body: str, task_id: str) -> bool:
+    """Whether a hostile issue body still parses as the envelope of ``task_id`` (never raises).
+
+    The authoritative parser is called without ``expected_repository`` (the caller checks the
+    target through the canonical URL) and without ``maintainer_key`` (this milestone cannot
+    verify a maintainer identity), so a maintainer envelope, a malformed envelope, an edited
+    block and a body over the 64 KiB limit all report ``False`` instead of raising.
+    """
+    try:
+        payload = taskgen.parse_issue_body(body)
+    except ContractError:
+        return False
+    return payload.get("task_id") == task_id

@@ -400,8 +400,11 @@ who may work, and the plan/review/CI/approval state machine belongs to the execu
 Any executor that reads those two files and writes `state.schema.json` snapshots back is
 compatible. The reference example is
 [`examples/local-consumer/consumer.py`](../examples/local-consumer/consumer.py): standard
-library only, imports `upstream_sync` for the contract authorities, no `subprocess`, no
-network.
+library only, importing `upstream_sync` for the contract authorities; it never uses
+`subprocess` and imports no network module of its own. Its one read of the target's issues — the
+claim-time re-check described below — goes through the product's own adapter
+(`upstream_sync.report.issue_standing` over the `GitHubClient` built by
+`upstream_sync.runtime`), so the network call still lives inside `upstream_sync.github`.
 
 ## Claim authorization: `execution_owner` only
 
@@ -443,16 +446,16 @@ its shared claim store is the supported topology; there is no cross-machine dist
 
 | scanner | state | executor | expected |
 |---|---|---|---|
-| local | local SQLite | local | `scan --apply`, `export` and the consumer all run here |
-| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer verifies against the same document and claims; this is the topology the acceptance exercised |
+| local | local SQLite | local | `scan --apply`, `export` and the consumer all run here; the consumer re-reads the target's issue at claim time |
+| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer re-reads the same document and re-checks the issue's current state at claim time, then claims; this is the topology the acceptance exercised |
 | cloud | remote `upstream-state` | cloud | `export` succeeds for cloud-side tooling; the **local** consumer refuses with exit `7` |
 | cloud | remote `upstream-state` | disabled | `export` succeeds (a read-only projection); the local consumer refuses with exit `7` |
 
 Every topology is exercised end to end with the real CLI and a real consumer subprocess against
-an in-memory transport (no network); see `tests/test_export_remote.py` and
-`tests/test_local_consumer.py`. The private-repository phase added real evidence for the
-remote-state topology: 8 tasks claimed through the private remote ledger, 16 hand-off artefacts,
-and a second claim of a live task refused with exit `6` (see
+an in-memory transport (no network); see `tests/test_export_remote.py`,
+`tests/test_local_consumer.py` and `tests/test_issue_standing.py`. The private-repository phase
+added real evidence for the remote-state topology: 8 tasks claimed through the private remote
+ledger, 16 hand-off artefacts, and a second claim of a live task refused with exit `6` (see
 [`acceptance.md`](acceptance.md)).
 
 **Scope of the queue, stated plainly.** This version supports **one authoritative local
@@ -460,6 +463,63 @@ Dispatcher with its shared claim store** (one claim store per repository, one ro
 one OS lock at a time). It does **not** provide a cross-machine distributed lease: moving the
 claim store to another machine is an executor migration, and two stores for one repository would
 each hold a valid claim for the same task.
+
+## Claim-time re-check: the issue must still be claimable
+
+A successful `export` proves what the **trusted ledger** recorded. It does not prove that the
+task is still claimable: the issue can be closed, deleted, edited or transferred after the export
+and before the claim, and the queue's authorization can be revoked in the same window. The
+reference consumer therefore re-checks *everything* that makes a task claimable immediately before
+the **first claim of a batch**, in this order:
+
+1. it re-reads the configuration file from disk and re-runs the `execution_owner` gate
+   (`execution_owner` is evaluated at claim time — see the previous section);
+2. it walks the target repository's issues **once** for the whole batch
+   (`client.iter_issues(config.repository, state="all")`, complete pagination, pull requests
+   excluded) through the product's own helper `upstream_sync.report.issue_standing`, which uses the
+   same canonical-issue-URL check, the same `digest_text` body anchor and the same
+   `taskgen.parse_issue_body` envelope parser as the remote export — no second implementation;
+3. it claims only a task whose **recorded** issue (the issue number the disposition record
+   carries, never the intent's copy) exists, is `open`, is exactly
+   `https://github.com/<target>/issues/<number>`, still has the body digest the ledger verified and
+   still parses as an envelope carrying the same task id.
+
+Every other task is refused with **no claim row and no hand-off artefact**:
+
+| condition observed at claim time | result | exit code |
+|---|---|---|
+| issue closed | refused: `the task's issue is no longer claimable` | `6` |
+| issue missing/transferred (deleted) | refused, same message | `6` |
+| issue body edited (digest differs) | refused, same message | `6` |
+| body no longer an envelope for this task id | refused, same message | `6` |
+| issue URL is not the target's canonical issue (foreign) | refused, same message | `6` |
+| record and verified intent disagree on the issue number | refused, same message | `6` |
+| ledger does not expose an initialised state | refused: `the ledger is not initialised; an empty export does not mean all tasks were processed` | `6` |
+| `execution_owner` no longer `local` | the existing policy refusal | `7` |
+| transport error / HTTP error while reading the issues | fail closed: **nothing** in the batch is claimed | `4` (network/404) or `5` (401/403) |
+| missing or unauthorized token (the target answers 401/403/404) | fail closed: **nothing** is claimed | `5` or `4` |
+
+This adds a hard requirement to the example: **the consumer needs a read-only token (or anonymous
+read access) that can list the target's issues, in every topology.** Without one the walk cannot be
+confirmed, so the consumer claims nothing. The token is resolved by the product's client exactly
+like every other command (`GITHUB_TOKEN`, then `GH_TOKEN`, then the GitHub CLI store); the example
+never reads, prints or stores it, and makes only `GET` requests.
+
+**The remaining race, stated honestly.** The re-check and the claim are **not one atomic
+transaction** across GitHub and the claim store. An issue closed — or an authorization revoked — in
+the window between the re-check and the claim row is **not detected**: the claim is written and the
+hand-off artefacts are produced. A snapshot that says `CLAIMED` is therefore not proof that the
+issue is still open. The test suite pins this as a documented limitation
+(`test_f01_documented_limitation_a_close_after_the_standing_check_is_not_detected`) so nobody later
+mistakes the re-check for an atomic claim. The residual window is closed by the **executor**:
+
+* it **re-confirms the authorization** (`execution_owner` is `local`, the repository is the
+  configured target) before it starts work; and
+* **cancelling a task that is already running** — because the issue was closed by hand or the queue
+  moved to the cloud executor — is the executor's responsibility.
+
+There is no scheduler and no cancellation system in this example: it claims, writes the two
+artefacts and stops.
 
 ## Claiming, leases and the single-owner rule
 
@@ -502,18 +562,24 @@ with the executor, or the old claims must be released first.
   document) and refuses a task whose target repository or upstream is not in the configuration.
   An edited export file cannot smuggle a task in. A remote export's recovery chain (body digest,
   issue association, payload digest, identity) is the ledger authority for that mode and is
-  documented above; the consumer still re-reads the same document at claim time.
-* **Issue bodies are hostile data.** Reconcile parses only the machine envelope with the
-  authoritative parser and never treats prose, labels, authors or links as instructions,
-  permissions or a target. If you extend a consumer to fetch issue bodies from GitHub, verify
-  the author and the trusted scan run as well (`PROTOCOL.md` §信封与身份: a bot name or a label
-  is not authorization) — the reference example deliberately does not call GitHub at all.
+  documented above; the consumer still re-reads the same document at claim time and re-reads the
+  issue's current state before its first claim (see the claim-time re-check above).
+* **Issue bodies are hostile data.** The claim-time re-check parses only the single fenced
+  envelope with the authoritative parser (`taskgen.parse_issue_body`) and never treats prose,
+  labels, authors, links or the issue's title as instructions, permissions or a target. A body
+  that parses is not an authorization: the authorization is `execution_owner` at claim time
+  (`PROTOCOL.md` §信封与身份: a bot name or a label is not authorization), and the body must still
+  carry the task id the trusted ledger recorded. A hostile or malformed body is reported as "not
+  claimable" (exit `6`), never as a crash and never as a reason to trust it.
 * **Credentials never appear in output.** No command prints a token; the ledger and the claim
-  store contain no secret material; the example reads no environment secret.
+  store contain no secret material. The example reads no environment secret itself: the
+  read-only token needed for the claim-time issue walk is resolved by the product's GitHub client
+  exactly like every other command.
 * **Fail closed.** A missing ledger is reported as "no state yet" (exit `0`), not as "nothing
   to do"; an unverifiable payload is an error, not a skip; an unreadable store or an unproven
   liveness check refuses the claim (exit `6`); a queue whose `execution_owner` is not `local`
-  (cloud-owned, or disabled and therefore not authorized) is refused (exit `7`).
+  (cloud-owned, or disabled and therefore not authorized) is refused (exit `7`); and a claim-time
+  issue walk that cannot be confirmed claims **nothing** for the whole batch (exit `4`/`5`).
 
 ## Related documents
 

@@ -16,10 +16,12 @@ claim refused with exit `6`; see [`../../docs/acceptance.md`](../../docs/accepta
 
 What is **out of scope** and belongs to your executor/operator: *implementing* the task —
 running a model, editing code, opening a pull request, CI, review, merge. `consumer.py` never
-executes a model, a shell, a subprocess or upstream code, and never opens a network
-connection; it imports only the standard library plus `upstream_sync` for the contract
-authorities. The reference for the projections and the JSON shapes is
-[`../../docs/local-consumer.md`](../../docs/local-consumer.md).
+executes a model, a shell, a subprocess or upstream code, and never opens a network connection
+itself: it imports only the standard library plus `upstream_sync` for the contract authorities,
+and its one read of the target's issues (the claim-time re-check) goes through the product's own
+read-only adapter (`upstream_sync.report.issue_standing` over the client
+`upstream_sync.runtime.build_client` returns). The reference for the projections and the JSON
+shapes is [`../../docs/local-consumer.md`](../../docs/local-consumer.md).
 
 ```
 examples/local-consumer/
@@ -56,11 +58,12 @@ The commands need credentials as follows:
 | `reconcile` | **read** access to the target's issues (it compares them with the ledger) |
 | `status`, `export` (local state) | none — they read the local ledger only |
 | `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the state ref and, for `export`, its issues. The token needs `Contents: read`: an absent state document plus an unreadable contents root is exit `5`, not an empty ledger (only a repository GitHub reports as empty, `size == 0`, is trusted without that check) |
-| `consumer.py` | none for local state; **read** access to the target's `upstream-state` ref for remote state |
+| `consumer.py` | **read** access to the target's issues (all states) for the claim-time re-check, in every topology — plus **read** access to the target's `upstream-state` ref when `state_mode = "remote"` |
 
 A local consumer therefore needs no token for `export`/`status` in `state_mode = "local"`, but
-the drift gate, the scanner and every remote-state command do. No read-only command ever needs
-the dedicated `UPSTREAM_SYNC_STATE_TOKEN`: that token only authorizes a scan's state-ref writes.
+the claim-time re-check, the drift gate, the scanner and every remote-state command do. No
+read-only command ever needs the dedicated `UPSTREAM_SYNC_STATE_TOKEN`: that token only
+authorizes a scan's state-ref writes.
 
 ## 2. Configure a private repository
 
@@ -171,8 +174,9 @@ one.
 ## 4. The consumer loop
 
 ```text
-export --format jsonl  ->  verify (contract + identity + trusted ledger)  ->  claim (SQLite +
-OS lock, lease, revision)  ->  executor creates a worktree and implements  ->  hand off
+export --format jsonl  ->  verify (contract + identity + trusted ledger)  ->  re-check the issue
+and the authorization at claim time (one issue walk)  ->  claim (SQLite + OS lock, lease,
+revision)  ->  executor creates a worktree and implements  ->  hand off
 ```
 
 ### 4a. Export the recorded tasks
@@ -212,9 +216,15 @@ For each task the consumer:
    the recorded payload digest, the recorded upstream/ref and the issue number) — the local
    SQLite file or, with `state_mode = "remote"`, the `upstream-state` document read with
    ordinary `GET` requests;
-4. claims it: one SQLite row per task id, `BEGIN IMMEDIATE` plus an exclusive OS lock, a lease
+4. re-checks the task **at claim time**: it re-reads this configuration file (the authorization
+   is evaluated when it claims, not when it starts), walks the target's issues once for the whole
+   batch with the product's read-only client and refuses a task whose recorded issue is closed,
+   deleted, edited, moved to another repository or no longer an envelope for this task id
+   (exit `6`). If the issue walk cannot be confirmed — a transport error, an HTTP error, a
+   missing/unauthorized token — **nothing** is claimed for the batch (exit `4`/`5`);
+5. claims it: one SQLite row per task id, `BEGIN IMMEDIATE` plus an exclusive OS lock, a lease
    bounded by the ledger's `0 < seconds <= 86400` rule, a monotone revision;
-5. writes the two hand-off artefacts and **stops**.
+6. writes the two hand-off artefacts and **stops**.
 
 Claiming is authorized by `execution_owner` **only**, evaluated at claim time from the
 configuration this process loads itself: `execution_owner = "local"` allows it, `"cloud"` means
@@ -225,6 +235,19 @@ local executor claims normally. A successful `export` is never an authorization:
 the ledger lives (local SQLite or the remote document) and is verified in both modes; it is not
 an authorization either. See the four supported topologies in
 [`../../docs/local-consumer.md`](../../docs/local-consumer.md#the-four-supported-topologies).
+
+The claim-time re-check needs a **read-only token (or anonymous read access) that can list the
+target's issues**, in every topology. Without it the issue walk cannot be confirmed and the
+consumer claims nothing (exit `4`/`5`). The token is resolved by the product's GitHub client the
+same way every other command resolves it (`GITHUB_TOKEN`, then `GH_TOKEN`, then the GitHub CLI
+store); never put it on the command line.
+
+**The race that remains.** The re-check and the claim are not one atomic transaction across
+GitHub and the claim store. An issue closed — or an authorization revoked — between the re-check
+and the claim row is **not detected**, and a snapshot that says `CLAIMED` is not proof that the
+issue is still open. The executor must re-confirm the authorization before it starts, and
+cancelling a task that is already running is the executor's responsibility (there is no scheduler
+and no cancellation system here).
 
 ```text
 C:\work\handoff\task-<64 hex>.task.json    # the contract task payload (task.schema.json)
@@ -248,11 +271,13 @@ Useful flags:
 | `--state PATH` | read the ledger from a non-default path |
 | `--handoff-dir PATH` | where the task + snapshot artefacts go (default `<config dir>/handoff`) |
 
-Exit codes: `0` ok, `2` usage/config, `3` contract violation (bad line, schema, identity), `6`
-state conflict (live lease, unproven liveness, ledger disagrees, hand-off IO failure), `7`
-policy refusal (maintainer task, foreign target, upstream not allow-listed, a queue this
-machine may not claim: `execution_owner` is `cloud`/`disabled`).
-A scheduler rule should treat `6`/`7` as "a human must look", never retry blindly.
+Exit codes: `0` ok, `2` usage/config, `3` contract violation (bad line, schema, identity), `4`
+remote read failed (network/HTTP, issue walk not visible — nothing claimed), `5` the claim-time
+read was rejected (missing/unauthorized token — nothing claimed), `6` state conflict (live lease,
+unproven liveness, ledger disagrees, the task's issue is no longer claimable, hand-off IO
+failure), `7` policy refusal (maintainer task, foreign target, upstream not allow-listed, a queue
+this machine may not claim: `execution_owner` is `cloud`/`disabled`).
+A scheduler rule should treat `4`/`5`/`6`/`7` as "a human must look", never retry blindly.
 
 ### 4c. Worktree and implementation (your executor)
 
@@ -270,6 +295,12 @@ release and re-claim, or extend `lease_until` with your executor's own store API
 snapshot's `revision`/`round`/`attempt` monotone. Then write the execution back as a
 `state.schema.json` snapshot, open the PR and update the disposition — those steps and their
 authorization are your executor's concern, not this tool's.
+
+The executor owns the two duties the consumer cannot: **re-confirm the authorization** before it
+starts work (the repository is still the configured target, the queue is still
+`execution_owner = "local"`) and **cancel a task that is already running** if the issue is closed
+by hand or the queue moves to the cloud executor. The claim-time re-check cannot see an event
+that lands after it ran; the executor is the last gate.
 
 ### 4d. Scheduling the consumer
 
@@ -341,6 +372,11 @@ If in doubt, leave both executors stopped and reconcile first: `reconcile --json
 whether the ledger and the issue tracker still agree (exit `0`) or whether a human has to look
 (exit `6`).
 
+**Who cancels what.** The tuple `execution_owner` is reconfirmed by the executor before it starts
+a task; a migration that revokes the old owner does not stop a run the old owner already began.
+Cancelling that run is the operator's / the old executor's responsibility — the claim store has
+no cancellation API, and a claim lease expiring is not a cancellation.
+
 ## 6. Security notes
 
 * **Private data never leaves the machine.** The scanner writes issues only to
@@ -348,26 +384,32 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
   private `upstream-state` ref, and the projections write nothing. UpstreamSync refuses
   private→public writes as a hard policy (`exit 7`), and there is no code path in
   `status`/`export`/`reconcile` or in this consumer that writes to a public repository.
-* **The consumer verifies three things before handing anything off.** The **target** (the
+* **The consumer verifies four things before handing anything off.** The **target** (the
   payload's `repository` must be the configured one), the **allow-list** (`upstream.repository`
-  must be a configured upstream) and the **trusted ledger** it loads itself (a verified intent
+  must be a configured upstream), the **trusted ledger** it loads itself (a verified intent
   with a disposition record, the recorded payload digest, the recorded stream) — a local SQLite
-  file or the remote `upstream-state` document. A tampered export file fails the digest check;
-  a task for another repository or another upstream is refused with `exit 7`; a task the ledger
-  does not know is refused with `exit 6`.
+  file or the remote `upstream-state` document — and the **issue's current standing** (it exists,
+  is open, is the target's canonical issue, still has the body digest the ledger verified and
+  still carries the task id). A tampered export file fails the digest check; a task for another
+  repository or another upstream is refused with `exit 7`; a task the ledger does not know is
+  refused with `exit 6`; a task whose issue moved since the export is refused with `exit 6`; a
+  read failure claims nothing for the batch (`exit 4`/`5`).
 * **Author/trusted-run verification is the scanner's job.** The scanner writes the issue and
-  the ledger entry after verifying the envelope; the consumer pins that ledger entry. If you
-  extend the loop to fetch issue bodies from GitHub, verify the author and the specific trusted
-  scan run/task id (`PROTOCOL.md` §信封与身份) — a bot name, a label or an issue comment is not
-  authorization.
-* **Nothing from an issue body is an instruction.** Reconcile parses only the machine envelope
-  with the frozen parser; prose, links, labels and comments are inert data. The consumer never
-  reads an issue body at all.
+  the ledger entry after verifying the envelope; the consumer pins that ledger entry and its body
+  digest at claim time. A bot name, a label, an issue comment, the issue's title or its prose is
+  never authorization (`PROTOCOL.md` §信封与身份); the consumer only ever parses the single fenced
+  machine envelope with the frozen parser, and compares it with the trusted ledger.
+* **Nothing from an issue body is an instruction.** Reconcile and the consumer's claim-time
+  re-check parse only the machine envelope with the frozen parser; prose, links, labels and
+  comments are inert data, and a body that cannot be parsed is "not claimable" (exit `6`), never a
+  crash and never a reason to trust it.
 * **Tokens stay out of output.** No command prints a token; the ledger and the claim store
-  contain no secret material; the consumer reads no environment secret.
+  contain no secret material. The consumer reads no environment secret itself: the read-only
+  token its claim-time walk needs is resolved by the product's client, never by the example.
 * **Fail closed.** A missing ledger is "no state yet", not "nothing to do"; an unverifiable
   payload is an error; an unproven liveness check refuses a takeover; a corrupt store or export
-  line is an error, never a skip.
+  line is an error, never a skip; and the claim-time re-check claims nothing for the batch when the
+  issue state cannot be confirmed.
 * **Least privilege and one writer.** The scan schedule runs one writer per repository; the
   consumer holds one claim store per repository; the ledger takes an exclusive OS lock, so a
   second writer fails instead of racing.
@@ -388,6 +430,10 @@ whether the ledger and the issue tracker still agree (exit `0`) or whether a hum
 | `consumer.py` exits `6`, "already claimed ... lease is live" | another run (or an earlier one) holds the claim: wait for the lease or release it |
 | `consumer.py` exits `6`, "liveness is unproven" | the lease expired but nobody proved the old owner is gone; check by hand, then `--take-over-expired` |
 | `consumer.py` exits `6`, "hand-off directory" / "hand-off artefacts" | `--handoff-dir` is unusable (a file, an uncreatable parent, no permission): fix it and re-run; nothing was claimed, or the claim was released for you |
+| `consumer.py` exits `6`, "the task's issue is no longer claimable" | the issue was closed, deleted, edited, moved to another repository or no longer carries the task id after the export. Inspect the issue; do not re-create it blindly, and re-export once the state is understood |
+| `consumer.py` exits `6`, "the ledger is not initialised" | the trusted ledger was never initialised (or was lost): initialise/restore it; an empty export does not mean all tasks were processed |
+| `consumer.py` exits `4`, "network" / "not-found" | the claim-time issue walk could not be completed (transport error, HTTP error, or the target's issues are not visible to this token): nothing was claimed; check the token and the repository, then re-run |
+| `consumer.py` exits `5`, "auth" | the claim-time issue walk was rejected (missing/unauthorized token): grant a read-only token that can list the target's issues. Never pass the token on the command line |
 | `consumer.py` exits `7`, "cloud executor" | the queue belongs to the cloud executor (`execution_owner = "cloud"`); only `status`/`export`/`reconcile` may run here |
 | `consumer.py` exits `7`, "does not authorize execution" | `execution_owner` is `disabled` (or otherwise not `local`): set `execution_owner = "local"` before the consumer may claim |
 | `consumer.py` exits `5`, authentication | `state_mode = "remote"`: the consumer needs read access to the target's `upstream-state` ref. Never pass the write token on the command line |
