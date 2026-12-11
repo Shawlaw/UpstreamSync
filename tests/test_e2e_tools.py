@@ -520,6 +520,21 @@ def test_cmd_concurrency_records_the_two_caller_serialisation(e2e, monkeypatch, 
     _session(out_dir)
     handler, dispatches = _concurrency_handler(e2e, callers=True)
     _install(e2e, monkeypatch, handler)
+    # The lease race consumed the pending upstream work, so the two-caller observation must
+    # get a unit of its own first: one ordinary commit on the dedicated test upstream.
+    order: list[tuple[str, int | None]] = []
+    real_callers = e2e._run_concurrency_callers
+
+    def record_advance(commits: int, *, tag: str | None, out_dir: Path) -> dict[str, object]:
+        order.append(("advance", commits, tag))
+        return {"repository": e2e.UPSTREAM_REPOSITORY}
+
+    def record_callers(*_args, **_kwargs):
+        order.append(("callers", None, None))
+        return real_callers(*_args, **_kwargs)
+
+    monkeypatch.setattr(e2e, "advance_upstream", record_advance)
+    monkeypatch.setattr(e2e, "_run_concurrency_callers", record_callers)
     assert (
         e2e.cmd_concurrency(
             argparse_namespace(
@@ -544,10 +559,23 @@ def test_cmd_concurrency_records_the_two_caller_serialisation(e2e, monkeypatch, 
     assert callers["steps"] == {"first": 0, "second": 0}
     assert sorted(callers["created"].values()) == [0, 1]
     assert callers["ok"] is True
+    assert order == [("advance", 1, None), ("callers", None, None)]
     observations = e2e._observations_from_artifacts(out_dir, session=callers["session"])
     evidence = e2e.classify(observations["callers-serialised"])
     assert evidence.klass == e2e.REAL
     assert "not a lease test" in evidence.justification
+
+
+def test_negative_default_config_follows_the_out_dir(e2e, monkeypatch, tmp_path: Path) -> None:
+    """`negative` resolves its default config under the session's --out, not the repo default."""
+    assert e2e.build_parser().parse_args(["negative"]).config is None
+    out_dir = tmp_path / "session"
+    _session(out_dir)
+    with pytest.raises(e2e.UsageError, match="upstream-sync.toml"):
+        e2e.cmd_negative(argparse_namespace({"config": None, "rewrite_upstream": False, "out": str(out_dir)}))
+    resolved = e2e.resolve_target_config(out_dir, None)
+    assert resolved == out_dir / "target" / "upstream-sync.toml"
+    assert str(e2e.DEFAULT_OUT) not in str(resolved)
 
 
 def test_cmd_concurrency_accepts_the_harness_winning(e2e, monkeypatch, tmp_path: Path) -> None:

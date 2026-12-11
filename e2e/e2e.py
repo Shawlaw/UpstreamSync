@@ -2562,6 +2562,10 @@ def cmd_concurrency(args: argparse.Namespace) -> int:
         )
     callers: dict[str, Any] | None = None
     if args.callers:
+        # The lease race above consumed the pending upstream work (one commit-range task per
+        # scan), so the two-caller observation needs a unit of its own: exactly one caller may
+        # create it, the other must plan nothing.  The upstream is the dedicated test repository.
+        advance_upstream(1, tag=None, out_dir=out_dir)
         callers = _run_concurrency_callers(tool_sha, expected_created=expected_created, out_dir=out_dir)
         if not callers["ok"]:
             raise AcceptanceFailure(
@@ -3643,8 +3647,9 @@ def _scenario(
 
 
 def cmd_negative(args: argparse.Namespace) -> int:
-    config_path = Path(args.config)
     out_dir = _out_dir(args.out)
+    # The default follows the session's work directory (--out), like every other subcommand.
+    config_path = resolve_target_config(out_dir, args.config)
     require_session(out_dir)
     if not config_path.is_file():
         raise UsageError(
@@ -4744,8 +4749,8 @@ def build_parser() -> argparse.ArgumentParser:
     negative = sub.add_parser("negative", help="the safe negative scenarios on the test repositories")
     negative.add_argument(
         "--config",
-        default=str(DEFAULT_OUT / "target" / "upstream-sync.toml"),
-        help="the target configuration (default: the one prepare rendered)",
+        default=None,
+        help="the target configuration (default: the one prepare rendered under --out)",
     )
     negative.add_argument(
         "--rewrite-upstream",
