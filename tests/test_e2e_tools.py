@@ -432,12 +432,12 @@ def _outside_env_strings(node):
 #: The complete, ordered, non-empty lines of the two multi-line ``run`` blocks of the rendered
 #: operator-action workflow.  Pinned by construction: an added, moved or re-spelled line - a
 #: token print in a spelling nobody listed, a shell trace, an environment dump - changes the
-#: sequence and fails the equality (every line stripped, empty lines dropped).
+#: sequence and fails the equality (relative indentation kept, blank lines dropped).
 OPERATOR_INSTALL_RUN = [
     "set -euo pipefail",
     'if [[ ! "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then',
-    'echo "::error::tool_ref must be a full 40-character lowercase commit SHA"',
-    "exit 1",
+    '  echo "::error::tool_ref must be a full 40-character lowercase commit SHA"',
+    "  exit 1",
     "fi",
     'python -m pip install --disable-pip-version-check "git+https://github.com/Shawlaw/UpstreamSync@${TOOL_REF}"',
 ]
@@ -445,8 +445,8 @@ OPERATOR_INSTALL_RUN = [
 OPERATOR_RESOLVE_RUN = [
     "set -euo pipefail",
     'if [ -z "${UPSTREAM_SYNC_STATE_TOKEN:-}" ]; then',
-    'echo "::error::no state token: the ledger cannot be written"',
-    "exit 1",
+    '  echo "::error::no state token: the ledger cannot be written"',
+    "  exit 1",
     "fi",
     "python - <<'PY'",
     "import os",
@@ -457,39 +457,49 @@ OPERATOR_RESOLVE_RUN = [
     'action = os.environ["ACTION"]',
     'note = os.environ["NOTE"]',
     'if not re.fullmatch(r"task-[0-9a-f]{64}", task_id):',
-    'raise SystemExit("task_id must have the form task-<64 hex>")',
+    '    raise SystemExit("task_id must have the form task-<64 hex>")',
     'if action not in {"retry", "evidence"} or not note.strip():',
-    'raise SystemExit("action must be retry or evidence, and the note must not be empty")',
+    '    raise SystemExit("action must be retry or evidence, and the note must not be empty")',
     "evidence = None",
     'if action == "evidence":',
-    'value = (os.environ.get("ISSUE_NUMBER") or "").strip()',
-    "if not value.isdigit():",
-    'raise SystemExit("action=evidence needs a numeric issue_number")',
-    "evidence = int(value)",
+    '    value = (os.environ.get("ISSUE_NUMBER") or "").strip()',
+    "    if not value.isdigit():",
+    '        raise SystemExit("action=evidence needs a numeric issue_number")',
+    "    evidence = int(value)",
     'config = load_config("upstream-sync.toml")',
     "ledger = runtime.open_ledger(config)",
     "try:",
-    "before = ledger.get_intent(task_id)",
-    'print("before:", None if before is None else {"state": before.state, "reason": before.reason})',
-    "resolved = ledger.resolve_block(",
-    "task_id,",
-    'operator="e2e-acceptance-lead",',
-    "note=note,",
-    "evidence=evidence,",
-    'allow_retry=(action == "retry"),',
-    ")",
-    'print("after :", {"state": resolved.state, "reason": resolved.reason})',
+    "    before = ledger.get_intent(task_id)",
+    '    print("before:", None if before is None else {"state": before.state, "reason": before.reason})',
+    "    resolved = ledger.resolve_block(",
+    "        task_id,",
+    '        operator="e2e-acceptance-lead",',
+    "        note=note,",
+    "        evidence=evidence,",
+    '        allow_retry=(action == "retry"),',
+    "    )",
+    '    print("after :", {"state": resolved.state, "reason": resolved.reason})',
     "finally:",
-    'closer = getattr(ledger, "close", None)',
-    "if callable(closer):",
-    "closer()",
+    '    closer = getattr(ledger, "close", None)',
+    "    if callable(closer):",
+    "        closer()",
     "PY",
 ]
 
 
 def _run_lines(step: dict) -> list[str]:
-    """The non-empty stripped lines of one step's ``run`` block, in order."""
-    return [line.strip() for line in str(step.get("run") or "").splitlines() if line.strip()]
+    """The lines of one step's ``run`` block in order, with their relative indentation.
+
+    Blank lines are dropped and trailing whitespace removed, but the indentation that remains
+    is kept relative to the least-indented line: inside the heredoc an indented ``raise`` is a
+    different program from an unindented one (an over-indented refusal becomes unreachable),
+    so the comparison must see it.
+    """
+    lines = [line.rstrip() for line in str(step.get("run") or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    least = min(len(line) - len(line.lstrip()) for line in lines)
+    return [line[least:] for line in lines]
 
 
 def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> None:
@@ -512,7 +522,9 @@ def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> 
     checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
     assert checkouts, "the workflow must check out the caller's repository"
     for checkout in checkouts:
-        assert checkout["with"]["persist-credentials"] is False, "the job token must not persist"
+        assert checkout["with"] == {"persist-credentials": False}, (
+            "the checkout takes exactly one option: never persist the job token"
+        )
     expected_actions = {
         "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
         "actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38",
@@ -597,6 +609,42 @@ def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> 
     verify = other_runs[0]
     assert other_runs[1] is resolve
     assert _run_lines(verify) == ["upstream-sync contract verify"]
+
+    # The four target workflows and the called workflow must all use distinct groups.
+    other_groups = {
+        _yaml_workflow(rendered[".github/workflows/e2e-scan.yml"])["concurrency"]["group"],
+        _yaml_workflow(rendered[".github/workflows/e2e-scan-b.yml"])["concurrency"]["group"],
+        _yaml_workflow(rendered[".github/workflows/e2e-interrupt.yml"])["concurrency"]["group"],
+    }
+    watch = _yaml_workflow((REPO_ROOT / ".github" / "workflows" / "watch.yml").read_text(encoding="utf-8"))
+    watch_group = watch["concurrency"]["group"]
+    group = document["concurrency"]["group"]
+    assert group == "upstream-sync-e2e-resolve-${{ github.repository }}"
+    assert len(other_groups) == 3
+    assert group not in other_groups
+    assert group != watch_group
+    assert watch_group not in other_groups
+
+    # Nothing may widen the blast radius around the pinned steps: no job-level env (a token
+    # there would reach every step), no conditional or error-tolerant step, a manual trigger
+    # only, and the reviewed step order.
+    job = document["jobs"]["resolve"]
+    assert "env" not in job
+    assert job["runs-on"] == "ubuntu-latest"
+    assert set(job) == {"name", "permissions", "runs-on", "steps"}
+    assert [step["name"] for step in steps] == [
+        "Check out the caller's repository",
+        "Set up Python",
+        "Install the tool at the pinned commit",
+        "Verify the embedded contract",
+        "Resolve the block (audited ledger API)",
+    ]
+    for step in steps:
+        assert "if" not in step and "continue-on-error" not in step, step.get("name")
+        assert set(step) <= {"name", "uses", "with", "run", "shell", "env"}, sorted(step)
+    setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
+    assert setup["with"] == {"python-version": "3.12"}
+    assert list(document["on"]) == ["workflow_dispatch"]
     assert document["concurrency"]["cancel-in-progress"] is False
     assert f"git+https://github.com/{e2e.TOOL_REPOSITORY}@" in install_step["run"]
 
