@@ -1,0 +1,18 @@
+# UpstreamSync end-to-end target (dedicated test data)
+
+This repository is **test data only** for the UpstreamSync end-to-end acceptance. It is
+created and reused by `e2e/e2e.py prepare`; the issues and the remote `upstream-state` ref
+here are disposable.
+
+- the marker file `UPSTREAMSYNC-E2E-MARKER` identifies it as a repository the tooling may
+  reuse; it is never adopted, deleted or made private/public by the scripts
+- `upstream-sync.toml` configures the scanner: a cloud scan owner, a local execution owner
+  and the remote ledger (`state_mode = "remote"`)
+- `.github/workflows/e2e-scan.yml` is a manual caller of the reusable workflow
+  `Shawlaw/UpstreamSync/.github/workflows/watch.yml`, pinned to commit `{{TOOL_SHA}}`
+
+The configuration and the workflow are rendered from `e2e/target/*.tmpl`; edit those
+templates, not this repository, and re-run `e2e/e2e.py prepare`.
+
+Do not store secrets or private material in this repository. The workflow's
+`STATE_TOKEN` secret is configured once by the operator (see `e2e/README.md`).

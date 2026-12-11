@@ -1,0 +1,55 @@
+# UpstreamSync end-to-end SECOND caller (test target only).
+#
+# Identical to e2e-scan.yml except for the workflow name and its concurrency group. The
+# reusable workflow serialises ordinary callers, so a second caller with a DIFFERENT group is
+# the only way to start two real apply runs at the same moment and exercise the ledger's own
+# single-writer lease: one run must fail fast with exit 6 (lease conflict) and no duplicate
+# issue may exist afterwards.
+#
+# The group must differ from BOTH the first caller's `upstream-sync-<owner/repo>` and the
+# called workflow's `upstream-sync-watch-<owner/repo>` (GitHub cancels a run that holds a group
+# its called workflow also declares).
+name: e2e-scan-b
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run plans with read-only API calls; apply writes issues and advances the ledger."
+        required: false
+        type: choice
+        default: "dry-run"
+        options:
+          - dry-run
+          - apply
+      tool_ref:
+        description: "Full 40-character commit SHA of Shawlaw/UpstreamSync to install."
+        required: true
+        type: string
+      verbose:
+        description: "Print the full scan report instead of only the summary counts."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "upstream-sync-e2e-second-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: upstream-sync second caller ({{TARGET_REPOSITORY}})
+    permissions:
+      contents: read
+      issues: write
+    uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{{TOOL_SHA}}
+    with:
+      config_path: upstream-sync.toml
+      mode: ${{ inputs.mode }}
+      tool_ref: "${{ inputs.tool_ref }}"
+      verbose: ${{ inputs.verbose }}
+    secrets:
+      state_token: ${{ secrets.STATE_TOKEN }}

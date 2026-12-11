@@ -1,0 +1,55 @@
+name: e2e-scan
+
+# Manual caller of the reusable UpstreamSync scan workflow, used only by the two dedicated
+# end-to-end test repositories. Rendered by `e2e/e2e.py prepare` from
+# `e2e/target/e2e-scan.yml.tmpl`.
+#
+# The pinned SHA below is the tool commit the acceptance is run against: the reusable
+# workflow installs that exact commit, so the code cannot drift between runs.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run plans with read-only API calls; apply writes issues and advances the ledger."
+        required: false
+        type: choice
+        default: "dry-run"
+        options:
+          - dry-run
+          - apply
+      tool_ref:
+        description: "Full 40-character commit SHA of Shawlaw/UpstreamSync to install."
+        required: true
+        type: string
+      verbose:
+        description: "Print the full scan report instead of only the summary counts."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The caller serialises its own runs with `upstream-sync-<owner/repo>`; it must not reuse
+# the called workflow's group (`upstream-sync-watch-<owner/repo>`), which GitHub cancels as
+# a top-level/called-workflow concurrency deadlock before any job record exists.
+concurrency:
+  group: "upstream-sync-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: upstream-sync ({{TARGET_REPOSITORY}})
+    # The caller job's permissions are the upper bound for the called workflow; only the
+    # called apply job grants itself `issues: write`.
+    permissions:
+      contents: read
+      issues: write
+    uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{{TOOL_SHA}}
+    with:
+      config_path: upstream-sync.toml
+      mode: ${{ inputs.mode }}
+      tool_ref: "${{ inputs.tool_ref }}"
+      verbose: ${{ inputs.verbose }}
+    secrets:
+      state_token: ${{ secrets.STATE_TOKEN }}

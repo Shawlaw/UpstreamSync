@@ -1,0 +1,27 @@
+# UpstreamSync configuration — end-to-end target (dedicated test data).
+#
+# Rendered by `e2e/e2e.py prepare` from `e2e/target/upstream-sync.toml.tmpl`; edit the
+# template, not the repository.
+#
+#   repository       this dedicated test repository receives the contract issues
+#   scan_owner       cloud: the scan runs in GitHub Actions (the reusable workflow)
+#   execution_owner  local: the example local consumer may claim the queue
+#   state_mode       remote: the ledger lives on the dedicated upstream-state ref
+#   baseline         head: the first scan pins the observed head instead of turning the
+#                    whole upstream history into tasks
+schema_version = "1.0.0"
+repository = "{{TARGET_REPOSITORY}}"
+scan_owner = "cloud"
+execution_owner = "local"
+priority = "P2"
+state_mode = "remote"
+
+[watch]
+interval_hours = 6
+
+[[upstream]]
+id = "e2e-upstream"
+repository = "{{UPSTREAM_REPOSITORY}}"
+ref = "refs/heads/main"
+track = ["commits", "releases", "security"]
+baseline = "head"

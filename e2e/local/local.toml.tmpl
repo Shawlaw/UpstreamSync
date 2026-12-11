@@ -1,0 +1,27 @@
+# UpstreamSync configuration — end-to-end local topology (dedicated test data).
+#
+# Rendered by `e2e/e2e.py local-flow` from `e2e/local/local.toml.tmpl`. The scan and the
+# example consumer run on one machine against the dedicated test repositories, with a
+# throw-away local SQLite ledger (never presented as the remote one).
+#
+#   repository       the dedicated test repository that receives the issues
+#   scan_owner       local: this machine runs `scan --apply`
+#   execution_owner  local: this machine's example consumer may claim the queue
+#   state_mode       local: a throw-away SQLite ledger beside the state path
+#   baseline         explicit: the flow passes --baseline e2e-upstream=<sha of v0.1.0>
+schema_version = "1.0.0"
+repository = "{{TARGET_REPOSITORY}}"
+scan_owner = "local"
+execution_owner = "local"
+priority = "P3"
+state_mode = "local"
+
+[watch]
+interval_hours = 6
+
+[[upstream]]
+id = "e2e-upstream"
+repository = "{{UPSTREAM_REPOSITORY}}"
+ref = "refs/heads/main"
+track = ["commits", "releases", "security"]
+baseline = "explicit"

@@ -38,6 +38,51 @@ require the operator's explicit authorization.
   executor, cloud/remote + execution disabled) are exercised end to end with the real CLI and a
   real consumer subprocess against an in-memory transport. One authoritative local Dispatcher
   with its shared claim store is supported; cross-machine distributed leases are not claimed.
+- **Repeatable real end-to-end acceptance** (`e2e/`): a standard-library orchestrator
+  (`e2e/e2e.py`) for the two dedicated GitHub test repositories
+  `Shawlaw/UpstreamSync-E2E-Upstream` and `Shawlaw/UpstreamSync-E2E-Target`. It enforces an exact
+  repository allowlist before every mutating operation, refuses a foreign or unmarked non-empty
+  repository instead of overwriting it, never reads, prints or stores a token value (the only
+  secret-related command is a names-only `gh secret list`, and every `gh` call pins the API host),
+  renders the target files from `e2e/target/*.tmpl` with a validated pinned SHA, dispatches and
+  re-verifies real Actions dry runs and applies, exercises the local topology, the remote export, the
+  ledger single-writer lease (the manual interruption harness racing an ordinary apply, plus the
+  separate fact that the called workflow's own group serialises two ordinary callers), the crash
+  window of an interrupted apply and its later recovery, and the safe negative
+  scenarios, and writes a JSON plus a Markdown evidence file under `out/e2e/`. The interruption
+  workflow converts the millisecond timer to GNU timeout's seconds form (a real run rejected
+  `<n>ms` with exit `125` before the scan ran) and prints a small CLI error envelope, so a lease
+  refusal is visible in the log; the `interrupt` row is `REAL` only when the kill lands in the crash
+  window and the `interrupt-recovery` row only after a later apply exits `0` with `created=0`, a
+  record for every issue and no duplicate. The negative phase
+  records what the product actually does: outside/inside envelope edits fail `export` with exit `3`
+  (reconcile `0`/`6`), a closed issue is an `issue-closed` export skip (`0`), and a byte-identical
+  forged envelope is `task-id-duplicated` drift (reconcile `6`, export `0`). The history-rewrite
+  row now records the product's observed behaviour instead of the old assumption: a dry run exits
+  `0` with `planned=1` and the `force-push` anomaly on the commits stream, an apply creates one
+  `upstream.history-reset` issue and then blocks with scan exit `6` while the commits cursor stays
+  put, and after the restore a dry run is clean (`planned=0`, `anomaly: none`). The rewrite is
+  reversible by construction: the old head is pushed to a backup ref before the amend, the restore
+  force-pushes that ref with `--force-with-lease=main:<after>` and deletes it only after the old
+  head is back; a failed restore records the `before`/`after` SHAs and the manual commands in the
+  artefact. `advance-upstream --tag`
+  publishes the annotated tag's GitHub Release as well, because the product's release stream reads
+  `release:<id>` objects and a bare tag is not a release event. `remote-export` resolves its
+  configuration from the path `prepare` recorded. Every subprocess has a bounded default timeout
+  (120 s) that maps to a network failure (exit `4`) instead of hanging a phase, and the runbook
+  states that the local topology must run last: against a shared target it leaves exactly one
+  expected `issue-without-record` finding, which `collect` tolerates for later rows and which can
+  never hide another finding. Every acceptance row
+  is derived by the tooling from this acceptance session's own phase artefacts and classified
+  `REAL`, `MOCK`, `BLOCKED` or `NOT TESTED`: a dry run never satisfies an apply row,
+  `planned=0, created=0` is never issue creation, a failed negative scenario or an undetected
+  history rewrite is never `REAL`, an older run is never accepted, and a local ledger is never
+  presented as the remote one. A runbook (`e2e/README.md`, entry point `docs/e2e.md`) documents the
+  phase order, the manual fine-grained `STATE_TOKEN` secret step, adoption of a hand-made test
+  repository, troubleshooting and teardown; offline tests cover the allowlist, templates, log
+  parsers and classifier. `prepare` is idempotent and non-destructive on the current real state: a
+  hand-made repository is adopted once its marker file is committed, an existing upstream is never
+  re-seeded or force-pushed, and the rendered target files are replaced only when they differ.
 
 ### Fixed
 
