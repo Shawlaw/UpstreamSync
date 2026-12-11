@@ -105,9 +105,9 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 | 7 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | duplicate suppression: the same range creates no second issue |
 | 8 | after `python e2e/e2e.py advance-upstream --commits 1`: `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | the manual interruption harness (`e2e-interrupt.yml`, outside the called workflow's watch group) and an ordinary apply are dispatched together: exactly one scan creates the task and the other is refused by the ledger writer lease with exit `6`, with no duplicate task id. `--callers` additionally records the separate serialisation observation |
 | 9 | `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms 25000`, then after the observation `python e2e/e2e.py recover --tool-sha <SHA> --lease-wait-seconds 900` | a real `scan --apply` killed by `timeout -s KILL` (a `25000` timer lands after the issue is created but before the record on the current state); `interrupt` records the crash window (an intent without a record or a record without an issue). `recover` polls the ordinary recovery apply until the dead writer's 900 s lease expires: recovery exits `0` with `created=0`, no duplicate task id, and `reconcile` has a record for every task issue |
-| 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts |
+| 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts. **Run this phase after every remote-ledger phase**: it leaves one issue the remote ledger does not know, so remote `reconcile` then reports exactly one expected `issue-without-record` finding |
 | 11 | `python e2e/e2e.py remote-export` | `export` from the **remote** ledger (`0` with at least one recovered task), `reconcile` (`0` or `6` drift; any other code is a failure) and the example consumer claim (`0` with hand-off artefacts). `--config` is optional: the default is the path `prepare` recorded in `prepare.json`. A non-zero export is a failure, never a blocked row |
-| 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must be *detected* (`rebaseline-required`, scan exit `6`) and then restored |
+| 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must show the observed product behaviour (dry run exit `0` with `planned=1` and `anomaly: force-push`; apply creates one `upstream.history-reset` issue and the stream blocks with exit `6`, cursor unchanged) and then be restored cleanly (`planned=0`, `anomaly: none`) |
 | 13 | `python e2e/e2e.py collect --out out/e2e` | writes the JSON and Markdown evidence under `out/e2e/`: runs, issue numbers/URLs, the `upstream-state` ref revision and one evidence class per acceptance row. Every run-backed row is derived from this session's phase artefact and re-verified through the API; an older run is never accepted |
 
 Every phase re-checks the allowlist. `prepare` additionally refuses unless `gh api user` reports the
@@ -134,16 +134,20 @@ product actually did on the real repositories:
 | inside-envelope | one hex character of the task id changed inside the envelope | exit `3` | exit `6` (drift) |
 | closed-issue | the recorded issue is closed | exit `0` with an `issue-closed` skip | exit `0` |
 | forged-envelope | a **byte-identical** copy of the recorded issue body in a new issue (`gh issue create --body-file`, LF) | exit `0`; the forged carrier is ignored and the same task count is returned | exit `6` with finding `task-id-duplicated` (the suggested action asks the operator to close the duplicate by hand) |
-| history-rewrite | only with `--rewrite-upstream`: one amended head commit force-pushed | run is read-only until restored | the scan dry run reports `rebaseline-required` (exit `6`) before the old head is restored |
+| history-rewrite | only with `--rewrite-upstream`: one amended head commit force-pushed (same tree, same parent), then restored | dry run exit `0` with `planned=1`; in the verbose report the commits stream shows `anomaly: "force-push"` and the cursor stays at the old SHA. An apply creates exactly one issue labelled `upstream.history-reset` (title "Re-baseline … after an upstream history rewrite") and the stream then blocks with scan exit `6` while the commits cursor remains unchanged | after the restore the dry run is clean again: exit `0`, `planned=0`, `anomaly: "none"`, "no new commits since <old sha>" |
 
 The forged scenario follows the by-hand sequence exactly: read the recorded issue's body, create a
 new issue with a byte-identical copy, verify the copy byte-for-byte, export (exit `0`, task count
 unchanged), reconcile (exit `6` with `task-id-duplicated`), then close the forged issue and clear its
 body and reconcile again (`0`). Nothing is cleared before the reconcile observation. Only when
 `--rewrite-upstream` is passed does `negative` amend one upstream head commit and force-push it with a
-lease, run the real read-only scanner plan to observe the documented `rebaseline-required` detection,
-then force-push the recorded old SHA back and confirm the plan is clean again (`0`). Without the flag
-that row is reported `BLOCKED` and the operator action is named.
+lease. **The rewrite is reversible by construction**: before amending, the old head is pushed to
+`refs/heads/e2e-backup-before-rewrite`; the clone must contain the old commit (`git cat-file -e`);
+the restore force-pushes `refs/heads/e2e-backup-before-rewrite:refs/heads/main` with
+`--force-with-lease=main:<after>` and deletes the backup ref only after `main` verifiably points at
+the old SHA. If the automatic restore fails, the backup ref is kept and the artefact records the
+`before`/`after` SHAs plus the exact manual commands - a rewritten repository is never left without a
+recorded artefact. Without the flag that row is reported `BLOCKED` and the operator action is named.
 
 `concurrency` races the **manual interruption harness** (`e2e-interrupt.yml`, a workflow that does not
 call the reusable workflow and therefore is not in its concurrency group) against an ordinary
@@ -221,8 +225,11 @@ caller:
 * a negative scenario is only `REAL` when the phase artefact says `ok=true`, the post-mutation
   reconcile exited the *expected* code recorded by the scenario, and the post-restore reconcile
   returned `0`; a failed scenario artefact can never be `REAL`;
-* the history-rewrite row additionally requires the documented detection (`rebaseline-required`,
-  scan exit `6`); restoration alone is `NOT TESTED`;
+* the history-rewrite row additionally requires the **observed** product behaviour: dry run exit
+  `0` with `planned=1` and the `force-push` anomaly, an apply that creates exactly one
+  `upstream.history-reset` issue and blocks with exit `6` while the commits cursor stays put, the
+  restore, and a clean post-restore dry run (`planned=0`, `anomaly: none`); a restore alone is
+  `NOT TESTED`;
 * `concurrency` is only `REAL` when the manual interruption harness and an ordinary apply were
   dispatched together, exactly one scan created the expected count and exited `0`, the other exited
   `6`, and no duplicate task id exists;
@@ -250,10 +257,10 @@ demonstrated it, from its own phase artefact.
 | `apply-create` | a real Actions apply with `created` equal to the `--expect-created` that phase recorded, and the issue list containing those task issues after the baseline pin |
 | `apply-repeat` | a later verified apply phase with `planned=0, created=0` and `scan mode: apply` |
 | `remote-ledger-ref` | the `upstream-state` ref re-read through the API equals the revision the newest verified apply recorded |
-| `local-flow` | phase 10: `validate`, `dry-run`, `apply`, `status`, `export` and `consumer` exited `0`; `reconcile` exited `0` or `6` (drift reported, never repaired) |
+| `local-flow` | phase 10: `validate`, `dry-run`, `apply`, `status`, `export` and `consumer` exited `0`; `reconcile` exited `0` or `6` (drift reported, never repaired). Run after every remote-ledger phase: it leaves one expected `issue-without-record` finding on the shared target |
 | `remote-export` | phase 11: `export` exited `0` with at least one recovered task, `reconcile` exited `0` or `6`, and the consumer claimed the task (hand-off artefacts exist) |
 | `negative-*` | phase 12: each scenario was detected with its expected exit code and the state was restored |
-| `negative-rewrite` | phase 12: `rebaseline-required` was observed (exit `6`) and the old head was restored |
+| `negative-rewrite` | phase 12: the observed force-push anomaly (`planned=1`), one history-reset issue created with the cursor unchanged, then the clean post-restore state |
 | `concurrency` | phase 8: the manual harness and an apply raced; one created, one refused with exit `6`, no duplicate task id |
 | `callers-serialised` | phase 8 with `--callers`: both callers succeeded, exactly one created (the called workflow's group serialised them) |
 | `interrupt` | phase 9: the kill landed in the crash window (intent without a record or record without an issue) |
@@ -284,6 +291,19 @@ demonstrated it, from its own phase artefact.
   lease: both succeed and exactly one creates. That is recorded as `callers-serialised` with
   `--callers` and is explicitly not a lease test. The real lease race is the manual interruption
   harness (outside that group) against an ordinary apply, which `concurrency` dispatches together.
+* **The local topology must run last on a shared target.** Its local SQLite ledger creates an
+  issue the remote ledger never recorded. Against the remote ledger that is exactly one
+  `issue-without-record` finding (severity `error`, "inspect the issue: the ledger that filed it is
+  missing, or it came from another state directory"), and it remains after the issue is closed. Run
+  phase 10 after the remote-ledger phases; if it ran earlier, that one finding is expected and
+  `collect` tolerates exactly it for later rows (the local-topology `reconcile` itself already
+  accepts `0` or `6`). Any other finding is never tolerated.
+* **A failed automatic rewrite restore keeps its backup ref.** `negative --rewrite-upstream` first
+  pushes the old head to `refs/heads/e2e-backup-before-rewrite` and restores from it with
+  `--force-with-lease=main:<after>`; the ref is deleted only after `main` verifiably points at the old
+  SHA. If the restore fails, the artefact (`negative.json`) records `before`/`after` and the exact
+  manual commands, and the backup ref still exists on the upstream - use those commands, never a
+  plain force push.
 * **A bare git tag is not a release event.** The product's release stream reads GitHub **Release**
   objects (`release:<id>`); a tag without a release is correctly ignored. `advance-upstream --tag`
   therefore pushes the annotated tag **and** publishes the GitHub Release
@@ -321,6 +341,8 @@ demonstrated it, from its own phase artefact.
 | `negative ... unexpected exit codes` | inspect `out/e2e/negative.json`; restore the repository by hand before continuing |
 | `forged-envelope ... not a byte-identical copy` | GitHub returned a different body than the one copied; inspect the printed byte lengths and re-run `negative`; nothing is left behind (the forged issue is closed and cleared) |
 | `gh release view <tag> failed` | `gh auth status` must allow Releases on the upstream test repository; a release that already exists is reused, never overwritten |
+| `history-rewrite FAILED ... manual recovery` | the automatic restore failed; the backup ref `e2e-backup-before-rewrite` is kept. Run the printed manual commands (clone, fetch the backup ref, `git push --force-with-lease=main:<after>`, then delete the backup ref) and verify `main` is the recorded `before` SHA |
+| `local-flow ... issue-without-record` | expected when phase 10 ran before a remote-ledger phase: the local ledger's issue is unknown to the remote ledger. The row tolerates exactly that one finding; any other finding is a failure |
 | `the remote upstream-state ref does not exist yet` | the apply phases did not run with the `STATE_TOKEN` secret |
 | `collect ... no apply.json phase artefact for this acceptance session` | run the apply phases after the last `prepare`; `collect` only accepts this session's phase artefacts |
 | `collect ... created before this acceptance dispatched it` | a recorded run id now resolves to an older run; re-run the phase, never edit the artefact |

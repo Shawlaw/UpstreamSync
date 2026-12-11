@@ -57,10 +57,22 @@ require the operator's explicit authorization.
   record for every issue and no duplicate. The negative phase
   records what the product actually does: outside/inside envelope edits fail `export` with exit `3`
   (reconcile `0`/`6`), a closed issue is an `issue-closed` export skip (`0`), and a byte-identical
-  forged envelope is `task-id-duplicated` drift (reconcile `6`, export `0`). `advance-upstream --tag`
+  forged envelope is `task-id-duplicated` drift (reconcile `6`, export `0`). The history-rewrite
+  row now records the product's observed behaviour instead of the old assumption: a dry run exits
+  `0` with `planned=1` and the `force-push` anomaly on the commits stream, an apply creates one
+  `upstream.history-reset` issue and then blocks with scan exit `6` while the commits cursor stays
+  put, and after the restore a dry run is clean (`planned=0`, `anomaly: none`). The rewrite is
+  reversible by construction: the old head is pushed to a backup ref before the amend, the restore
+  force-pushes that ref with `--force-with-lease=main:<after>` and deletes it only after the old
+  head is back; a failed restore records the `before`/`after` SHAs and the manual commands in the
+  artefact. `advance-upstream --tag`
   publishes the annotated tag's GitHub Release as well, because the product's release stream reads
   `release:<id>` objects and a bare tag is not a release event. `remote-export` resolves its
-  configuration from the path `prepare` recorded. Every acceptance row
+  configuration from the path `prepare` recorded. Every subprocess has a bounded default timeout
+  (120 s) that maps to a network failure (exit `4`) instead of hanging a phase, and the runbook
+  states that the local topology must run last: against a shared target it leaves exactly one
+  expected `issue-without-record` finding, which `collect` tolerates for later rows and which can
+  never hide another finding. Every acceptance row
   is derived by the tooling from this acceptance session's own phase artefacts and classified
   `REAL`, `MOCK`, `BLOCKED` or `NOT TESTED`: a dry run never satisfies an apply row,
   `planned=0, created=0` is never issue creation, a failed negative scenario or an undetected
