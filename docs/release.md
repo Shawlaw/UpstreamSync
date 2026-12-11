@@ -6,10 +6,11 @@ public GitHub Actions; a developer machine never produces a release artefact.
 ## What a release is, and what it is not
 
 * **Artefacts come only from the `release` workflow.** `.github/workflows/release.yml` is
-  `workflow_dispatch` only. It checks out an existing annotated tag, builds the wheel, the sdist,
-  the SBOM and `SHA256SUMS` from that tag's committed tree, proves the wheel installs in a fresh
-  environment, signs a build-provenance attestation with its OIDC identity, and only then — on an
-  explicit `mode=publish` dispatch — creates the GitHub release from those same bytes.
+  `workflow_dispatch` only. It checks out an existing annotated tag (or, in `build-only` mode, a
+  pinned commit), builds the wheel, the sdist, the SBOM and `SHA256SUMS` from that committed tree,
+  proves the wheel installs in a fresh environment, signs a build-provenance attestation with its
+  OIDC identity, and only then — on an explicit `mode=publish` dispatch — creates the GitHub
+  release from those same bytes.
 * **No package index.** This release is not published to PyPI and the workflow contains no
   package-index step, no `twine`, no upload token and no repository secret. The wheel and the
   sdist are release assets on the GitHub release; a consumer installs from them or from the pinned
@@ -20,8 +21,28 @@ public GitHub Actions; a developer machine never produces a release artefact.
   job that forgot to declare its own permissions would have none.
 * **A local build is a smoke test, not a release.** `python tools/release.py build --out dist`
   and `python tools/release.py verify --dir dist` are how a reviewer checks the tooling on a
-  developer machine. They produce artefacts that are never released: the release workflow rebuilds
-  from the tag, and its SHA-256 values are the released ones.
+  developer machine. They produce artefacts that are never released: for a release the workflow
+  rebuilds from the tag, and the tag build's SHA-256 values are the released ones. A `ref` run
+  rebuilds from the pinned commit and publishes nothing, so its hashes are not release hashes
+  either.
+
+## Choosing the source: `tag` or `ref`
+
+A dispatch names **exactly one** source:
+
+* **`tag`** — an existing annotated tag of the form `vX.Y.Z`. This is the release path. The
+  workflow verifies the tag shape, that the tag object is annotated, that the checkout is the tag's
+  commit, and that `pyproject.toml` declares the version the tag names (without its `v`).
+* **`ref`** — a full 40-character commit SHA of `Shawlaw/UpstreamSync`. This is the **proof path**:
+  it builds, verifies, asserts `SHA256SUMS`, attests and uploads exactly as the tag path does, so
+  the pipeline can be proven before any tag exists. The workflow verifies that the input is a full
+  lowercase SHA and that the checkout is exactly that commit, and it skips **only** the
+  tag-specific checks (there is no tag to check). The attestation still binds the artefact bytes to
+  this repository, this workflow and that commit.
+
+`mode=publish` requires `tag`: a release is always an annotated tag, and a ref is refused for
+publication (the publish job additionally does not start without a tag). `mode=build-only` accepts
+either source. Giving both inputs, or neither, is refused before anything is built.
 
 ## Who may run it
 
@@ -39,7 +60,19 @@ the environment rule is the second.
    `uv.lock`), the classifier is `Development Status :: 5 - Production/Stable`, the frozen
    contract is byte-identical, and the full suite, lint and the release tooling pass on that
    commit.
-2. **Tag the reviewed commit.** First move the entries under `## [Unreleased]` in
+2. **Prove the pipeline on the reviewed commit, before any tag exists.** This runs the real build,
+   fresh-install proof, `SHA256SUMS` assertion, attestation and upload against the commit — and
+   publishes nothing:
+
+   ```console
+   gh workflow run release.yml -f mode=build-only -f ref=<full 40-character commit sha>
+   gh run list --workflow release.yml --limit 1
+   ```
+
+   The `ref` must be the full lowercase SHA. If this run fails, fix the commit or the workflow and
+   review the new commit; no tag has been created yet. The artefacts from this run are a proof of
+   the pipeline and are **not** the released ones — the release is built again from the tag.
+3. **Tag the reviewed commit.** First move the entries under `## [Unreleased]` in
    `CHANGELOG.md` into a `## [1.0.0] — <date>` section: the publish job generates the release
    notes from that section inside the sdist and refuses a version with no section instead of
    inventing notes. Then create an annotated tag on that commit, never on a branch tip that has
@@ -48,7 +81,7 @@ the environment rule is the second.
    (`git push origin v1.0.0`). The workflow refuses a lightweight tag, a tag that does not exist,
    a checkout that is not the tag's commit, and a `pyproject.toml` version that does not equal the
    tag without its `v`.
-3. **Build, verify and attest without publishing.**
+4. **Build, verify and attest the tag without publishing.**
 
    ```console
    gh workflow run release.yml -f tag=v1.0.0 -f mode=build-only
@@ -67,7 +100,7 @@ the environment rule is the second.
 
    Every file in `dist/` is attested: the wheel, the sdist, `SBOM.json` and `SHA256SUMS`. The
    attestation binds the file's bytes to this repository, this workflow file and the tag's commit.
-4. **Publish the GitHub release.** Only after step 3 was inspected:
+5. **Publish the GitHub release.** Only after step 4 was inspected:
 
    ```console
    gh workflow run release.yml -f tag=v1.0.0 -f mode=publish
@@ -78,7 +111,7 @@ the environment rule is the second.
    creates the release with `gh release create --verify-tag`, attaching every file in `dist/` and
    using release notes generated from the `CHANGELOG.md` section of that version inside the sdist.
    It never moves, replaces or deletes a tag or a release.
-5. **Record the release.** Fill the pin block in `docs/PINS.md` with the released commit, the
+6. **Record the release.** Fill the pin block in `docs/PINS.md` with the released commit, the
    contract tree SHA and the per-file hashes (`python tools/pins.py --repo-sha <commit>`), link
    the release and its attestation verification in the tracking issue, and state which builder the
    SBOM names (`python -m build` in the workflow). Update [`acceptance.md`](acceptance.md) with
@@ -88,8 +121,8 @@ the environment rule is the second.
 
 | job | runner | permissions | steps |
 |---|---|---|---|
-| `build` | `ubuntu-latest` | `contents: read`, `id-token: write`, `attestations: write` | check out the tag's commit without persisting credentials; verify the tag and the version; install the build backend; `tools/release.py build` / `verify`; assert `SHA256SUMS` covers the wheel and the sdist; attest every file in `dist/`; upload `release-dist` |
-| `publish` | `ubuntu-latest`, behind `environment: release`, `if: inputs.mode == 'publish'` | `contents: write` | download `release-dist`; `sha256sum --check --strict SHA256SUMS`; refuse an existing release; generate the notes from the sdist's `CHANGELOG.md`; `gh release create --verify-tag` with `dist/*` |
+| `build` | `ubuntu-latest` | `contents: read`, `id-token: write`, `attestations: write` | check out the tag's commit (or the pinned commit) without persisting credentials; verify the tag or the commit; install the build backend; `tools/release.py build` / `verify`; assert `SHA256SUMS` covers the wheel and the sdist; attest every file in `dist/`; upload `release-dist` |
+| `publish` | `ubuntu-latest`, behind `environment: release`, `if: inputs.mode == 'publish' && inputs.tag != ''` | `contents: write` | download `release-dist`; `sha256sum --check --strict SHA256SUMS`; refuse an existing release; generate the notes from the sdist's `CHANGELOG.md`; `gh release create --verify-tag` with `dist/*` |
 
 Top-level `permissions: {}` and `concurrency: {group: upstream-sync-release,
 cancel-in-progress: false}` are declared once; an in-flight release is never cancelled. Every
@@ -100,11 +133,15 @@ action is pinned to a full 40-character commit SHA; the release procedure's appr
 
 | step | refusal |
 |---|---|
+| source | both `tag` and `ref` are given, or neither is |
+| publish source | `mode=publish` with a `ref` (a release is always a tag) |
 | tag shape | the `tag` input is not `vX.Y.Z` |
 | tag exists | the input names a tag that is not in the repository |
 | tag kind | the input names a lightweight tag instead of an annotated one |
-| checkout | the checkout is not the tag's commit |
-| version | `pyproject.toml` declares a version the tag does not name |
+| tag checkout | the checkout is not the tag's commit |
+| tag version | `pyproject.toml` declares a version the tag does not name |
+| ref shape | the `ref` input is not a full 40-character lowercase commit SHA |
+| ref checkout | the checkout is not the requested commit |
 | build | the working tree is not the committed one (`release.py` refuses a dirty tree) |
 | verify | the wheel does not install, its version or embedded contract does not match, or a check fails (exit `3`) |
 | checksums | `SHA256SUMS` does not cover the wheel and the sdist, or a hash does not match |
@@ -114,6 +151,9 @@ action is pinned to a full 40-character commit SHA; the release procedure's appr
 
 * **No PyPI in this release.** The artefacts exist as GitHub release assets and as the attested
   build output of the tag; nothing is uploaded to a package index, and no token for one exists.
+* **A commit proof is not a release.** The `ref` path proves the pipeline and the attestation binds
+  the bytes to the commit, but nothing is published from it and it creates no tag. Only the
+  `tag` + `mode=publish` dispatch creates a release.
 * **The attestation proves provenance, not quality.** It states that this workflow built these
   bytes from this repository at this commit; it does not replace the review in step 1, and the SBOM
   is descriptive rather than an attestation of its own.
