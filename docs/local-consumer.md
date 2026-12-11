@@ -228,6 +228,17 @@ canonical target issue, or a ledger that changed under the export; exit `3` (`Co
 an envelope, schema, identity or digest mismatch. Error details name the task id and the failed
 check and never echo an issue body.
 
+Two read-side limits are documented rather than hidden:
+
+* **An absent remote document exports as an empty success (exit `0`).** On a readable non-empty
+  repository this is the documented "no state yet" case; it is not proof that the remote ledger
+  records no tasks. A missing document on a repository whose contents root the token cannot read is
+  exit `5`, never an empty stream.
+* **A record's `evidence` is not digest-checked on read.** The remote `_validate_entries` re-checks
+  `record_digest` over `evidence_digest` but does not re-derive it from the evidence map (the local
+  backend does). A hand-edited `evidence.issue_number` is therefore refused by the export chain with
+  exit `3` (contract) rather than exit `6` (state); it fails closed either way.
+
 A record whose issue is closed is the `issue-closed` skip; a second issue that happens to carry
 the same task id, or a forged envelope nobody recorded, is **ignored** by `export` (reporting it
 is `reconcile`'s job). The remote document is one snapshot: if its `revision` moves while the
@@ -241,6 +252,13 @@ re-verifies task state and the lease at claim time. The bracket assumes read mon
 the contents API is eventually consistent (`src/upstream_sync/ledger/remote.py` says so), so it is
 a best-effort detection of a concurrent writer rather than a transaction; each task is still
 anchored by its own recorded digests, and a moved revision simply restarts the export.
+
+**The issue state is evaluated at export time, not at claim time.** An issue closed between the
+`export` and the consumer's claim is still claimable from that stale pipe: the consumer re-checks
+the trusted ledger, the payload digest and the claim lease at claim time, but it makes no issue
+call, and `issue-closed` is an export-only skip. If your workflow can close an issue while a
+consumer pipe is in flight, have the executor check the issue state before starting work (or
+re-export immediately before claiming).
 
 A remote export needs only **read** access (`GITHUB_TOKEN`): the target's state ref and its
 issues. It never requires, and never reads, `UPSTREAM_SYNC_STATE_TOKEN`; a recording transport

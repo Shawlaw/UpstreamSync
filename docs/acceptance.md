@@ -51,7 +51,7 @@ list.
 | T04 | The target repository lists the dedicated `STATE_TOKEN` secret (names only) | `REAL` | `gh secret list` exited 0 and named `STATE_TOKEN` | Tool row `secret-state-token`; no secret value was read, printed or stored. |
 | T05 | A real Actions dry run succeeds with `contract OK` and the pinned install line | `REAL` | run [48712235218](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48712235218), success; contract OK; `planned=0 created=0` | Tool row `dry-run`; proves the read-only path only, it created no issue. |
 | T06 | A real Actions apply creates the expected issue and advances the remote ledger | `REAL` | run [48711995371](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711995371), success; `planned=1 created=1` | Tool row `apply-create`; created one task issue. |
-| T07 | A repeated apply creates no duplicate issue | `REAL` | run [48697902378](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378), success; `planned=0 created=0` | Tool row `apply-repeat`; duplicate suppression held. |
+| T07 | An apply after a previous creating apply creates no duplicate (it may adopt a crash-window issue) | `REAL` | run [48697902378](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378), success; `planned=1 created=0 adopted=1`: it adopted the issue created before the crash and created nothing | Tool row `apply-repeat`; the tooling records the run's own summary counts in `details`. The plain `planned=0 created=0` repeat is H05 (run `48687952097`), not this run. |
 | T08 | The remote `upstream-state` ref exists at the revision the recorded apply advanced | `NOT TESTED` | the ref now differs from what the recorded apply observed: recorded `f787b83261dc55250d617a4c0984afc1664446ee`, current `0f8bf16381c17d9cf321a4fafa24cf025bd6ae56` | Tool row `remote-ledger-ref`; later hand-driven applies moved the ref, so the tooling cannot certify the recorded revision. Creation and use of the ref are separately `REAL (hand)` in H04, H05 and H08. |
 | T09 | The local topology: validate, dry run, apply, status, export, reconcile and the example claim | `REAL` | `validate=0 dry-run=0 apply=0 status=0 export=0 consumer=0 reconcile=6` | Tool row `local-flow`; reconcile reported drift against the cloud ledger's issues without repairing it. |
 | T10 | Export, reconcile and the example claim against the remote ledger | `REAL` | the remote export recovered 2 tasks from the target issue envelopes and the consumer wrote 2 hand-off artefacts | Tool row `remote-export`. |
@@ -91,8 +91,13 @@ list.
 | N01 | A token lacking `Contents: read` on a private state repository | `NOT TESTED (real) / MOCK` | exactly one dedicated PAT exists (Contents read/write on the test target); the fail-closed behaviour (`AuthError`, exit `5`) is covered by offline tests only | Not real: the real-token scenario was not run; the class keeps both facts. |
 | N02 | GitHub API rate limiting, network faults, mid-walk failures in the export | `MOCK` | covered by offline tests with in-memory fakes; real network stalls happened during the acceptance and surfaced as bounded failures of the tooling, not as product faults | Not real: in-memory fakes only. |
 | N03 | The interruption crash window through the tooling | `NOT TESTED (tool) / REAL (hand)` | two tool-driven kills (25 s, 30 s) landed before the issue was created on a slow API day; the tool reports "the kill did not land in the crash window"; the hand-driven hit above is the real evidence | Tooling does not certify it; the class keeps the split. The hand evidence is H13-H15. |
-| N04 | Two callers through the tooling | `NOT TESTED (tool) / REAL (hand)` | one `concurrency --callers` invocation shares one unit of upstream work between the lease race and the two-caller observation; the hand-driven observation above is the real evidence | The follow-up tooling change gives the callers observation its own unit of work and the refreshed evidence now certifies `callers-serialised` as `REAL` (T17); this row records the earlier limitation and its hand evidence. |
 | N05 | A real GitHub Release created by `advance-upstream --tag` | `REAL (hand)` | the tool publishes the release; verified by hand (`gh release create v0.3.0` then apply `created=1`) | The hand evidence lists this in its "not real" table because no tool row is produced for it; its class is `REAL (hand)`. |
+
+**Earlier limitation, not a row:** the first `concurrency --callers` invocation shared one unit of
+upstream work between the lease race and the two-caller observation, so the tooling could not
+certify the two-caller row at that time. The follow-up tooling change gives that observation its
+own unit of work, and the refreshed evidence certifies it as `REAL` in T17; the earlier limitation
+is recorded here instead of as a contradictory `NOT TESTED` row.
 
 ## Row counts
 
@@ -103,14 +108,29 @@ Counted by the primary class of each row above (a composite class is also named 
 | `REAL` (tool-certified) | 14 |
 | `REAL (hand)` | 24 (H01-H23 plus N05) |
 | `MOCK` | 4 (T01, T03, T20, N02) |
-| `NOT TESTED` | 6 (T08, T18, T19, N01, N03, N04) |
+| `NOT TESTED` | 5 (T08, T18, T19, N01, N03) |
 | `BLOCKED` | 0 |
-| **total** | **48** |
+| **total** | **47** |
 
 By source: 20 tooling rows (14 `REAL`, 3 `MOCK`, 3 `NOT TESTED`), 23 hand rows (all
-`REAL (hand)`) and 5 "not real" rows (1 `NOT TESTED (real) / MOCK`, 1 `MOCK`,
-2 `NOT TESTED (tool) / REAL (hand)`, 1 `REAL (hand)`). No `REAL` row is unqualified: every
+`REAL (hand)`) and 4 "not real" rows (1 `NOT TESTED (real) / MOCK`, 1 `MOCK`,
+1 `NOT TESTED (tool) / REAL (hand)`, 1 `REAL (hand)`). No `REAL` row is unqualified: every
 tool-certified row has a tooling artefact, and every hand row is marked `REAL (hand)`.
+
+## Residual risks documented for this candidate
+
+These are accepted limitations, not open findings:
+
+1. **The example consumer evaluates the issue state at export time.** A task whose issue was
+   closed between `export` and the consumer's claim is still claimable from that stale pipe. The
+   consumer re-verifies the trusted ledger, the payload digest and the claim lease at claim time,
+   but it makes no issue call; `issue-closed` remains an export-only skip.
+2. **A remote record's `evidence` is not digest-checked on read.** A hand-edited
+   `evidence.issue_number` on the state ref is refused by the export chain with exit `3`
+   (contract) rather than exit `6` (state). It fails closed either way, and the local backend has
+   the stricter check.
+3. **An absent remote document exports as an empty success (exit `0`).** This is the documented
+   "no state yet" case, not a claim that the remote repository has no recorded tasks.
 
 ## Formal release checklist
 
@@ -121,7 +141,7 @@ before publication; an empty operator action means the item is complete for this
 |---|---|---|---|
 | 1 | Frozen contract `contracts/issue-task/v1` byte-identical (`SHA256SUMS` pin) | Done: no diff under `contracts/` | None for the candidate; a contract change needs a `v2` protocol revision and contract-owner review. |
 | 2 | Version metadata is `1.0.0rc2` in `pyproject.toml`, `upstream_sync.__version__` and `uv.lock` | Done: the version test keeps the three equal | None. |
-| 3 | Full test suite, lint, format, public-docs guard and workflow-contract tests pass on the committed head | Done on the committed head: the full suite, `ruff check`, `ruff format --check`, the public-docs/documented-commands/workflow-contract workflow tests and the contract diff all exited `0`; the suite reports 1504 passed | Re-run the same commands on the exact commit that is tagged. |
+| 3 | Full test suite, lint, format, public-docs guard and workflow-contract tests pass on the committed head | Done on the committed head: the full suite, `ruff check`, `ruff format --check`, the public-docs/documented-commands/workflow-contract workflow tests and the contract diff all exited `0`; the suite reports 1507 passed | Re-run the same commands on the exact commit that is tagged. |
 | 4 | Release tooling builds and verifies an artefact (`tools/release.py build` / `verify`) | Done on the committed head: `build` wrote the `1.0.0rc2` wheel, sdist, `SBOM.json` and `SHA256SUMS`; `verify` passed all 11 checks in a fresh pip environment | Build from the final tagged commit; verify the produced artefact. |
 | 5 | Public real-Actions acceptance (baseline, dry run, apply, issue creation, remote ledger, repeat dedup) | Done: T05-T07, H02-H06 | None. |
 | 6 | Ledger writer-lease race, caller serialisation, crash-window recovery, history rewrite, negative scenarios | Done: T11-T19, H09-H17 | None for the candidate; the tooling's own crash-window row stays `NOT TESTED` and its hand evidence is H13-H15. |
@@ -135,8 +155,10 @@ before publication; an empty operator action means the item is complete for this
 | 14 | Revision-bracket caveat documented (a range is pinned to the SHAs it was observed at) | Documented in `docs/design.md` and `docs/PINS.md` | Read the caveat before publishing the pin block; no code change. |
 | 15 | Single-Dispatcher scope documented (one authoritative local Dispatcher with its shared claim store; no cross-machine lease) | Documented in `docs/local-consumer.md` and the example README | None; it is a scope statement, not a defect. |
 | 16 | Shared-target artefact documented (a target used by two state modes keeps one `issue-without-record` finding) | Documented in `docs/runbook.md`, `docs/e2e.md` and the example README | None; reconcile reports it and never repairs it. |
-| 17 | CLI command to resolve a BLOCKED intent | Open limitation: resolution uses the audited ledger API (`Ledger.resolve_block`), as documented in `docs/runbook.md` | Decide at release: accept the documented operator procedure, or schedule a CLI wrapper as post-release work. |
-| 18 | Independent high-tier review gate | Not started | Authorize and complete the independent review of this candidate before any publication. |
+| 17 | CLI command to resolve a BLOCKED intent | Open limitation: resolution uses the audited ledger API (`Ledger.resolve_block`), as documented in `docs/runbook.md`; the operator-action workflow is now in the tree as `e2e/target/e2e-resolve-block.yml.tmpl` | Decide at release: accept the documented operator procedure, or schedule a CLI wrapper as post-release work. |
+| 18 | Independent high-tier review gate | Not complete: the first review of `96a618f` returned FAIL on RC2-F1..F3; the repairs are on this branch and a fresh review of the repaired head is required | Authorize and complete the fresh independent review before any publication. |
 | 19 | Git tag, GitHub release and package publication | Not done, by design | Give explicit publication authorization and publish the reviewed commit; `1.0.0rc2` is an internal candidate, not a release. |
 | 20 | Pin block placeholders filled with the final tag/commit values | Not done (the candidate has no tag) | Fill and verify the pin block at publication time. |
 | 21 | PyPI classifier refresh (`Development Status :: 3 - Alpha` is intentional today) | Not changed | Decide whether the publication changes the classifier; this candidate deliberately does not. |
+| 22 | Acceptance `STATE_TOKEN` (the fine-grained PAT behind the Actions secret: 7-day expiry, `Contents: read and write` on the test target only) | Open: the token is still configured so the next acceptance can reuse it | **Revoke it** now that the acceptance is complete, or rotate it before the next acceptance and confirm the replacement; automation may not rotate credentials itself. |
+| 23 | Isolated target repository for the first real consumer | Open: the consumer claims (T10, H20) ran only against the shared E2E target, which two state modes share | Provide an isolated target repository with a single state mode before any real local consumer claims from remote state; the shared E2E target is test data. |

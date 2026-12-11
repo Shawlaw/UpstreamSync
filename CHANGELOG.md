@@ -98,9 +98,21 @@ It is not a release.
   hand-verified row with its exact class, run ids and issue numbers (`REAL`, `REAL (hand)`, `MOCK`,
   `NOT TESTED`; the two `REAL` kinds are never merged), plus the formal release checklist with the
   operator actions still open. The final state is READY_FOR_RELEASE_REVIEW, not a release.
+- **The audited operator-action workflow is in the tree.** `e2e/target/e2e-resolve-block.yml.tmpl`
+  is the reviewed template for the `create-outcome-unknown` resolution the acceptance used in run
+  `48711892940`: read-only evidence first, then `Ledger.resolve_block(operator, note, evidence,
+  allow_retry)` inside Actions, then an ordinary apply. It keeps `permissions: contents: read` at
+  workflow and job level, hands `STATE_TOKEN` to the one resolve step, and never prints a token.
 
 ### Fixed
 
+- **The `apply-repeat` classifier now reports the counts it observed.** The row's justification was
+  a fixed "(planned=0, created=0)" string and its `details` were empty, while the committed evidence
+  cited the 900 s-lease recovery run (`48697902378`), which reported `planned=1 created=0 adopted=1`
+  (the adoption of the issue created before the crash). The classifier now requires `created == 0`
+  and a parseable `planned`/`adopted` summary, and prints those observed numbers in the
+  justification and the row's `details`; no number is invented. A missing summary degrades the row
+  to `NOT TESTED`. Tests cover the adoption case, a created=1 refusal and a missing summary.
 - **A non-ok scan report now explains itself in one safe sentence.** `scan --json` with a BLOCKED
   stream carried the reasons only inside `upstreams[].streams[].blocked[]`, so the reusable
   workflow's quiet summary printed "the scan stopped without a message". Every non-ok scan report
@@ -156,7 +168,8 @@ It is not a release.
   own phase artefacts: it lists 49 Actions runs and 22 issues. The tool certified 14 `REAL` rows,
   3 `MOCK` rows and left exactly 3 `NOT TESTED` rows (`remote-ledger-ref`, `interrupt`,
   `interrupt-recovery`). The operator's hand evidence adds 23 `REAL (hand)` rows and the release
-  review rows. The full matrix, with the two `REAL` kinds kept apart, is
+  review rows; the matrix has 47 counted rows (the earlier two-caller limitation is recorded as a
+  note, superseded by T17). The full matrix, with the two `REAL` kinds kept apart, is
   [`docs/acceptance.md`](docs/acceptance.md).
 - **What those rows cover:** the pinned Actions install and contract verification; real issue
   creation and remote-ledger writes; cross-runner persistence and duplicate suppression; the
@@ -182,7 +195,16 @@ It is not a release.
   was created; `interrupt` and `interrupt-recovery` stay `NOT TESTED` for the tooling, while the
   hand-driven kill, the dead-lease refusal and the later recovery are `REAL (hand)`.
 - **No CLI command to resolve a BLOCKED intent.** Resolution goes through the audited ledger API
-  (`resolve_block`) as documented in the runbook; a CLI wrapper is future work.
+  (`resolve_block`) as documented in the runbook; the reviewed operator-action workflow is
+  `e2e/target/e2e-resolve-block.yml.tmpl`, and a CLI wrapper is future work.
+- **The example consumer evaluates the issue state at export time.** An issue closed between
+  `export` and the claim is still claimable from that stale pipe; the consumer re-verifies the
+  ledger, the payload digest and the claim lease at claim time but makes no issue call.
+- **A remote record's `evidence` is not digest-checked on read.** A hand-edited issue number is
+  refused by the export chain with exit `3` (contract) rather than exit `6` (state); it fails
+  closed either way.
+- **An absent remote document exports as an empty success (exit `0`).** This is the documented
+  "no state yet" case, not proof that the remote ledger records no tasks.
 - **Maintainer-source tasks are not exported.** Their identity needs a trusted key this milestone
   does not have; they are reported as skipped instead of silently emitted.
 - **The revision bracket caveat.** A task pins the commit range it observed; a later rewrite is

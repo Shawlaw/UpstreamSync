@@ -11,7 +11,10 @@ business repository.
 * The runbook - prerequisites, the exact order of phases, the manual `STATE_TOKEN` secret step, the
   evidence classes, troubleshooting and teardown - is [`e2e/README.md`](../e2e/README.md).
 * The orchestrator is [`e2e/e2e.py`](../e2e/e2e.py); it enforces the two-repository allowlist and
-  never reads, prints or stores a token value.
+  never reads, prints or stores a token value. The target templates include the reviewed
+  `e2e-resolve-block.yml` operator action for a `create-outcome-unknown` block
+  ([`../e2e/target/e2e-resolve-block.yml.tmpl`](../e2e/target/e2e-resolve-block.yml.tmpl)); the
+  procedure is in [`runbook.md`](runbook.md).
 * The final acceptance matrix, the two `REAL` kinds (tooling and hand) and the release checklist are
   in [`acceptance.md`](acceptance.md).
 * The offline tests are [`tests/test_e2e_tools.py`](../tests/test_e2e_tools.py).

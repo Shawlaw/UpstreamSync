@@ -415,6 +415,42 @@ def test_concurrency_and_interrupt_templates(e2e) -> None:
         assert secrets <= {"STATE_TOKEN", "GITHUB_TOKEN"}, secrets
 
 
+def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> None:
+    """The operator-action workflow is reviewed code, not an untracked run:
+
+    it renders from a template, pins every action, asks for ``contents: read`` only (top level
+    and job), hands ``STATE_TOKEN`` to the one resolve step, validates the task-id shape in the
+    inline Python, and never echoes the token value.
+    """
+    rendered = e2e.render_target_files(VALID_SHA)
+    document = _yaml_workflow(rendered[".github/workflows/e2e-resolve-block.yml"])
+    assert document["name"] == "e2e-resolve-block"
+    assert document["permissions"] == {"contents": "read"}
+    assert "issues: write" not in json.dumps(document)
+    (job,) = document["jobs"].values()
+    assert job["permissions"] == {"contents": "read"}
+    assert "STATE_TOKEN" in json.dumps(job["steps"][-1]["env"])
+    assert "STATE_TOKEN" not in json.dumps(job["steps"][:-1])
+
+    token_steps = [step for step in job["steps"] if "UPSTREAM_SYNC_STATE_TOKEN" in (step.get("env") or {})]
+    assert len(token_steps) == 1, "the state token must reach exactly the resolve step"
+    resolve = token_steps[0]
+    assert resolve["name"] == "Resolve the block (audited ledger API)"
+    run = resolve["run"]
+    assert 're.fullmatch(r"task-[0-9a-f]{64}", task_id)' in run
+    assert "ledger.resolve_block(" in run
+    assert 'allow_retry=(action == "retry")' in run
+    assert 'echo "$UPSTREAM_SYNC_STATE_TOKEN"' not in run
+    assert 'echo "${UPSTREAM_SYNC_STATE_TOKEN}"' not in run
+    for step in job["steps"]:
+        action = step.get("uses")
+        if action:
+            reference = action.rsplit("@", 1)[-1]
+            assert len(reference) == 40 and reference == reference.lower(), action
+    install = next(step for step in job["steps"] if step.get("name", "").startswith("Install the tool"))
+    assert f"git+https://github.com/{e2e.TOOL_REPOSITORY}@" in install["run"]
+
+
 def _concurrency_handler(e2e, *, callers: bool, harness_code: int | None = None, apply_code: int = 0):
     """Fake GitHub for the harness/apply race (and optionally the two-caller probe)."""
     if harness_code is None:
@@ -2835,6 +2871,51 @@ def test_classifier_recovery_requires_exit_zero_created_zero_and_clean_ledger(e2
     assert _classes(e2e, created)[0] == e2e.NOT_TESTED
 
 
+def test_classifier_apply_repeat_reports_the_observed_summary(e2e) -> None:
+    """The justification and the details carry the counts the run reported, never a constant.
+
+    Run 48697902378 is the 900 s-lease recovery: it planned and adopted the issue created before
+    the crash and created nothing. That is a valid apply-after-a-creating-apply row, so the
+    classifier must say ``planned=1 ... adopted=1`` rather than the old fixed ``planned=0``.
+    """
+    adopted = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="apply",
+        exit_code=0,
+        planned=1,
+        created=0,
+        adopted=1,
+        run_conclusion="success",
+        state_mode="remote",
+        run_url="https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378",
+    )
+    evidence = e2e.classify(adopted)
+    assert evidence.klass == e2e.REAL
+    assert "planned=1, created=0, adopted=1" in evidence.justification
+    assert "adopted, not duplicated" in evidence.justification
+    assert evidence.details == {"summary": {"planned": 1, "created": 0, "adopted": 1}}
+
+    plain = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="apply",
+        exit_code=0,
+        planned=0,
+        created=0,
+        adopted=0,
+        run_conclusion="success",
+        state_mode="remote",
+    )
+    evidence = e2e.classify(plain)
+    assert evidence.klass == e2e.REAL
+    assert "planned=0, created=0, adopted=0" in evidence.justification
+    assert "duplicate suppression held" in evidence.justification
+    assert evidence.details == {"summary": {"planned": 0, "created": 0, "adopted": 0}}
+
+
 def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
     duplicated = e2e.Observation(
         row="apply-repeat",
@@ -2842,7 +2923,9 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         executed=True,
         scan_mode="apply",
         exit_code=0,
+        planned=1,
         created=1,
+        adopted=0,
         run_conclusion="success",
     )
     assert _classes(e2e, duplicated)[0] == e2e.NOT_TESTED
@@ -2852,7 +2935,9 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         executed=True,
         scan_mode="apply",
         exit_code=0,
+        planned=0,
         created=0,
+        adopted=0,
         run_conclusion="success",
         state_mode="remote",
     )
@@ -2863,13 +2948,34 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         executed=True,
         scan_mode="dry-run",
         exit_code=0,
+        planned=0,
         created=0,
+        adopted=0,
         run_conclusion="success",
         state_mode="remote",
     )
     klass, justification = _classes(e2e, dry_run)
     assert klass == e2e.NOT_TESTED
     assert "dry run" in justification
+
+
+def test_classifier_apply_repeat_rejects_a_missing_summary(e2e) -> None:
+    """No parseable planned/adopted summary means the no-duplicate claim is unproven."""
+    observation = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="apply",
+        exit_code=0,
+        planned=None,
+        created=0,
+        adopted=None,
+        run_conclusion="success",
+        state_mode="remote",
+    )
+    klass, justification = _classes(e2e, observation)
+    assert klass == e2e.NOT_TESTED
+    assert "no parseable planned/adopted summary" in justification
 
 
 def test_classifier_ledger_ref_is_real_only_when_the_ref_was_read(e2e) -> None:

@@ -59,7 +59,7 @@ The two dedicated repositories can exist before this tooling does. They were in 
 first, and the operator then committed the marker file into each of them by hand (upstream head
 `74de58e`, target head `a8d5848` at the time of writing). `prepare` **adopts** such a repository: it
 reads the existing upstream history and never rewrites it, and it replaces only the marker plus the
-files it renders from `e2e/target/*.tmpl` (README, `upstream-sync.toml`, the three workflow files),
+files it renders from `e2e/target/*.tmpl` (README, `upstream-sync.toml`, the four workflow files),
 with a normal commit and push only when those bytes differ.
 
 For a repository that does not carry the marker yet, do this once by hand (exactly the step the
@@ -86,8 +86,9 @@ overwritten.
 * the target files are rendered from `e2e/target/*.tmpl` and committed plus pushed **only when the
   bytes differ** from what the repository already contains; a matching checkout reports
   `changed=false` and pushes nothing. The templates are `README.md.tmpl`, `upstream-sync.toml.tmpl`,
-  `e2e-scan.yml.tmpl`, `e2e-scan-b.yml.tmpl` (the second caller) and `e2e-interrupt.yml.tmpl` (the
-  interruption harness).
+  `e2e-scan.yml.tmpl`, `e2e-scan-b.yml.tmpl` (the second caller), `e2e-interrupt.yml.tmpl` (the
+  interruption harness) and `e2e-resolve-block.yml.tmpl` (the audited operator action for a
+  `create-outcome-unknown` block).
 
 ## The exact order of phases
 
@@ -391,6 +392,12 @@ What remains and why:
   for the report; delete it to start from a clean work directory.
 * the workflow runs stay in the target repository's Actions history; they are the run URLs cited by
   the evidence file.
+* the acceptance `STATE_TOKEN` is a **manual operator credential**: a fine-grained PAT with
+  `Contents: read and write` on the test target and a 7-day expiry, stored as an Actions secret
+  (only its name is ever read by the tooling). The acceptance does not revoke or rotate it. When the
+  acceptance is finished, the operator must **revoke it, or rotate it before the next acceptance and
+  confirm the replacement**; automation may not rotate credentials itself. See the release
+  checklist in [`docs/acceptance.md`](../docs/acceptance.md).
 
 To start over from scratch, delete the Issues and the `upstream-state` ref in the target repository
 and the tags/commits in the upstream repository by hand (or delete and re-create both dedicated
