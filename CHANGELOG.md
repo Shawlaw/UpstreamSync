@@ -47,7 +47,13 @@ require the operator's explicit authorization.
   renders the target files from `e2e/target/*.tmpl` with a validated pinned SHA, dispatches and
   re-verifies real Actions dry runs and applies, exercises the local topology, the remote export, the
   ledger single-writer lease (two callers), an interrupted-apply recovery and the safe negative
-  scenarios, and writes a JSON plus a Markdown evidence file under `out/e2e/`. Every acceptance row
+  scenarios, and writes a JSON plus a Markdown evidence file under `out/e2e/`. The negative phase
+  records what the product actually does: outside/inside envelope edits fail `export` with exit `3`
+  (reconcile `0`/`6`), a closed issue is an `issue-closed` export skip (`0`), and a byte-identical
+  forged envelope is `task-id-duplicated` drift (reconcile `6`, export `0`). `advance-upstream --tag`
+  publishes the annotated tag's GitHub Release as well, because the product's release stream reads
+  `release:<id>` objects and a bare tag is not a release event. `remote-export` resolves its
+  configuration from the path `prepare` recorded. Every acceptance row
   is derived by the tooling from this acceptance session's own phase artefacts and classified
   `REAL`, `MOCK`, `BLOCKED` or `NOT TESTED`: a dry run never satisfies an apply row,
   `planned=0, created=0` is never issue creation, a failed negative scenario or an undetected

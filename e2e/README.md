@@ -99,14 +99,14 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 | 1 | `python e2e/e2e.py prepare --tool-sha <SHA>` | creates-or-reuses both repositories (idempotent; a hand-made one is adopted once the marker is committed, and a non-empty repository without the marker is refused), seeds only an empty upstream (commits + `v0.1.0` + `v0.2.0`), renders and pushes the target files from `e2e/target/*.tmpl` only when they differ |
 | 2 | `python e2e/e2e.py dry-run --tool-sha <SHA>` | first-baseline dry run: real read-only API calls, `contract OK`, the pinned install line, `planned=0, created=0` |
 | 3 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | the first apply pins the remote ledger (a `baseline = "head"` first scan plans nothing) |
-| 4 | `python e2e/e2e.py advance-upstream --commits 1 --tag v0.3.0` | adds real upstream history (and a tag) after the pinned baseline |
+| 4 | `python e2e/e2e.py advance-upstream --commits 1 --tag v0.3.0` | adds real upstream history, creates the annotated tag **and publishes the GitHub Release for it** (a bare tag is not a release event for the product's `release:<id>` stream) |
 | 5 | `python e2e/e2e.py dry-run --tool-sha <SHA>` | the plan is no longer empty: `planned>0, created=0` |
-| 6 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 1` | **real issue creation** plus the remote ledger CAS |
+| 6 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 2` | **real issue creation** plus the remote ledger CAS: the new commit range and the published release produce two tasks when both streams are tracked |
 | 7 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | duplicate suppression: the same range creates no second issue |
-| 8 | `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | two callers (distinct concurrency groups) dispatched at the same moment: exactly one apply creates the issue and the other is refused by the ledger writer lease with `scan exit code: 6`, with no duplicate task id |
+| 8 | after `python e2e/e2e.py advance-upstream --commits 1`: `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | two callers (distinct concurrency groups) dispatched at the same moment: exactly one apply creates the issue and the other is refused by the ledger writer lease with `scan exit code: 6`, with no duplicate task id |
 | 9 | `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms 800 --recover` | a real `scan --apply` killed mid-flight by `timeout -s KILL`, then a normal recovery apply: recovery exits `0`, no duplicate task id, and `reconcile` has a record for every task issue |
 | 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts |
-| 11 | `python e2e/e2e.py remote-export --config out/e2e/target/upstream-sync.toml` | `export` from the **remote** ledger (`0` with at least one recovered task), `reconcile` (`0` or `6` drift; any other code is a failure) and the example consumer claim (`0` with hand-off artefacts). A non-zero export is a failure, never a blocked row |
+| 11 | `python e2e/e2e.py remote-export` | `export` from the **remote** ledger (`0` with at least one recovered task), `reconcile` (`0` or `6` drift; any other code is a failure) and the example consumer claim (`0` with hand-off artefacts). `--config` is optional: the default is the path `prepare` recorded in `prepare.json`. A non-zero export is a failure, never a blocked row |
 | 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must be *detected* (`rebaseline-required`, scan exit `6`) and then restored |
 | 13 | `python e2e/e2e.py collect --out out/e2e` | writes the JSON and Markdown evidence under `out/e2e/`: runs, issue numbers/URLs, the `upstream-state` ref revision and one evidence class per acceptance row. Every run-backed row is derived from this session's phase artefact and re-verified through the API; an older run is never accepted |
 
@@ -121,13 +121,25 @@ SHA, `scan exit code: 0`, the expected `scan mode:` (the line is required), the 
 artefacts are bound to the `prepare` session and record the dispatch instant and run id; `collect`
 re-reads each recorded run and its log from the API and rejects a run created before that dispatch.
 
-`negative` requires a task issue from phase 6. It edits an issue body outside the machine envelope
-(inert prose) and inside it (a corrupted task id, which must be reported as drift), closes and
-reopens the issue, creates and removes a forged copied envelope, and - only when
-`--rewrite-upstream` is passed - amends one upstream head commit and force-pushes it with a lease,
-runs the real read-only scanner plan to observe the documented `rebaseline-required` detection
-(exit `6`), then force-pushes the recorded old SHA back and confirms the plan is clean again (`0`).
-Without the flag that row is reported `BLOCKED` and the operator action is named.
+`negative` requires a task issue from phase 6. It runs the safe mutations and records what the
+product actually did on the real repositories:
+
+| scenario | mutation | observed `export` | observed `reconcile` |
+|---|---|---|---|
+| outside-envelope | prose prepended before the machine envelope | exit `3` (the whole-body digest check fails closed) | exit `0` |
+| inside-envelope | one hex character of the task id changed inside the envelope | exit `3` | exit `6` (drift) |
+| closed-issue | the recorded issue is closed | exit `0` with an `issue-closed` skip | exit `0` |
+| forged-envelope | a **byte-identical** copy of the recorded issue body in a new issue (`gh issue create --body-file`, LF) | exit `0`; the forged carrier is ignored and the same task count is returned | exit `6` with finding `task-id-duplicated` (the suggested action asks the operator to close the duplicate by hand) |
+| history-rewrite | only with `--rewrite-upstream`: one amended head commit force-pushed | run is read-only until restored | the scan dry run reports `rebaseline-required` (exit `6`) before the old head is restored |
+
+The forged scenario follows the by-hand sequence exactly: read the recorded issue's body, create a
+new issue with a byte-identical copy, verify the copy byte-for-byte, export (exit `0`, task count
+unchanged), reconcile (exit `6` with `task-id-duplicated`), then close the forged issue and clear its
+body and reconcile again (`0`). Nothing is cleared before the reconcile observation. Only when
+`--rewrite-upstream` is passed does `negative` amend one upstream head commit and force-push it with a
+lease, run the real read-only scanner plan to observe the documented `rebaseline-required` detection,
+then force-push the recorded old SHA back and confirm the plan is clean again (`0`). Without the flag
+that row is reported `BLOCKED` and the operator action is named.
 
 `concurrency` dispatches the first caller (`e2e-scan.yml`) and the second caller
 (`e2e-scan-b.yml`) back to back. The second caller uses a different concurrency group, so both jobs
@@ -136,6 +148,13 @@ exit `6` (or, if the ledger lease makes the second run wait, both runs are recor
 the row is `NOT TESTED`). A kill after the lease was taken in `interrupt` leaves that 900 s lease
 held, so the recovery apply may legitimately answer exit `6` until it expires; the row is then
 `NOT TESTED` and the operator re-runs `--recover` after the lease expires.
+
+**Cross-runner evidence (observed).** Two applies of the same configuration on different runners
+(runs [48687952097](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48687952097) and
+[48687830285](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48687830285)) both
+reported `planned=0, created=0`: the second runner read the pinned baseline from the remote
+`upstream-state` document instead of planning the same range again. That is the cloud-scanner
+topology working as designed — the ledger, not the runner's disk, is the source of truth.
 
 ## The secret-configuration step
 
@@ -234,8 +253,17 @@ demonstrated it, from its own phase artefact.
   start, but if the ledger makes the second apply wait until the first finished, both runs may exit
   `0` (the second with `created=0`). That is recorded as observed and the `concurrency` row is
   `NOT TESTED`; only one creating run plus one `scan exit code: 6` refusal is accepted.
+* **A bare git tag is not a release event.** The product's release stream reads GitHub **Release**
+  objects (`release:<id>`); a tag without a release is correctly ignored. `advance-upstream --tag`
+  therefore pushes the annotated tag **and** publishes the GitHub Release
+  (`gh release create <tag> --title <tag> --notes "E2E test release"`), guarded by the allowlist and
+  never overwriting an existing release (an existing one is reused). Phase 6 expects **two** created
+  tasks when the advance added one commit and one release; a run that sees only one task means the
+  release was not published (or the release stream was not tracked).
 * **A dry run writes no state.** Every Actions dry run before the first apply shows the
   first-baseline plan (`planned=0, created=0`); that is expected and is never counted as creation.
+  A later apply on a different runner also reports `planned=0, created=0` because it reads the pinned
+  baseline from the remote ledger (observed in real runs 48687952097 and 48687830285).
 * **Commit SHAs are recorded, not fixed.** The seeded upstream's SHAs depend on the commit
   timestamps, so every phase prints and stores them in `out/e2e/prepare.json`. The hand-performed
   first run's SHAs (`1fb0393...` and `9b7e01c...`) and the hand-created repository heads
@@ -260,6 +288,8 @@ demonstrated it, from its own phase artefact.
 | `the workflow ran mode='dry-run' but this acceptance row is 'apply'` | the acceptance row and the dispatch disagree; re-run the phase |
 | `negative ... no task issue exists` | run phases 1-6 first; the negative scenarios edit the issue an apply created |
 | `negative ... unexpected exit codes` | inspect `out/e2e/negative.json`; restore the repository by hand before continuing |
+| `forged-envelope ... not a byte-identical copy` | GitHub returned a different body than the one copied; inspect the printed byte lengths and re-run `negative`; nothing is left behind (the forged issue is closed and cleared) |
+| `gh release view <tag> failed` | `gh auth status` must allow Releases on the upstream test repository; a release that already exists is reused, never overwritten |
 | `the remote upstream-state ref does not exist yet` | the apply phases did not run with the `STATE_TOKEN` secret |
 | `collect ... no apply.json phase artefact for this acceptance session` | run the apply phases after the last `prepare`; `collect` only accepts this session's phase artefacts |
 | `collect ... created before this acceptance dispatched it` | a recorded run id now resolves to an older run; re-run the phase, never edit the artefact |

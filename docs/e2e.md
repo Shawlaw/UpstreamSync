@@ -20,7 +20,7 @@ $ python e2e/e2e.py guard
 $ python e2e/e2e.py prepare --tool-sha <full-commit-sha>
 $ python e2e/e2e.py dry-run --tool-sha <full-commit-sha>
 $ python e2e/e2e.py apply --tool-sha <full-commit-sha> --expect-created 0
-$ python e2e/e2e.py advance-upstream --commits 1 --tag v0.3.0
+$ python e2e/e2e.py advance-upstream --commits 1 --tag v0.3.0   # tag + GitHub Release
 $ python e2e/e2e.py apply --tool-sha <full-commit-sha> --expect-created 1
 $ python e2e/e2e.py concurrency --tool-sha <full-commit-sha> --expect-created 1
 $ python e2e/e2e.py interrupt --tool-sha <full-commit-sha> --kill-after-ms 800 --recover
