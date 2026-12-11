@@ -208,20 +208,22 @@ jobs:
           sha256sum --check --strict SHA256SUMS
 
       - name: Refuse when a release already exists for the tag
-        # `gh api` is used instead of `gh release view` so the HTTP status distinguishes "no
-        # release yet" (404, continue) from "a release exists" (200, refuse) and from anything
-        # that cannot be proven either way (refuse). The tag itself is never moved or deleted.
+        # `gh api --include` prints the HTTP status line, so the status distinguishes "no release
+        # yet" (404, continue) from "a release exists" (200, refuse) and from anything that cannot
+        # be proven either way (refuse). The body is captured but never printed: a 404 body names
+        # no private data, and the error stream is shown only when the refusal is unprovable. The
+        # tag itself is never moved or deleted.
         env:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          headers="$RUNNER_TEMP/release-lookup.headers"
+          response="$RUNNER_TEMP/release-lookup.txt"
           errors="$RUNNER_TEMP/release-lookup.stderr"
           lookup_status=0
-          gh api --include --silent "repos/${GH_REPO}/releases/tags/${TAG}" > "$headers" 2> "$errors" || lookup_status=$?
-          http_status="$(awk '/^HTTP\/[0-9.]+ [0-9]{3}/{code=$2} END{print code}' "$headers")"
+          gh api --include "repos/${GH_REPO}/releases/tags/${TAG}" > "$response" 2> "$errors" || lookup_status=$?
+          http_status="$(awk '/^HTTP\/[0-9.]+ [0-9]{3}/{code=$2} END{print code}' "$response")"
           case "$http_status" in
             404)
               echo "no release exists for $TAG; publishing may continue"

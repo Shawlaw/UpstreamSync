@@ -669,9 +669,9 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         "no-secret",
         "          GH_TOKEN: ${{ github.token }}\n          GH_REPO: ${{ github.repository }}\n"
-        "        run: |\n          set -euo pipefail\n          headers=",
+        "        run: |\n          set -euo pipefail\n          response=",
         "          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n          GH_REPO: ${{ github.repository }}\n"
-        "        run: |\n          set -euo pipefail\n          headers=",
+        "        run: |\n          set -euo pipefail\n          response=",
         "must reference no repository secret",
     ),
     Mutation(
