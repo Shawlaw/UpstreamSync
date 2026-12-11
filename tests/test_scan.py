@@ -79,6 +79,7 @@ def _config(
     scan_owner: str = "local",
     execution_owner: str = "disabled",
     upstream_ref: str = "default",
+    upstream_repository: str = UPSTREAM,
 ) -> Config:
     return Config(
         schema_version="1.0.0",
@@ -91,7 +92,7 @@ def _config(
         upstreams=(
             UpstreamConfig(
                 id=UPSTREAM_ID,
-                repository=UPSTREAM,
+                repository=upstream_repository,
                 ref=upstream_ref,
                 track=track,
                 baseline=baseline,
@@ -146,16 +147,16 @@ class Harness:
         return [request for request in self.fake.requests if request.method == method.upper()]
 
 
-def _harness(tmp_path: Path, **config_options: Any) -> Harness:
+def _harness(tmp_path: Path, *, upstream_repository: str = UPSTREAM, **config_options: Any) -> Harness:
     fake = FakeGitHub()
-    upstream = fake.add_repo(UPSTREAM)
+    upstream = fake.add_repo(upstream_repository)
     target = fake.add_repo(TARGET)
     return Harness(
         fake=fake,
         upstream=upstream,
         target=target,
         client=make_client(FakeTransport(fake)),
-        config=_config(**config_options),
+        config=_config(upstream_repository=upstream_repository, **config_options),
         state_path=tmp_path / "state" / "ledger.sqlite",
     )
 
@@ -306,6 +307,9 @@ def test_scan_first_apply_explicit_without_a_flag_is_refused_and_writes_nothing(
     payload = report.as_dict()
     assert payload["upstreams"][0]["status"] == "refused"
     assert payload["summary"]["refused"] == 1
+    assert payload["message"] == (
+        "the scan was REFUSED: 1 upstream(s) need an operator decision; read upstreams[].next_action"
+    )
     assert "--baseline" in (payload["upstreams"][0]["next_action"] or "")
     assert harness.issues() == []
     assert _post_issue_calls(harness.fake) == []
@@ -1057,6 +1061,7 @@ def test_scan_report_json_is_stable_and_complete(tmp_path: Path) -> None:
         "in_actions",
         "upstreams",
         "summary",
+        "message",
     }
     upstream = payload["upstreams"][0]
     assert set(upstream) == {
@@ -1090,6 +1095,38 @@ def test_scan_report_json_is_stable_and_complete(tmp_path: Path) -> None:
     assert upstream["ref"] == BRANCH_REF
     assert upstream["ref_kind"] == "branch"
     assert upstream["head_sha"] == harness.upstream.head
+    assert payload["message"] is None
+
+
+def test_blocked_scan_message_names_streams_and_reasons_but_not_the_upstream(
+    tmp_path: Path,
+) -> None:
+    """A non-ok report explains itself without leaking a (possibly private) upstream name.
+
+    ``message`` is what the workflow's quiet summary prints into a public log, so it may only
+    spell stream names, machine reasons and the structured action pointer.  The report itself
+    still names the upstream for the operator (and ``verbose`` prints all of it).
+    """
+    private_upstream = "SecretOrg/PrivateUpstream"
+    harness = _harness(
+        tmp_path,
+        track=("commits",),
+        baseline="head",
+        upstream_repository=private_upstream,
+    )
+    del harness.upstream.branches["main"]
+    report = harness.run(apply=False)
+
+    assert report.exit_code == EXIT_STATE
+    payload = report.as_dict()
+    assert payload["ok"] is False
+    assert payload["message"] == ("the scan is BLOCKED: commits (ref-missing); read blocked[].next_action")
+    assert private_upstream not in payload["message"]
+    assert "SecretOrg" not in payload["message"]
+    # The structured detail still names what the operator needs; only the safe summary is bare.
+    assert payload["upstreams"][0]["repository"] == private_upstream
+    assert harness.issues() == []
+    assert _post_issue_calls(harness.fake) == []
 
 
 def test_scan_reuses_the_remote_ledger_type_when_state_mode_is_remote(

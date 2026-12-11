@@ -1229,6 +1229,78 @@ def test_u07_summary_reports_the_cli_error_envelope(tmp_path: Path) -> None:
     assert "scan stopped: error:" in fallback.stdout
 
 
+def test_u13_summary_prints_the_scan_report_message_without_the_upstream_name(
+    tmp_path: Path,
+) -> None:
+    """A blocked scan report is not a CLI error envelope: its own ``message`` explains it.
+
+    The quiet summary is a public log. The report's ``message`` is built for it (stream names
+    and machine reasons only), so the summary must print that sentence while the (possibly
+    private) upstream name stays out of the quiet output; ``verbose`` still prints everything.
+    """
+    from upstream_sync.scan import BlockedTask, ScanReport, StreamResult, UpstreamResult
+
+    private_upstream = "secret-org/private-upstream"
+    report = ScanReport(
+        apply=True,
+        repository="public-org/public-target",
+        state_mode="remote",
+        state_source="ledger",
+        in_actions=True,
+        upstreams=(
+            UpstreamResult(
+                upstream_id="private-upstream",
+                repository=private_upstream,
+                ref="refs/heads/main",
+                ref_kind="branch",
+                head_sha="a" * 40,
+                status="blocked",
+                streams=(
+                    StreamResult(
+                        stream="security",
+                        status="blocked",
+                        blocked=(BlockedTask(task_id=None, reason="advisory-api-inaccessible"),),
+                        detail=f"{private_upstream} security-advisories returned HTTP 404",
+                        next_action="grant the token access to the security-advisories API",
+                    ),
+                ),
+                detail=f"{private_upstream} cannot be scanned",
+            ),
+        ),
+        exit_code=6,
+    )
+    payload = report.as_dict()
+    message = payload["message"]
+    assert message == "the scan is BLOCKED: security (advisory-api-inaccessible); read blocked[].next_action"
+    assert private_upstream not in message
+
+    script_path = tmp_path / "summary.py"
+    script_path.write_text(_summary_script(), encoding="utf-8")
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    quiet = subprocess.run(
+        [sys.executable, str(script_path), str(report_path), "false"],
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+    )
+    assert message in quiet.stdout
+    assert private_upstream not in quiet.stdout
+    assert "summary:" not in quiet.stdout, "a blocked report has no successful summary"
+
+    verbose = subprocess.run(
+        [sys.executable, str(script_path), str(report_path), "true"],
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+    )
+    assert message in verbose.stdout
+    assert private_upstream in verbose.stdout
+
+
 # --------------------------------------------------------------------------
 # F1: the remote-state dry run needs the job token the scan step now hands over
 # --------------------------------------------------------------------------
