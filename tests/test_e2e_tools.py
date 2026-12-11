@@ -499,6 +499,44 @@ def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> 
     assert "evidence=evidence," in run_lines
     assert 'allow_retry=(action == "retry"),' in run_lines
 
+    # Whole lines, not only the message half: deleting just the condition half of a refusal
+    # (`` or not note.strip()``) or just the ``exit 1`` of the fail-closed token branch must
+    # fail here as well (the third confirmation review showed those minimal forms survived).
+    assert 'if action not in {"retry", "evidence"} or not note.strip():' in run_lines
+    assert 'if [ -z "${UPSTREAM_SYNC_STATE_TOKEN:-}" ]; then' in run_lines
+    assert 'echo "::error::no state token: the ledger cannot be written"' in run_lines
+    assert "exit 1" in run_lines
+    # The job token reaches the resolve step only as an env value.
+    assert resolve["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    # Every bash step fails closed, never traces the shell, and never dumps the environment:
+    # `set -x`, a bare `env`, `printenv` or a printed `os.environ` would reveal the token.
+    dump_shapes = (
+        "set -x",
+        "print(os.environ",
+        "print(dict(os.environ",
+        "printenv",
+        "env |",
+        "env >",
+        "export -p",
+        "set -a",
+    )
+    for step in steps:
+        block = str(step.get("run") or "")
+        if not block.strip():
+            continue
+        lines = [line.strip() for line in block.splitlines()]
+        if len(lines) > 1:
+            # A multi-line bash block opts into fail-closed shell options explicitly; a single
+            # command runs under GitHub's default `bash -e`.
+            assert "set -euo pipefail" in lines, f"step {step.get('name')!r} must fail closed"
+        assert "env" not in lines
+        for line in lines:
+            assert not any(shape in line for shape in dump_shapes), line
+    install_step = next(step for step in steps if step.get("name", "").startswith("Install the tool"))
+    install_lines = {line.strip() for line in install_step["run"].splitlines()}
+    assert 'if [[ ! "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then' in install_lines
+    assert document["concurrency"]["cancel-in-progress"] is False
+
     # The four target workflows and the called workflow must all use distinct groups.
     other_groups = {
         _yaml_workflow(rendered[".github/workflows/e2e-scan.yml"])["concurrency"]["group"],

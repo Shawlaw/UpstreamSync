@@ -55,7 +55,7 @@ The commands need credentials as follows:
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 | `reconcile` | **read** access to the target's issues (it compares them with the ledger) |
 | `status`, `export` (local state) | none — they read the local ledger only |
-| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the state ref and, for `export`, its issues. The token needs `Contents: read`: an absent state document plus an unreadable contents root is exit `5`, never an empty ledger |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the state ref and, for `export`, its issues. The token needs `Contents: read`: an absent state document plus an unreadable contents root is exit `5`, not an empty ledger (only a repository GitHub reports as empty, `size == 0`, is trusted without that check) |
 | `consumer.py` | none for local state; **read** access to the target's `upstream-state` ref for remote state |
 
 A local consumer therefore needs no token for `export`/`status` in `state_mode = "local"`, but
