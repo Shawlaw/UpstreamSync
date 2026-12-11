@@ -124,7 +124,7 @@ artefacts are bound to the `prepare` session and record the dispatch instant and
 re-reads each recorded run and its log from the API and rejects a run created before that dispatch.
 
 **Final evidence for `1.0.0rc2`.** The committed evidence under
-[`evidence/1.0.0rc2/`](evidence/1.0.0rc2/evidence.md) was generated at `2026-12-11T04:49:40Z` from
+[`evidence/1.0.0rc2/`](evidence/1.0.0rc2/evidence.md) was generated at `2026-12-11T06:04:12Z` from
 the session's phase artefacts. It lists 49 Actions runs and 22 issues and certifies 14 `REAL` rows,
 3 `MOCK` rows and 3 `NOT TESTED` rows (`remote-ledger-ref`, `interrupt`, `interrupt-recovery`). The
 operator's hand evidence (23 `REAL (hand)` rows) and the "not real" table are merged, without

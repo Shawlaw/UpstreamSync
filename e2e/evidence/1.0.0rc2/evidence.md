@@ -1,6 +1,6 @@
 # UpstreamSync end-to-end acceptance evidence
 
-Generated at 2026-12-11T04:49:40Z by `e2e/e2e.py collect`.
+Generated at 2026-12-11T06:04:12Z by `e2e/e2e.py collect`.
 
 * tool commit: `28971db34a2ed86bf58eab5ad6b0a35b4c21cec7`
 * authenticated login: `Shawlaw`
@@ -26,7 +26,7 @@ Generated at 2026-12-11T04:49:40Z by `e2e/e2e.py collect`.
 | `secret-state-token` | `REAL` | gh secret list exited 0 and named STATE_TOKEN (names only; the value is never read) |
 | `dry-run` | `REAL` | a real Actions dry run succeeded with contract OK and the pinned install; it proves the read-only path only (it created no issue) (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48712235218) |
 | `apply-create` | `REAL` | a real Actions apply succeeded and created 1 issue(s) (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711995371) |
-| `apply-repeat` | `REAL` | a real apply run after a previous one created no issue (planned=0, created=0): duplicate suppression held (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378) |
+| `apply-repeat` | `REAL` | a real apply run after a previous one created no issue (planned=1, created=0, adopted=1): the previously created issue was adopted, not duplicated (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378) |
 | `remote-ledger-ref` | `NOT TESTED` | the upstream-state ref now differs from what the recorded apply observed (recorded 'f787b83261dc55250d617a4c0984afc1664446ee', current '0f8bf16381c17d9cf321a4fafa24cf025bd6ae56') |
 | `local-flow` | `REAL` | the local topology ran: apply=0, consumer=0, dry-run=0, export=0, reconcile=6, status=0, validate=0 (reconcile reported drift against the cloud ledger's issues with exit 6, without repairing it) |
 | `remote-export` | `REAL` | the remote export recovered 2 task(s) from the target issue envelopes and the example consumer wrote 2 hand-off artefact(s) |

@@ -54,9 +54,15 @@
     },
     {
       "class": "REAL",
-      "description": "A repeated apply creates no duplicate issue.",
-      "details": {},
-      "justification": "a real apply run after a previous one created no issue (planned=0, created=0): duplicate suppression held (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378)",
+      "description": "An apply after a previous one that created 0 issues creates no duplicate (a repeat or an adoption).",
+      "details": {
+        "summary": {
+          "adopted": 1,
+          "created": 0,
+          "planned": 1
+        }
+      },
+      "justification": "a real apply run after a previous one created no issue (planned=1, created=0, adopted=1): the previously created issue was adopted, not duplicated (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378)",
       "row": "apply-repeat"
     },
     {
@@ -222,7 +228,7 @@
     "BLOCKED",
     "NOT TESTED"
   ],
-  "generated_at": "2026-12-11T04:49:40Z",
+  "generated_at": "2026-12-11T06:04:12Z",
   "issues": [
     {
       "created_at": "2026-12-11T04:48:04Z",

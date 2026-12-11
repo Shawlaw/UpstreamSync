@@ -164,7 +164,7 @@ It is not a release.
 - **The real acceptance ran against two dedicated public GitHub test repositories**, never a
   business repository: `Shawlaw/UpstreamSync-E2E-Upstream` (upstream test data) and
   `Shawlaw/UpstreamSync-E2E-Target` (target, issues and remote `upstream-state` ledger). The
-  tooling `e2e/e2e.py collect` generated the evidence at `2026-12-11T04:49:40Z` from the session's
+  tooling `e2e/e2e.py collect` generated the evidence at `2026-12-11T06:04:12Z` from the session's
   own phase artefacts: it lists 49 Actions runs and 22 issues. The tool certified 14 `REAL` rows,
   3 `MOCK` rows and left exactly 3 `NOT TESTED` rows (`remote-ledger-ref`, `interrupt`,
   `interrupt-recovery`). The operator's hand evidence adds 23 `REAL (hand)` rows and the release
