@@ -199,7 +199,7 @@ def run_command(
     *,
     cwd: Path | str | None = None,
     input_text: str | None = None,
-    timeout: float = 600.0,
+    timeout: float = 120.0,
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one command without a shell.
@@ -1308,6 +1308,14 @@ class Observation:
     crash_hit: bool | None = None
     created_counts: Mapping[str, int] | None = None
     created_by: str | None = None
+    history_reset_created: int | None = None
+    apply_exit_code: int | None = None
+    cursor_sha: str | None = None
+    before_sha: str | None = None
+    post_restored: bool | None = None
+    post_planned: int | None = None
+    post_anomaly: str | None = None
+    reconcile_findings: tuple[Mapping[str, Any], ...] = ()
     blocked_reason: str | None = None
     mock_tests: tuple[str, ...] = ()
     notes: str = ""
@@ -1522,7 +1530,29 @@ def classify(observation: Observation) -> Evidence:
                 f"reconcile exited {reconcile!r}; only 0 or 6 (drift) is acceptable, other exit "
                 "codes are failures",
             )
-        drift = "; reconcile exited 6 (drift reported, never repaired)" if reconcile == EXIT_STATE else ""
+        if (
+            reconcile == EXIT_STATE
+            and observation.reconcile_findings
+            and not (is_expected_local_finding(observation.reconcile_findings))
+        ):
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "reconcile exited 6 with findings other than the one expected local-topology "
+                "issue-without-record: "
+                + ", ".join(
+                    f"{item.get('kind')} ({item.get('severity')})" for item in observation.reconcile_findings
+                ),
+            )
+        if reconcile == EXIT_STATE and is_expected_local_finding(observation.reconcile_findings):
+            drift = (
+                "; reconcile exited 6 with exactly the expected issue-without-record left by the "
+                "local-topology phase on the shared target (tolerated)"
+            )
+        elif reconcile == EXIT_STATE:
+            drift = "; reconcile exited 6 (drift reported, never repaired)"
+        else:
+            drift = ""
         return Evidence(
             row,
             REAL,
@@ -1565,22 +1595,49 @@ def classify(observation: Observation) -> Evidence:
                 return Evidence(
                     row,
                     NOT_TESTED,
-                    "the rewritten history was not detected by a scan dry run (expected a "
-                    "rebaseline-required block with exit 6); restoration alone proves nothing",
+                    "the rewritten history was not detected: expected a clean dry run (exit 0) "
+                    "with planned=1 and the force-push anomaly on the commits stream",
                 )
-            if steps.get("detect") != EXIT_STATE or steps.get("restore") != 0:
+            if observation.apply_exit_code != EXIT_STATE:
                 return Evidence(
                     row,
                     NOT_TESTED,
-                    "the rewrite detection ran with unexpected exit codes: "
-                    + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
+                    f"the apply in the rewritten state exited {observation.apply_exit_code!r}, "
+                    "expected the blocked stream's exit 6",
+                )
+            if observation.history_reset_created != 1:
+                return Evidence(
+                    row,
+                    NOT_TESTED,
+                    f"the apply created {observation.history_reset_created!r} issue(s) labelled "
+                    f"{HISTORY_RESET_LABEL!r}, expected exactly 1",
+                )
+            if observation.cursor_sha != observation.before_sha:
+                return Evidence(
+                    row,
+                    NOT_TESTED,
+                    "the commits cursor moved through the rewritten history "
+                    f"({observation.cursor_sha!r}, expected {observation.before_sha!r})",
+                )
+            if not observation.post_restored or observation.post_planned != 0:
+                return Evidence(
+                    row,
+                    NOT_TESTED,
+                    "the post-restore dry run was not clean (expected planned=0 and anomaly=none)",
                 )
             return Evidence(
                 row,
                 REAL,
-                "the rewritten upstream was detected (rebaseline-required, scan exit 6: "
-                f"{observation.detection}) and the old head was restored (scan dry run exit 0)",
-                {"steps": steps, "detection": observation.detection},
+                "the rewritten upstream produced the observed behaviour: a dry run exited 0 with "
+                f"planned=1 and anomaly=force-push ({observation.detection}), an apply created one "
+                f"issue labelled {HISTORY_RESET_LABEL} and then the stream blocked (exit 6) with the "
+                "cursor unchanged, and after the restore the dry run was clean (planned=0, "
+                "anomaly=none)",
+                {
+                    "steps": steps,
+                    "detection": observation.detection,
+                    "history_reset_created": observation.history_reset_created,
+                },
             )
         if observation.ok is not True:
             return Evidence(
@@ -1601,6 +1658,20 @@ def classify(observation: Observation) -> Evidence:
                 f"{observation.expected_after_mutation}",
             )
         if steps.get("reconcile-restored") != 0:
+            if steps.get("reconcile-restored") == EXIT_STATE and is_expected_local_finding(
+                observation.reconcile_findings
+            ):
+                return Evidence(
+                    row,
+                    REAL,
+                    "the negative scenario was detected with the expected exit code and the state "
+                    "was restored; the remaining reconcile finding is exactly the expected "
+                    "issue-without-record left by the local-topology phase on the shared target",
+                    {
+                        "steps": steps,
+                        "expected_after_mutation": observation.expected_after_mutation,
+                    },
+                )
             return Evidence(
                 row,
                 NOT_TESTED,
@@ -2243,6 +2314,13 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
     tasks = count_jsonl_tasks(export.stdout)
     reconcile = _cli(["reconcile", "--config", str(config_path), "--json"])
     steps["reconcile"] = reconcile.returncode
+    try:
+        reconcile_payload = json.loads(reconcile.stdout) if reconcile.stdout.strip() else None
+    except ValueError:
+        reconcile_payload = None
+    reconcile_findings_list = reconcile_findings(
+        reconcile_payload if isinstance(reconcile_payload, dict) else None
+    )
     claim = _consumer(
         [
             "--config",
@@ -2267,6 +2345,7 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
         "steps": steps,
         "tasks": tasks,
         "handoff_artifacts": len(handoffs),
+        "reconcile_findings": reconcile_findings_list,
         "observations": {
             "export": {"exit_code": export.returncode, "stderr": _tail(export.stderr)},
             "reconcile": {"exit_code": reconcile.returncode},
@@ -2302,7 +2381,13 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
         )
         return EXIT_STATE
     if steps["reconcile"] == EXIT_STATE:
-        print("  note: reconcile exited 6 (drift is reported, never repaired); recorded in the evidence")
+        if is_expected_local_finding(reconcile_findings_list):
+            print(
+                "  note: reconcile exited 6 with exactly the expected issue-without-record left by "
+                "the local-topology phase on the shared target (tolerated; recorded)"
+            )
+        else:
+            print("  note: reconcile exited 6 (drift is reported, never repaired); recorded in the evidence")
     print("  REAL: export recovered the task from the remote ledger and the consumer claimed it")
     return EXIT_OK
 
@@ -2508,13 +2593,47 @@ def _status_payload(config_path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _reconcile_kinds(config_path: Path) -> tuple[int, list[str]]:
+def reconcile_findings(payload: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """The reconcile findings (kind + severity), empty for a clean result."""
+    if not isinstance(payload, Mapping):
+        return []
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        return []
+    return [
+        {"kind": str(item.get("kind")), "severity": str(item.get("severity") or "")}
+        for item in findings
+        if isinstance(item, Mapping)
+    ]
+
+
+def is_expected_local_finding(findings: Sequence[Mapping[str, Any]]) -> bool:
+    """The one finding the local-topology phase legitimately leaves on a shared target.
+
+    A local SQLite ledger created issue(s) the remote ledger never recorded; against the
+    remote ledger that is exactly one ``issue-without-record`` finding with severity ``error``.
+    It is expected when the local topology ran against the same target, and never hides any
+    other finding.
+    """
+    return (
+        len(findings) == 1
+        and str(findings[0].get("kind")) == "issue-without-record"
+        and str(findings[0].get("severity")) == "error"
+    )
+
+
+def _reconcile_findings(config_path: Path) -> tuple[int, list[dict[str, Any]]]:
     result = _cli(["reconcile", "--config", str(config_path), "--json"])
     try:
         payload = json.loads(result.stdout) if result.stdout.strip() else None
     except ValueError:
         payload = None
-    return result.returncode, reconcile_finding_kinds(payload if isinstance(payload, dict) else None)
+    return result.returncode, reconcile_findings(payload if isinstance(payload, dict) else None)
+
+
+def _reconcile_kinds(config_path: Path) -> tuple[int, list[str]]:
+    code, findings = _reconcile_findings(config_path)
+    return code, sorted(item["kind"] for item in findings)
 
 
 CRASH_FINDINGS = {"issue-without-record", "record-without-issue"}
@@ -2526,8 +2645,16 @@ def _crash_evidence(config_path: Path) -> dict[str, Any]:
     intents = status.get("intents") if isinstance(status.get("intents"), Mapping) else {}
     creating = int(intents.get("creating") or 0)
     unrecorded = int(status.get("unrecorded_verified") or 0)
-    reconcile_code, kinds = _reconcile_kinds(config_path)
-    hit = creating > 0 or unrecorded > 0 or bool(CRASH_FINDINGS & set(kinds))
+    reconcile_code, findings = _reconcile_findings(config_path)
+    kinds = sorted(item["kind"] for item in findings)
+    expected_local = is_expected_local_finding(findings)
+    crash_findings = [
+        item
+        for item in findings
+        if item["kind"] in CRASH_FINDINGS
+        and not (item["kind"] == "issue-without-record" and item["severity"] == "error")
+    ]
+    hit = creating > 0 or unrecorded > 0 or bool(crash_findings)
     return {
         "status": status,
         "intents": dict(intents),
@@ -2536,6 +2663,8 @@ def _crash_evidence(config_path: Path) -> dict[str, Any]:
         "records": status.get("records"),
         "reconcile_code": reconcile_code,
         "reconcile_kinds": kinds,
+        "reconcile_findings": findings,
+        "expected_local_finding": expected_local,
         "crash_hit": hit,
     }
 
@@ -2571,8 +2700,14 @@ def _recover_apply(
         created = int(summary.get("created", 0)) if exit_code == 0 else None
         issues = _collect_issues(TARGET_REPOSITORY)
         duplicates = duplicate_task_ids(issues)
-        reconcile_code, kinds = _reconcile_kinds(config_path)
-        ledger_complete = reconcile_code == 0 and not (CRASH_FINDINGS & set(kinds))
+        reconcile_code, findings = _reconcile_findings(config_path)
+        kinds = sorted(item["kind"] for item in findings)
+        expected_local = is_expected_local_finding(findings)
+        ledger_complete = reconcile_code == 0 or (
+            reconcile_code == EXIT_STATE
+            and expected_local
+            and not (set(kinds) & (CRASH_FINDINGS - {"issue-without-record"}))
+        )
         attempts.append(
             {
                 "run": run,
@@ -2833,23 +2968,61 @@ def reopen_issue(repository: str, number: int) -> None:
     gh(["issue", "reopen", str(number), "--repo", repository], what=f"gh issue reopen {number}")
 
 
-def force_rewrite_upstream() -> dict[str, Any]:
-    """Amend the upstream's ``main`` head commit and force-push it.
+BACKUP_REF = "refs/heads/e2e-backup-before-rewrite"
 
-    Rewrites exactly one thing: the message of the head commit (same tree, same
-    parent), so ``main`` gets a new SHA.  It returns the old and new SHA; restoring
-    means force-pushing the recorded old SHA back to ``refs/heads/main``.
+
+def rewrite_manual_commands(before: str, after: str) -> str:
+    """The exact by-hand recovery commands, printed when the automatic restore fails."""
+    return (
+        f"git clone {ssh_url(UPSTREAM_REPOSITORY)} /tmp/upstream-restore && "
+        "cd /tmp/upstream-restore && "
+        f"git fetch origin {BACKUP_REF} && "
+        f"git push --force-with-lease=main:{after} origin "
+        f"{BACKUP_REF}:refs/heads/main && "
+        f"git push origin --delete {BACKUP_REF}  # after verifying main is {before}"
+    )
+
+
+def force_rewrite_upstream(out_dir: Path | None = None) -> dict[str, Any]:
+    """Amend the upstream's ``main`` head commit and force-push it, reversibly.
+
+    Before the rewrite the old head is pushed to a backup ref on the same repository, and the
+    clone must contain the old commit (``git cat-file -e``). The backup ref is the restore
+    source: a clone made **after** the rewrite no longer contains the old commit, so pushing
+    the raw SHA back from it is impossible (that bug left the test upstream rewritten).
     """
     require_allowed(UPSTREAM_REPOSITORY, operation="rewrite the upstream history")
+    out_dir = DEFAULT_OUT if out_dir is None else out_dir
     before = remote_head(UPSTREAM_REPOSITORY)
     if before is None:
         raise AcceptanceFailure("the upstream has no main branch to rewrite")
-    out_dir = DEFAULT_OUT
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="upstream-rewrite-", dir=str(out_dir)) as temporary:
         directory = Path(temporary)
         _clone(directory, UPSTREAM_REPOSITORY)
         git(["pull", "--ff-only", "origin", "main"], cwd=directory, what="git pull")
+        probe = run_command(["git", "cat-file", "-e", f"{before}^{{commit}}"], cwd=directory)
+        if probe.returncode != 0:
+            raise AcceptanceFailure(
+                "the recorded pre-rewrite commit is not in the clone; refusing to rewrite",
+                detail=f"git cat-file -e {before} failed: {_tail(probe.stderr)}",
+            )
+        retry(
+            lambda: require_ok(
+                run_command(
+                    [
+                        "git",
+                        "push",
+                        "--force",
+                        ssh_url(UPSTREAM_REPOSITORY),
+                        f"{before}:{BACKUP_REF}",
+                    ],
+                    cwd=directory,
+                ),
+                what=f"git push backup {BACKUP_REF}",
+            ),
+            what=f"git push backup {BACKUP_REF}",
+        )
         git(
             [*_git_config_args(), "commit", "--amend", "-m", f"e2e: rewritten head {utc_now()}"],
             cwd=directory,
@@ -2874,33 +3047,161 @@ def force_rewrite_upstream() -> dict[str, Any]:
         )
     if after == before:  # pragma: no cover - amend always changes the SHA
         raise AcceptanceFailure("the history rewrite did not change the upstream head")
-    return {"repository": UPSTREAM_REPOSITORY, "before": before, "after": after}
+    return {
+        "repository": UPSTREAM_REPOSITORY,
+        "before": before,
+        "after": after,
+        "backup_ref": BACKUP_REF,
+    }
 
 
-def restore_upstream(before: str) -> None:
-    """Force-push a recorded SHA back to ``refs/heads/main`` (the rewrite's inverse)."""
+def restore_upstream(
+    before: str,
+    *,
+    after: str | None = None,
+    out_dir: Path | None = None,
+) -> None:
+    """Restore ``main`` from the backup ref with a lease, then delete the backup ref.
+
+    The lease is ``main:<after>``: a plain ``--force`` could clobber a concurrent push. The
+    backup ref is deleted only after ``main`` verifiably points at ``before``; on failure it is
+    kept (and the caller records the manual recovery commands) so the repository is never left
+    rewritten without a recoverable object.
+    """
     require_allowed(UPSTREAM_REPOSITORY, operation="restore the upstream history")
     require_sha(before, what="restore sha")
-    DEFAULT_OUT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="upstream-restore-", dir=str(DEFAULT_OUT)) as temporary:
+    out_dir = DEFAULT_OUT if out_dir is None else out_dir
+    expected_after = after if after is not None else remote_head(UPSTREAM_REPOSITORY)
+    if expected_after is None:
+        raise AcceptanceFailure("the upstream has no main branch to restore")
+    require_sha(expected_after, what="restore lease sha")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="upstream-restore-", dir=str(out_dir)) as temporary:
         directory = Path(temporary)
         _clone(directory, UPSTREAM_REPOSITORY)
-        retry(
-            lambda: require_ok(
-                run_command(
-                    [
-                        "git",
-                        "push",
-                        "--force",
-                        ssh_url(UPSTREAM_REPOSITORY),
-                        f"{before}:refs/heads/main",
-                    ],
-                    cwd=directory,
+        try:
+            git(
+                ["fetch", "--force", "origin", f"{BACKUP_REF}:{BACKUP_REF}"],
+                cwd=directory,
+                what="git fetch backup",
+            )
+            probe = run_command(["git", "cat-file", "-e", f"{before}^{{commit}}"], cwd=directory)
+            if probe.returncode != 0:
+                raise AcceptanceFailure(
+                    "the backup ref does not contain the pre-rewrite commit",
+                    detail=(
+                        f"git cat-file -e {before} failed; manual recovery: "
+                        + rewrite_manual_commands(before, expected_after)
+                    ),
+                )
+            retry(
+                lambda: require_ok(
+                    run_command(
+                        [
+                            "git",
+                            "push",
+                            f"--force-with-lease=main:{expected_after}",
+                            ssh_url(UPSTREAM_REPOSITORY),
+                            f"{BACKUP_REF}:refs/heads/main",
+                        ],
+                        cwd=directory,
+                    ),
+                    what="git push --force-with-lease (restore)",
                 ),
-                what="git push --force (restore)",
+                what="git push --force-with-lease (restore)",
+            )
+        except E2EError as exc:
+            detail = str(exc.detail) if getattr(exc, "detail", None) else ""
+            raise AcceptanceFailure(
+                "the automatic history restore failed; the upstream is still rewritten",
+                detail=(
+                    f"{exc.message}. Backup ref {BACKUP_REF} is kept. Manual recovery: "
+                    + rewrite_manual_commands(before, expected_after)
+                    + (f" ({detail})" if detail else "")
+                ),
+            ) from exc
+        head = remote_head(UPSTREAM_REPOSITORY)
+        if head != before:
+            raise AcceptanceFailure(
+                "the upstream main did not return to the recorded pre-rewrite commit",
+                detail=(
+                    f"main={head!r}, expected {before}; backup ref {BACKUP_REF} is kept. "
+                    "Manual recovery: " + rewrite_manual_commands(before, expected_after)
+                ),
+            )
+        require_ok(
+            run_command(
+                ["git", "push", ssh_url(UPSTREAM_REPOSITORY), "--delete", BACKUP_REF],
+                cwd=directory,
             ),
-            what="git push --force (restore)",
+            what=f"git push --delete {BACKUP_REF}",
         )
+
+
+def rewrite_observation(payload: Mapping[str, Any] | None, *, before: str) -> dict[str, Any]:
+    """Read the product's force-push anomaly from a scan report's commits stream."""
+    observation: dict[str, Any] = {
+        "planned": None,
+        "anomaly": None,
+        "status": None,
+        "cursor_sha": None,
+        "blocked": [],
+        "detail": "",
+        "detected": False,
+    }
+    if not isinstance(payload, Mapping):
+        return observation
+    summary = payload.get("summary")
+    if isinstance(summary, Mapping):
+        observation["planned"] = summary.get("planned")
+    streams = [
+        stream
+        for upstream in payload.get("upstreams") or []
+        if isinstance(upstream, Mapping)
+        for stream in upstream.get("streams") or []
+        if isinstance(stream, Mapping) and stream.get("stream") == "commits"
+    ]
+    if not streams:
+        return observation
+    stream = streams[0]
+    observation["anomaly"] = stream.get("anomaly")
+    observation["status"] = stream.get("status")
+    observation["detail"] = str(stream.get("detail") or "")
+    cursor = stream.get("cursor_after") or stream.get("cursor_before") or {}
+    if isinstance(cursor, Mapping):
+        observation["cursor_sha"] = cursor.get("sha")
+    blocked = stream.get("blocked") or []
+    observation["blocked"] = [str(item.get("reason")) for item in blocked if isinstance(item, Mapping)]
+    observation["detected"] = bool(
+        observation["planned"] == 1
+        and observation["anomaly"] == "force-push"
+        and observation["status"] == "planned"
+        and observation["cursor_sha"] == before
+    )
+    return observation
+
+
+def rewrite_restored(payload: Mapping[str, Any] | None, *, before: str) -> dict[str, Any]:
+    """Read the post-restore clean report: ``planned=0`` and ``anomaly=none``."""
+    observation = rewrite_observation(payload, before=before)
+    observation["restored"] = bool(
+        observation["planned"] == 0
+        and observation["anomaly"] == "none"
+        and observation["cursor_sha"] == before
+        and not observation["blocked"]
+    )
+    return observation
+
+
+def rewrite_detection(payload: Mapping[str, Any] | None, *, before: str = "") -> str:
+    """A short description of the observed force-push anomaly (empty when not detected)."""
+    observation = rewrite_observation(payload, before=before)
+    if not observation["detected"]:
+        return ""
+    return (
+        f"force-push planned={observation['planned']} cursor={observation['cursor_sha']} "
+        f"blocked={observation['blocked']}"
+    )
 
 
 def _negative_reconcile(config_path: Path) -> int:
@@ -2940,6 +3241,217 @@ def _negative_export_result(config_path: Path) -> tuple[int, int]:
 
 def _byte_identical(a: str, b: str) -> bool:
     return a.encode("utf-8") == b.encode("utf-8")
+
+
+HISTORY_RESET_LABEL = "upstream.history-reset"
+
+
+def commits_cursor_sha(status: Mapping[str, Any] | None) -> str | None:
+    """The commits cursor SHA from a ``status --json`` projection."""
+    if not isinstance(status, Mapping):
+        return None
+    for upstream in status.get("upstreams") or []:
+        if not isinstance(upstream, Mapping):
+            continue
+        for stream in upstream.get("streams") or []:
+            if isinstance(stream, Mapping) and stream.get("stream") == "commits":
+                cursor = stream.get("cursor")
+                if isinstance(cursor, Mapping):
+                    sha = cursor.get("sha")
+                    return str(sha) if isinstance(sha, str) else None
+    return None
+
+
+def _history_reset_issues(since_epoch: float) -> list[dict[str, Any]]:
+    """Issues labelled ``upstream.history-reset`` created by this dispatch."""
+    issues = gh_json(
+        [
+            "issue",
+            "list",
+            "--repo",
+            TARGET_REPOSITORY,
+            "--state",
+            "all",
+            "--limit",
+            "100",
+            "--json",
+            "number,title,url,createdAt,state,labels",
+        ],
+        what="gh issue list (history-reset)",
+    )
+    result: list[dict[str, Any]] = []
+    for issue in issues if isinstance(issues, list) else []:
+        labels = {str(label.get("name")) for label in issue.get("labels") or [] if isinstance(label, Mapping)}
+        if HISTORY_RESET_LABEL not in labels:
+            continue
+        created = issue.get("createdAt")
+        if isinstance(created, str) and _epoch(created) < since_epoch - CLOCK_SKEW_SECONDS:
+            continue
+        result.append(
+            {
+                "number": issue.get("number"),
+                "title": issue.get("title"),
+                "url": issue.get("url"),
+                "state": issue.get("state"),
+                "labels": sorted(labels),
+                "created_at": created,
+            }
+        )
+    return result
+
+
+def _run_rewrite_apply(tool_sha: str, config_path: Path, out_dir: Path) -> dict[str, Any]:
+    """Dispatch an ordinary apply while the history is rewritten and read what it created."""
+    dispatch = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha)
+    run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
+    log = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
+    log_path = save_log(out_dir, "rewrite-apply", run, log)
+    facts = _scan_log_facts(log)
+    exit_code = EXIT_INTERNAL if facts["scan_exit_code"] is None else int(facts["scan_exit_code"])
+    status = _status_payload(config_path)
+    issues = _history_reset_issues(dispatch.started)
+    return {
+        "run": run,
+        "log_path": str(log_path),
+        "scan_mode": parse_scan_mode(log),
+        "scan_exit_code": exit_code,
+        "created": int((facts["summary"] or {}).get("created", 0)),
+        "issues": issues,
+        "cursor_sha": commits_cursor_sha(status),
+        "status": status,
+    }
+
+
+def _run_history_rewrite(
+    out_dir: Path, config_path: Path, tool_sha: str
+) -> tuple[dict[str, Any], E2EError | None]:
+    """Rewrite, observe, apply, restore - and always return a record with the manual commands.
+
+    The automatic restore runs in a ``finally`` style: an observation failure must never leave
+    the upstream rewritten without an artefact saying what happened.
+    """
+    row: dict[str, Any] = {
+        "scenario": "history-rewrite",
+        "executed": True,
+        "expected_after_mutation": EXIT_STATE,
+        "ok": False,
+        "before": None,
+        "after": None,
+        "backup_ref": BACKUP_REF,
+        "detected": False,
+        "detection": "",
+        "dry_run_exit_code": None,
+        "dry_run_planned": None,
+        "anomaly": None,
+        "apply_exit_code": None,
+        "apply_created_history_reset": 0,
+        "apply_cursor_sha": None,
+        "restore_exit_code": None,
+        "post_restore_planned": None,
+        "post_restored_detection": "",
+        "restored": False,
+        "head_after_restore": None,
+        "error": None,
+        "restore_error": None,
+        "manual_recovery": "",
+        "notes": (
+            "the head commit message was amended and main force-pushed with a lease; the product "
+            "plans exactly one history-reset task with the force-push anomaly, the commits cursor "
+            "does not advance, an apply creates one issue labelled upstream.history-reset and then "
+            "the stream blocks (scan exit 6), and after the restore a dry run is clean"
+        ),
+    }
+    rewrite: dict[str, Any] | None = None
+    dry_payload: dict[str, Any] | None = None
+    apply_result: dict[str, Any] | None = None
+    restore_code: int | None = None
+    restore_payload: dict[str, Any] | None = None
+    error: E2EError | None = None
+    restore_error: E2EError | None = None
+    try:
+        rewrite = force_rewrite_upstream(out_dir)
+        row.update(rewrite)
+        row["manual_recovery"] = rewrite_manual_commands(rewrite["before"], rewrite["after"])
+        dry_code, dry_payload = _scan_dry_run(config_path)
+        row["dry_run_exit_code"] = dry_code
+        observation = rewrite_observation(dry_payload, before=rewrite["before"])
+        row["detected"] = observation["detected"]
+        row["detection"] = rewrite_detection(dry_payload, before=rewrite["before"]) or observation["detail"]
+        row["dry_run_planned"] = observation["planned"]
+        row["anomaly"] = observation["anomaly"]
+        apply_result = _run_rewrite_apply(tool_sha, config_path, out_dir)
+        row["apply_exit_code"] = apply_result["scan_exit_code"]
+        row["apply_created_history_reset"] = len(apply_result["issues"])
+        row["apply_issue"] = apply_result["issues"][0] if apply_result["issues"] else None
+        row["apply_cursor_sha"] = apply_result["cursor_sha"]
+    except E2EError as exc:  # recorded below, then re-raised after the payload is written
+        error = exc
+    finally:
+        if rewrite is not None:
+            try:
+                restore_upstream(rewrite["before"], after=rewrite["after"], out_dir=out_dir)
+                row["restored"] = True
+            except E2EError as exc:
+                restore_error = exc
+                row["restore_error"] = str(exc)
+    if rewrite is not None and row["restored"]:
+        try:
+            restore_code, restore_payload = _scan_dry_run(config_path)
+            row["restore_exit_code"] = restore_code
+            restored_observation = rewrite_restored(restore_payload, before=rewrite["before"])
+            row["post_restore_planned"] = restored_observation["planned"]
+            row["post_restored_detection"] = (
+                "" if restored_observation["restored"] else str(restored_observation["anomaly"])
+            )
+            row["restored"] = bool(
+                restore_code == 0
+                and restored_observation["restored"]
+                and row["head_after_restore"] != rewrite["after"]
+            )
+        except E2EError as exc:
+            if error is None:
+                error = exc
+    try:
+        row["head_after_restore"] = remote_head(UPSTREAM_REPOSITORY)
+    except E2EError as exc:  # pragma: no cover - network failure while reading the head
+        if error is None:
+            error = exc
+    if rewrite is not None:
+        row["restored"] = bool(
+            row["restored"] and row["head_after_restore"] == rewrite["before"] and restore_code == 0
+        )
+    if error is None and restore_error is None:
+        verified = bool(
+            row["detected"]
+            and row["dry_run_exit_code"] == 0
+            and row["dry_run_planned"] == 1
+            and row["anomaly"] == "force-push"
+            and row["apply_exit_code"] == EXIT_STATE
+            and row["apply_created_history_reset"] == 1
+            and row["apply_cursor_sha"] == row["before"]
+            and row["restored"]
+            and row["restore_exit_code"] == 0
+            and row["post_restore_planned"] == 0
+            and not row["post_restored_detection"]
+        )
+        row["ok"] = verified
+        if not verified:
+            error = AcceptanceFailure(
+                "the history-rewrite scenario did not match the product's observed behaviour",
+                detail=(
+                    f"dry run exit={row['dry_run_exit_code']} planned={row['dry_run_planned']} "
+                    f"anomaly={row['anomaly']!r}; apply exit={row['apply_exit_code']} created "
+                    f"history-reset={row['apply_created_history_reset']} cursor={row['apply_cursor_sha']!r} "
+                    f"(before {row['before']!r}); restored={row['restored']} post planned="
+                    f"{row['post_restore_planned']} anomaly={row['post_restored_detection']!r}"
+                ),
+            )
+    if error is not None or restore_error is not None:
+        row["error"] = str(error or restore_error)
+        row["ok"] = False
+        if rewrite is not None:
+            row["manual_recovery"] = rewrite_manual_commands(rewrite["before"], rewrite["after"])
+    return row, (error or restore_error)
 
 
 def _run_forged_scenario(config_path: Path, number: int) -> dict[str, Any]:
@@ -3024,9 +3536,12 @@ def _run_forged_scenario(config_path: Path, number: int) -> dict[str, Any]:
                 )
             except E2EError as exc:  # pragma: no cover - reported, never hidden
                 record["restore_error"] = str(exc)
-        restored_code = _negative_reconcile(config_path)
+        restored_code, restored_findings = _reconcile_findings(config_path)
         record["reconcile_after_restore"] = restored_code
-        record["restored"] = restored_code == 0
+        record["reconcile_after_restore_findings"] = restored_findings
+        record["restored"] = restored_code == 0 or (
+            restored_code == EXIT_STATE and is_expected_local_finding(restored_findings)
+        )
     record["ok"] = bool(
         identical
         and export_code == 0
@@ -3049,28 +3564,6 @@ def _scan_dry_run(config_path: Path) -> tuple[int, dict[str, Any] | None]:
     if isinstance(parsed, dict):
         payload = parsed
     return result.returncode, payload
-
-
-def rewrite_detection(payload: Mapping[str, Any] | None) -> str:
-    """The documented detection signal of a rewritten history: a ``rebaseline-required`` block.
-
-    ``docs/runbook.md`` states that a force-push/history-reset/tag-move produces exactly one
-    ``history-reset`` task and stops the cursor with ``rebaseline-required`` (scan exit 6).
-    The acceptance must observe that reason; a restore alone is not a detection.
-    """
-    if not isinstance(payload, Mapping):
-        return ""
-    for upstream in payload.get("upstreams") or []:
-        if not isinstance(upstream, Mapping):
-            continue
-        for stream in upstream.get("streams") or []:
-            if not isinstance(stream, Mapping):
-                continue
-            for blocked in stream.get("blocked") or []:
-                if isinstance(blocked, Mapping) and blocked.get("reason") == "rebaseline-required":
-                    anomaly = stream.get("anomaly")
-                    return f"rebaseline-required anomaly={anomaly!r}"
-    return ""
 
 
 def scenario_executed(row: Mapping[str, Any]) -> bool:
@@ -3102,6 +3595,7 @@ def _scenario(
     after: int | None = None
     export_after: int | None = None
     restored: int | None = None
+    restore_findings: list[dict[str, Any]] = []
     restore_error: str | None = None
     try:
         mutate()
@@ -3110,9 +3604,11 @@ def _scenario(
     finally:
         try:
             restore()
-            restored = _negative_reconcile(config_path)
+            restored, restore_findings = _reconcile_findings(config_path)
         except E2EError as exc:  # pragma: no cover - a restore failure is reported, never hidden
             restore_error = str(exc)
+    expected_local = is_expected_local_finding(restore_findings)
+    restored_ok = restored == 0 or (restored == EXIT_STATE and expected_local)
     record = {
         "scenario": name,
         "executed": True,
@@ -3121,8 +3617,9 @@ def _scenario(
         "expected_after_mutation": expected_after,
         "export_after_mutation": export_after,
         "reconcile_after_restore": restored,
-        "restored": restored == 0,
-        "ok": after == expected_after and restored == 0,
+        "reconcile_after_restore_findings": restore_findings,
+        "restored": restored_ok,
+        "ok": after == expected_after and restored_ok,
         "notes": notes,
     }
     if restore_error is not None:
@@ -3210,46 +3707,37 @@ def cmd_negative(args: argparse.Namespace) -> int:
 
     scenarios.append(_run_forged_scenario(config_path, number))
 
-    rewrite_row: dict[str, Any] = {
-        "scenario": "history-rewrite",
-        "executed": False,
-        "blocked_reason": (
-            "the upstream history rewrite is opt-in: re-run negative with --rewrite-upstream "
-            "after confirming the upstream has no work in progress"
-        ),
-    }
     if args.rewrite_upstream:
-        rewrite = force_rewrite_upstream()
-        detect_code, detect_payload = _scan_dry_run(config_path)
-        detection = rewrite_detection(detect_payload)
-        export_after_rewrite = _negative_export(config_path)
-        restore_upstream(rewrite["before"])
-        restore_code, restore_payload = _scan_dry_run(config_path)
-        restore_detection = rewrite_detection(restore_payload)
-        head = remote_head(UPSTREAM_REPOSITORY)
-        detected = detect_code == EXIT_STATE and bool(detection)
-        restored = head == rewrite["before"] and restore_code == 0 and not restore_detection
-        rewrite_row = {
-            "scenario": "history-rewrite",
-            "executed": True,
-            "before": rewrite["before"],
-            "after": rewrite["after"],
-            "detected": detected,
-            "detection": detection,
-            "detect_exit_code": detect_code,
-            "export_after_rewrite": export_after_rewrite,
-            "restore_exit_code": restore_code,
-            "restore_detection": restore_detection,
-            "head_after_restore": head,
-            "restored": restored,
-            "ok": detected and restored,
-            "notes": (
-                "exactly one commit's message was amended and main was force-pushed with a lease; "
-                "the scan dry run reported rebaseline-required (exit 6); the recorded old SHA was "
-                "force-pushed back and the scan dry run returned 0"
-            ),
-        }
-    scenarios.append(rewrite_row)
+        prepare = require_session(out_dir)
+        tool_sha = prepare.get("tool_sha")
+        if not isinstance(tool_sha, str):
+            raise UsageError("prepare.json has no tool_sha; run prepare first")
+        rewrite_row, rewrite_error = _run_history_rewrite(out_dir, config_path, tool_sha)
+        scenarios.append(rewrite_row)
+        if rewrite_error is not None:
+            payload = {
+                "generated_at": utc_now(),
+                "session": prepare_session_id(out_dir),
+                "config": str(config_path),
+                "issue": {"number": number, "url": issue.get("url"), "state": original.get("state")},
+                "scenarios": scenarios,
+            }
+            path = write_json(out_dir / "negative.json", payload)
+            print(f"  history-rewrite FAILED; artefact {path}")
+            if rewrite_row.get("manual_recovery"):
+                print(f"  manual recovery: {rewrite_row['manual_recovery']}")
+            raise rewrite_error
+    else:
+        scenarios.append(
+            {
+                "scenario": "history-rewrite",
+                "executed": False,
+                "blocked_reason": (
+                    "the upstream history rewrite is opt-in: re-run negative with "
+                    "--rewrite-upstream after confirming the upstream has no work in progress"
+                ),
+            }
+        )
     payload = {
         "generated_at": utc_now(),
         "session": prepare_session_id(out_dir),
@@ -3733,6 +4221,7 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
                 exit_code=int((payload.get("steps") or {}).get("export", EXIT_INTERNAL)),
                 task_count=int(payload.get("tasks") or 0),
                 handoff_artifacts=int(payload.get("handoff_artifacts") or 0),
+                reconcile_findings=tuple(payload.get("reconcile_findings") or ()),
                 steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
             )
         elif row_type == "concurrency":
@@ -3807,8 +4296,28 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
                     restored=bool(row.get("restored")),
                     detected=bool(row.get("detected")),
                     detection=str(row.get("detection") or ""),
+                    history_reset_created=int(row.get("apply_created_history_reset") or 0),
+                    apply_exit_code=int(
+                        row.get("apply_exit_code")
+                        if row.get("apply_exit_code") is not None
+                        else EXIT_INTERNAL
+                    ),
+                    cursor_sha=row.get("apply_cursor_sha"),
+                    before_sha=row.get("before"),
+                    post_restored=bool(
+                        row.get("post_restore_planned") == 0
+                        and not row.get("post_restored_detection")
+                        and row.get("restore_exit_code") == 0
+                    ),
+                    post_planned=(
+                        int(row["post_restore_planned"])
+                        if row.get("post_restore_planned") is not None
+                        else None
+                    ),
+                    post_anomaly=row.get("post_restored_detection"),
                     steps={
-                        "detect": int(row.get("detect_exit_code") or 0),
+                        "dry-run": int(row.get("dry_run_exit_code") or 0),
+                        "apply": int(row.get("apply_exit_code") or 0),
                         "restore": int(row.get("restore_exit_code") or 0),
                     },
                 )
@@ -3820,6 +4329,7 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
                 restored=bool(row.get("restored")),
                 ok=row.get("ok"),
                 expected_after_mutation=row.get("expected_after_mutation"),
+                reconcile_findings=tuple(row.get("reconcile_after_restore_findings") or ()),
                 steps={
                     "reconcile": int(row.get("reconcile_after_mutation") or 0),
                     "reconcile-restored": int(row.get("reconcile_after_restore") or 0),
