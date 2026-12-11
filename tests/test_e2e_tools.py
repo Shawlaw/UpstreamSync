@@ -136,6 +136,63 @@ REAL_APPLY_REFUSED_LOG = "\n".join(
     ]
 )
 
+#: The real `out/negative.json` scenario list from the acceptance run of 2026-12-11T01:18:46Z
+#: (recorded issue #2; read-only artefact). Executed rows do not carry an `executed` key.
+REAL_NEGATIVE_SCENARIOS = [
+    {
+        "expected_after_mutation": 0,
+        "export_after_mutation": 3,
+        "notes": "reconcile must not treat prose outside the envelope as identity or drift",
+        "ok": True,
+        "reconcile_after_mutation": 0,
+        "reconcile_after_restore": 0,
+        "reconcile_before": 0,
+        "restored": True,
+        "scenario": "outside-envelope",
+    },
+    {
+        "expected_after_mutation": 6,
+        "export_after_mutation": 3,
+        "notes": "an edit inside the envelope changes the identity and must be reported as drift",
+        "ok": True,
+        "reconcile_after_mutation": 6,
+        "reconcile_after_restore": 0,
+        "reconcile_before": 0,
+        "restored": True,
+        "scenario": "inside-envelope",
+    },
+    {
+        "expected_after_mutation": 0,
+        "export_after_mutation": 0,
+        "notes": "a closed issue is still compared; the ledger is not silently repaired",
+        "ok": True,
+        "reconcile_after_mutation": 0,
+        "reconcile_after_restore": 0,
+        "reconcile_before": 0,
+        "restored": True,
+        "scenario": "closed-issue",
+    },
+    {
+        "expected_after_mutation": 6,
+        "export_after_mutation": 0,
+        "notes": "a copied envelope claiming a recorded task id is drift; the forged body is cleared",
+        "ok": False,
+        "reconcile_after_mutation": 0,
+        "reconcile_after_restore": 0,
+        "reconcile_before": 0,
+        "restored": True,
+        "scenario": "forged-envelope",
+    },
+    {
+        "blocked_reason": (
+            "the upstream history rewrite is opt-in: re-run negative with --rewrite-upstream "
+            "after confirming the upstream has no work in progress"
+        ),
+        "executed": False,
+        "scenario": "history-rewrite",
+    },
+]
+
 
 @pytest.fixture(scope="module")
 def e2e() -> object:
@@ -171,7 +228,13 @@ def _install(e2e, monkeypatch, handler=None) -> FakeRunner:
     return fake
 
 
-def _session(out_dir: Path, *, tool_sha: str = VALID_SHA, generated_at: str = "2026-12-10T00:00:00Z") -> None:
+def _session(
+    out_dir: Path,
+    *,
+    tool_sha: str = VALID_SHA,
+    generated_at: str = "2026-12-10T00:00:00Z",
+    target_config: Path | None = None,
+) -> None:
     """Write the prepare.json a phase artefact must be bound to."""
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "prepare.json").write_text(
@@ -181,6 +244,9 @@ def _session(out_dir: Path, *, tool_sha: str = VALID_SHA, generated_at: str = "2
                 "session": generated_at,
                 "tool_sha": tool_sha,
                 "target": {"head": OTHER_SHA, "changed": True},
+                "target_config": str(
+                    target_config if target_config is not None else out_dir / "target" / "upstream-sync.toml"
+                ),
                 "v0_1_0": OTHER_SHA,
             }
         ),
@@ -533,6 +599,7 @@ def test_remote_export_refuses_a_foreign_config_repository(e2e, monkeypatch, tmp
         encoding="utf-8",
     )
     fake = _install(e2e, monkeypatch)
+    _session(tmp_path)
     with pytest.raises(e2e.GuardError, match="not one of the two dedicated"):
         e2e.cmd_remote_export(argparse_namespace({"config": str(config), "out": str(tmp_path)}))
     assert fake.calls == []
@@ -1199,6 +1266,41 @@ def test_cmd_remote_export_rejects_an_internal_reconcile_error(
     assert "FAILED" in capsys.readouterr().err
 
 
+def test_cmd_remote_export_defaults_to_the_prepared_config(e2e, monkeypatch, tmp_path: Path) -> None:
+    """`--config` is optional: the default is the path prepare recorded."""
+    out_dir = tmp_path / "out"
+    config = _remote_export_config(e2e, tmp_path)
+    (out_dir / "target").mkdir(parents=True, exist_ok=True)
+    prepared_config = out_dir / "target" / "upstream-sync.toml"
+    prepared_config.write_text(config.read_text(encoding="utf-8"), encoding="utf-8")
+    _session(out_dir, target_config=prepared_config)
+    task_line = json.dumps({"task_id": "task-" + "a" * 64})
+
+    def handler(command: list[str]):
+        if len(command) > 3 and command[1:3] == ["-m", "upstream_sync"]:
+            if command[3] == "export":
+                return subprocess.CompletedProcess(command, 0, task_line + "\n", "")
+            return subprocess.CompletedProcess(command, 0, "{}", "")
+        if len(command) > 1 and str(command[1]).endswith("consumer.py"):
+            handoff = Path(command[command.index("--handoff-dir") + 1])
+            handoff.mkdir(parents=True, exist_ok=True)
+            (handoff / f"task-{'a' * 64}.task.json").write_text("{}\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    assert e2e.cmd_remote_export(argparse_namespace({"config": None, "out": str(out_dir)})) == 0
+    payload = json.loads((out_dir / "remote-export.json").read_text(encoding="utf-8"))
+    assert payload["config"] == str(prepared_config)
+
+
+def test_cmd_remote_export_default_requires_prepare(e2e, monkeypatch, tmp_path: Path) -> None:
+    fake = _install(e2e, monkeypatch)
+    with pytest.raises(e2e.UsageError, match="run `prepare` first"):
+        e2e.cmd_remote_export(argparse_namespace({"config": None, "out": str(tmp_path / "empty")}))
+    assert fake.calls == []
+
+
 def test_wait_for_workflow_run_ignores_runs_that_existed_before_the_dispatch(e2e, monkeypatch) -> None:
     responses = [
         [
@@ -1729,6 +1831,190 @@ def test_failed_negative_artefact_is_not_real(e2e, tmp_path: Path) -> None:
     observations = e2e._observations_from_artifacts(out_dir, session=session)
     for row in ("negative-inside", "negative-outside", "negative-rewrite"):
         assert e2e.classify(observations[row]).klass == e2e.NOT_TESTED, row
+
+
+def test_real_negative_artefact_classifies_every_executed_scenario(e2e, tmp_path: Path) -> None:
+    """The real out/negative.json: executed rows are REAL, the failed forged row is NOT TESTED.
+
+    Executed rows in that artefact carry no `executed` key; the classifier must not turn
+    them into `BLOCKED: None`.
+    """
+    out_dir = tmp_path / "real-negative"
+    _session(out_dir, generated_at="2026-12-11T01:18:46Z")
+    (out_dir / "negative.json").write_text(
+        json.dumps(
+            {
+                "session": "2026-12-11T01:18:46Z",
+                "scenarios": REAL_NEGATIVE_SCENARIOS,
+            }
+        ),
+        encoding="utf-8",
+    )
+    observations = e2e._observations_from_artifacts(out_dir, session="2026-12-11T01:18:46Z")
+    for row in ("negative-outside", "negative-inside", "negative-closed"):
+        evidence = e2e.classify(observations[row])
+        assert evidence.klass == e2e.REAL, (row, evidence.klass, evidence.justification)
+        assert "restored" in evidence.justification
+    forged = e2e.classify(observations["negative-forged"])
+    assert forged.klass == e2e.NOT_TESTED
+    assert "ok=false" in forged.justification
+    assert "expected 6" in forged.justification
+    rewrite = e2e.classify(observations["negative-rewrite"])
+    assert rewrite.klass == e2e.BLOCKED
+    assert "--rewrite-upstream" in rewrite.justification
+
+
+def _forged_handler(e2e, *, forged_body: str, export_after_lines: int = 1):
+    task = json.dumps({"task_id": "task-" + "a" * 64})
+    source_body = '<!-- issue-task:v1 -->\n```json\n{"task_id": "task-' + "a" * 64 + '"}\n```\n'
+    reconcile_codes = [0, e2e.EXIT_STATE, 0]
+    reconcile_index = {"value": 0}
+    export_index = {"value": 0}
+    state = {"body": source_body}
+
+    def handler(command: list[str]):
+        if command[:3] == ["gh", "issue", "view"]:
+            number = command[3]
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                json.dumps({"number": int(number), "body": state["body"], "state": "OPEN"}),
+                "",
+            )
+        if command[:3] == ["gh", "issue", "create"]:
+            state["body"] = forged_body
+            return subprocess.CompletedProcess(
+                command, 0, "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/4\n", ""
+            )
+        if command[:3] in (["gh", "issue", "close"], ["gh", "issue", "edit"]):
+            state["body"] = "cleared"
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if len(command) > 3 and command[1:3] == ["-m", "upstream_sync"]:
+            subcommand = command[3]
+            if subcommand == "export":
+                lines = export_after_lines if export_index["value"] else 1
+                export_index["value"] += 1
+                return subprocess.CompletedProcess(command, 0, "\n".join([task] * lines) + "\n", "")
+            if subcommand == "reconcile":
+                code = reconcile_codes[min(reconcile_index["value"], 2)]
+                reconcile_index["value"] += 1
+                payload = (
+                    '{"findings": [{"kind": "task-id-duplicated"}]}'
+                    if code == e2e.EXIT_STATE
+                    else '{"findings": []}'
+                )
+                return subprocess.CompletedProcess(command, code, payload, "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    return handler
+
+
+def test_forged_envelope_scenario_is_the_exact_by_hand_sequence(e2e, monkeypatch, tmp_path: Path) -> None:
+    source = '<!-- issue-task:v1 -->\n```json\n{"task_id": "task-' + "a" * 64 + '"}\n```\n'
+    _install(e2e, monkeypatch, _forged_handler(e2e, forged_body=source))
+    record = e2e._run_forged_scenario(tmp_path / "config.toml", 2)
+    assert record["ok"] is True
+    assert record["body_identical"] is True
+    assert record["export_after_mutation"] == 0
+    assert record["export_task_count_before"] == record["export_task_count_after"] == 1
+    assert record["reconcile_after_mutation"] == e2e.EXIT_STATE
+    assert "task-id-duplicated" in record["forged_findings"]
+    assert record["reconcile_after_restore"] == 0
+    assert record["restored"] is True
+
+
+def test_forged_envelope_scenario_fails_when_the_copy_differs(e2e, monkeypatch, tmp_path: Path) -> None:
+    source = '<!-- issue-task:v1 -->\n```json\n{"task_id": "task-' + "a" * 64 + '"}\n```\n'
+    _install(e2e, monkeypatch, _forged_handler(e2e, forged_body=source + "altered"))
+    with pytest.raises(e2e.AcceptanceFailure, match="not a byte-identical copy"):
+        e2e._run_forged_scenario(tmp_path / "config.toml", 2)
+
+
+def test_forged_envelope_scenario_fails_when_export_count_changes(e2e, monkeypatch, tmp_path: Path) -> None:
+    source = '<!-- issue-task:v1 -->\n```json\n{"task_id": "task-' + "a" * 64 + '"}\n```\n'
+    _install(e2e, monkeypatch, _forged_handler(e2e, forged_body=source, export_after_lines=2))
+    record = e2e._run_forged_scenario(tmp_path / "config.toml", 2)
+    assert record["ok"] is False
+    assert record["export_task_count_after"] == 2
+
+
+def test_create_release_publishes_once_and_never_overwrites(e2e, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def handler(command: list[str]):
+        calls.append(command)
+        if command[:3] == ["gh", "release", "view"]:
+            return subprocess.CompletedProcess(command, 1, "", "release not found")
+        if command[:3] == ["gh", "release", "create"]:
+            return subprocess.CompletedProcess(
+                command, 0, "https://github.com/Shawlaw/UpstreamSync-E2E-Upstream/releases/tag/v0.3.0\n", ""
+            )
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    created = e2e.create_release(e2e.UPSTREAM_REPOSITORY, "v0.3.0")
+    assert created["created"] is True
+    assert created["url"].endswith("/v0.3.0")
+    assert [call[:3] for call in calls] == [["gh", "release", "view"], ["gh", "release", "create"]]
+    assert calls[1][3] == "v0.3.0"
+    assert "--notes" in calls[1]
+
+    def existing(command: list[str]):
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps({"url": "u", "isDraft": False, "tagName": "v0.3.0"}), ""
+        )
+
+    calls.clear()
+    _install(e2e, monkeypatch, existing)
+    reused = e2e.create_release(e2e.UPSTREAM_REPOSITORY, "v0.3.0")
+    assert reused["created"] is False
+    assert not any(call[:3] == ["gh", "release", "create"] for call in calls)
+
+
+def test_create_release_refuses_a_foreign_repository(e2e, monkeypatch) -> None:
+    fake = _install(e2e, monkeypatch)
+    with pytest.raises(e2e.GuardError):
+        e2e.create_release("Shawlaw/UpstreamSync", "v0.3.0")
+    assert fake.calls == []
+
+
+def test_advance_upstream_publishes_the_release_for_a_tag(e2e, monkeypatch, tmp_path: Path) -> None:
+    """A bare tag is not a release event: --tag must publish the GitHub Release too."""
+    head = "d" * 40
+    pushed: list[list[str]] = []
+
+    def handler(command: list[str]):
+        if command[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(command, 0, f"{head}\trefs/heads/main\n", "")
+        if command[:2] == ["git", "clone"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if "pull" in command:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if "diff" in command:
+            return subprocess.CompletedProcess(command, 1, "", "")
+        if "rev-parse" in command:
+            return subprocess.CompletedProcess(command, 0, "e" * 40 + "\n", "")
+        if "push" in command:
+            pushed.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["gh", "release"]:
+            if command[2] == "view":
+                return subprocess.CompletedProcess(command, 1, "", "release not found")
+            return subprocess.CompletedProcess(
+                command, 0, "https://example.invalid/releases/tag/v0.3.0\n", ""
+            )
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    fake = _install(e2e, monkeypatch, handler)
+    payload = e2e.advance_upstream(1, tag="v0.3.0", out_dir=tmp_path)
+    assert payload["tag"] == "v0.3.0"
+    assert payload["release"]["created"] is True
+    assert payload["release"]["url"].endswith("v0.3.0")
+    assert any("refs/tags/v0.3.0" in command for command in pushed), pushed
+    assert any(call[:3] == ["gh", "release", "create"] for call in fake.calls)
 
 
 def test_classifier_concurrency_requires_one_winner_and_one_refusal(e2e) -> None:
