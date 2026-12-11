@@ -103,8 +103,8 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 | 5 | `python e2e/e2e.py dry-run --tool-sha <SHA>` | the plan is no longer empty: `planned>0, created=0` |
 | 6 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 2` | **real issue creation** plus the remote ledger CAS: the new commit range and the published release produce two tasks when both streams are tracked |
 | 7 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | duplicate suppression: the same range creates no second issue |
-| 8 | after `python e2e/e2e.py advance-upstream --commits 1`: `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | two callers (distinct concurrency groups) dispatched at the same moment: exactly one apply creates the issue and the other is refused by the ledger writer lease with `scan exit code: 6`, with no duplicate task id |
-| 9 | `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms 800 --recover` | a real `scan --apply` killed mid-flight by `timeout -s KILL`, then a normal recovery apply: recovery exits `0`, no duplicate task id, and `reconcile` has a record for every task issue |
+| 8 | after `python e2e/e2e.py advance-upstream --commits 1`: `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | the manual interruption harness (`e2e-interrupt.yml`, outside the called workflow's watch group) and an ordinary apply are dispatched together: exactly one scan creates the task and the other is refused by the ledger writer lease with exit `6`, with no duplicate task id. `--callers` additionally records the separate serialisation observation |
+| 9 | `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms 25000`, then after the observation `python e2e/e2e.py recover --tool-sha <SHA> --lease-wait-seconds 900` | a real `scan --apply` killed by `timeout -s KILL` (a `25000` timer lands after the issue is created but before the record on the current state); `interrupt` records the crash window (an intent without a record or a record without an issue). `recover` polls the ordinary recovery apply until the dead writer's 900 s lease expires: recovery exits `0` with `created=0`, no duplicate task id, and `reconcile` has a record for every task issue |
 | 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts |
 | 11 | `python e2e/e2e.py remote-export` | `export` from the **remote** ledger (`0` with at least one recovered task), `reconcile` (`0` or `6` drift; any other code is a failure) and the example consumer claim (`0` with hand-off artefacts). `--config` is optional: the default is the path `prepare` recorded in `prepare.json`. A non-zero export is a failure, never a blocked row |
 | 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must be *detected* (`rebaseline-required`, scan exit `6`) and then restored |
@@ -112,7 +112,7 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 
 Every phase re-checks the allowlist. `prepare` additionally refuses unless `gh api user` reports the
 owner of the two repositories, and refuses a non-empty repository that does not carry
-`UPSTREAMSYNC-E2E-MARKER`. `apply`, `concurrency` and the `interrupt` harness refuse unless
+`UPSTREAMSYNC-E2E-MARKER`. `apply`, `concurrency`, `interrupt` and `recover` refuse unless
 `gh secret list --repo Shawlaw/UpstreamSync-E2E-Target` names `STATE_TOKEN`; if it does not, configure
 the secret and re-run. `dry-run`/`apply` fail with a non-zero exit code unless the run succeeded
 **and** its log shows exactly one `contract OK`, exactly one pinned install line naming the exact
@@ -120,6 +120,10 @@ SHA, `scan exit code: 0`, the expected `scan mode:` (the line is required), the 
 `state_mode: remote`; `apply` additionally fails unless `created` equals `--expect-created`. Phase
 artefacts are bound to the `prepare` session and record the dispatch instant and run id; `collect`
 re-reads each recorded run and its log from the API and rejects a run created before that dispatch.
+
+**Expected created counts.** `advance-upstream --commits 1 --tag vX.Y.Z` followed by an apply expects
+**2** created tasks (one commit-range task plus one release task); `advance-upstream --commits 1`
+without `--tag` expects **1** (the commit range only). A bare tag is not a release event.
 
 `negative` requires a task issue from phase 6. It runs the safe mutations and records what the
 product actually did on the real repositories:
@@ -141,13 +145,27 @@ lease, run the real read-only scanner plan to observe the documented `rebaseline
 then force-push the recorded old SHA back and confirm the plan is clean again (`0`). Without the flag
 that row is reported `BLOCKED` and the operator action is named.
 
-`concurrency` dispatches the first caller (`e2e-scan.yml`) and the second caller
-(`e2e-scan-b.yml`) back to back. The second caller uses a different concurrency group, so both jobs
-really start; the ledger's single-writer lease then lets one apply win and the other refuse with
-exit `6` (or, if the ledger lease makes the second run wait, both runs are recorded as observed and
-the row is `NOT TESTED`). A kill after the lease was taken in `interrupt` leaves that 900 s lease
-held, so the recovery apply may legitimately answer exit `6` until it expires; the row is then
-`NOT TESTED` and the operator re-runs `--recover` after the lease expires.
+`concurrency` races the **manual interruption harness** (`e2e-interrupt.yml`, a workflow that does not
+call the reusable workflow and therefore is not in its concurrency group) against an ordinary
+`e2e-scan.yml` apply, dispatched in the same second. Either side may win the ledger writer lease
+(observed both ways: an apply `planned=1 created=1` against a harness exit `6`, and a harness that
+created the task against an apply that failed with `scan exit code: 6`). The row is `REAL` only when
+exactly one scan creates `--expect-created` tasks and exits `0`, the other refuses with exit `6`,
+and no duplicate task id remains. The old two-caller check is **not** a lease test: two callers of
+the reusable workflow are serialised by the called workflow's own group
+`upstream-sync-watch-<owner/repo>`, so both succeed and exactly one creates; pass `--callers` to
+record that observation as the separate `callers-serialised` row.
+
+`interrupt` kills a real `scan --apply` with the harness timer (the working form converts milliseconds
+to seconds; the runner reports exit `124` or `137` when its timer kills the process). It is `REAL`
+only when the kill lands in the crash window: the ledger then shows an intent without a record (or a
+record without an issue) - for the current one-commit state a `25000` ms timer lands after the issue
+is created but before the record. A kill after the lease was taken leaves that lease held for its
+900 s lifetime, so an immediate recovery apply is refused with exit `6` (correct fail-closed
+behaviour). Run `recover --lease-wait-seconds 900` as a **separate** phase: it polls the ordinary
+apply until the lease expires, and the `interrupt-recovery` row is `REAL` only when an apply exits
+`0` with `created=0`, every task issue has a record and there is no duplicate task id. If the bound is
+hit the row stays `NOT TESTED` and the operator re-runs `recover` after the lease expires.
 
 **Cross-runner evidence (observed).** Two applies of the same configuration on different runners
 (runs [48687952097](https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48687952097) and
@@ -205,10 +223,17 @@ caller:
   returned `0`; a failed scenario artefact can never be `REAL`;
 * the history-rewrite row additionally requires the documented detection (`rebaseline-required`,
   scan exit `6`); restoration alone is `NOT TESTED`;
-* `concurrency` is only `REAL` with exactly one successful apply whose `created` equals the
-  expectation and exactly one `scan exit code: 6` refusal, with no duplicate task id;
-* `interrupt` is only `REAL` when the recovery apply exited `0`, no duplicate task id exists and
-  `reconcile` proves a disposition record for every task issue; the kill alone is `NOT TESTED`.
+* `concurrency` is only `REAL` when the manual interruption harness and an ordinary apply were
+  dispatched together, exactly one scan created the expected count and exited `0`, the other exited
+  `6`, and no duplicate task id exists;
+* `callers-serialised` is only `REAL` when two callers of the called workflow both succeeded and
+  exactly one created the expected count (the called workflow's own group serialises them; not a
+  lease test);
+* `interrupt` is only `REAL` when the kill landed in the crash window: the ledger shows an intent
+  without a record or a record without an issue after the interrupted scan;
+* `interrupt-recovery` is only `REAL` when a later apply exited `0` with `created=0`, no duplicate
+  task id exists and `reconcile` proves a record for every task issue; a lease-bound refusal is
+  `NOT TESTED`.
 
 ## Acceptance rows
 
@@ -229,8 +254,10 @@ demonstrated it, from its own phase artefact.
 | `remote-export` | phase 11: `export` exited `0` with at least one recovered task, `reconcile` exited `0` or `6`, and the consumer claimed the task (hand-off artefacts exist) |
 | `negative-*` | phase 12: each scenario was detected with its expected exit code and the state was restored |
 | `negative-rewrite` | phase 12: `rebaseline-required` was observed (exit `6`) and the old head was restored |
-| `concurrency` | phase 8: one creating caller and one ledger-lease refusal, no duplicate task id |
-| `interrupt` | phase 9: the recovery apply exited `0`, no duplicate task id, a record per task issue |
+| `concurrency` | phase 8: the manual harness and an apply raced; one created, one refused with exit `6`, no duplicate task id |
+| `callers-serialised` | phase 8 with `--callers`: both callers succeeded, exactly one created (the called workflow's group serialised them) |
+| `interrupt` | phase 9: the kill landed in the crash window (intent without a record or record without an issue) |
+| `interrupt-recovery` | phase 9: a later apply exited `0` with `created=0`, no duplicate task id, a record per task issue |
 | `fault-injection` | the offline network/ledger fault-injection suites (`MOCK`) |
 
 ## Known limits
@@ -246,13 +273,17 @@ demonstrated it, from its own phase artefact.
   that is `NOT TESTED`, and phases 1-7 must run first.
 * **A killed apply keeps its 900 s lease.** The interruption harness kills a real `scan --apply` at
   an arbitrary point. If that kill happens after the ledger writer lease was taken, the lease is held
-  for its full 900 s lifetime (fail closed by design), so the recovery apply may legitimately exit
-  `6` until it expires. The row is then `NOT TESTED`; wait and re-run
-  `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms <n> --recover`.
-* **A queued second caller is not a refusal.** Different caller concurrency groups make both jobs
-  start, but if the ledger makes the second apply wait until the first finished, both runs may exit
-  `0` (the second with `created=0`). That is recorded as observed and the `concurrency` row is
-  `NOT TESTED`; only one creating run plus one `scan exit code: 6` refusal is accepted.
+  for its full 900 s lifetime (fail closed by design), so an immediate recovery apply legitimately
+  exits `6` until it expires. `interrupt` records the crash window as its own row; run
+  `python e2e/e2e.py recover --tool-sha <SHA> --lease-wait-seconds 900` later to poll for the clean
+  recovery (`created=0`, a record per task issue, no duplicates). If the bound is hit, the
+  `interrupt-recovery` row stays `NOT TESTED` and the operator re-runs `recover` after the lease
+  expires.
+* **Two callers of the reusable workflow are serialised, not raced.** The called workflow's own group
+  `upstream-sync-watch-<owner/repo>` serialises its callers, so they cannot provoke the ledger writer
+  lease: both succeed and exactly one creates. That is recorded as `callers-serialised` with
+  `--callers` and is explicitly not a lease test. The real lease race is the manual interruption
+  harness (outside that group) against an ordinary apply, which `concurrency` dispatches together.
 * **A bare git tag is not a release event.** The product's release stream reads GitHub **Release**
   objects (`release:<id>`); a tag without a release is correctly ignored. `advance-upstream --tag`
   therefore pushes the annotated tag **and** publishes the GitHub Release
@@ -293,8 +324,9 @@ demonstrated it, from its own phase artefact.
 | `the remote upstream-state ref does not exist yet` | the apply phases did not run with the `STATE_TOKEN` secret |
 | `collect ... no apply.json phase artefact for this acceptance session` | run the apply phases after the last `prepare`; `collect` only accepts this session's phase artefacts |
 | `collect ... created before this acceptance dispatched it` | a recorded run id now resolves to an older run; re-run the phase, never edit the artefact |
-| `concurrency ... did not produce exactly one creating run` | read the two run URLs printed; a queued second run is not a lease refusal, so re-run after the queue drains |
-| `interrupt ... recovery apply exited 6` | the 900 s lease from the killed apply is still held; wait for it and re-run with `--recover` |
+| `concurrency ... did not produce exactly one creating scan` | read the two run URLs printed; both scans succeeding is a serialisation/queue (or the harness timer won), not a lease refusal; re-run after the queue drains or raise `--kill-after-ms` |
+| `interrupt ... did not land in the crash window` | the timer fired at the wrong point; a `25000` ms timer lands in the real crash window on the current one-commit state. Adjust `--kill-after-ms` within the observed window and re-run |
+| `recover ... lease is still held` | the 900 s lease from the killed apply has not expired; the `interrupt-recovery` row is `NOT TESTED`; re-run `recover --lease-wait-seconds 900` later |
 | rerunning `prepare` | idempotent: an existing dedicated upstream is reused and its history is never rewritten |
 
 ## Teardown, and what is left behind
@@ -313,8 +345,9 @@ What remains and why:
   artifact; removed after the scenario)` may exist, and it carries no task identity any more.
 * `out/e2e/` (ignored by git) holds the rendered configuration, run logs, `prepare.json`,
   `dry-run.json`/`apply.json` (this session's phase artefact lists), `local-flow.json`,
-  `remote-export.json`, `negative.json`, `concurrency.json`, `interrupt.json` and the JSON plus
-  Markdown evidence files. Keep it for the report; delete it to start from a clean work directory.
+  `remote-export.json`, `negative.json`, `concurrency.json`, `concurrency-callers.json` (with
+  `--callers`), `interrupt.json`, `recovery.json` and the JSON plus Markdown evidence files. Keep it
+  for the report; delete it to start from a clean work directory.
 * the workflow runs stay in the target repository's Actions history; they are the run URLs cited by
   the evidence file.
 

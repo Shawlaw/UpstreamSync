@@ -46,8 +46,15 @@ require the operator's explicit authorization.
   secret-related command is a names-only `gh secret list`, and every `gh` call pins the API host),
   renders the target files from `e2e/target/*.tmpl` with a validated pinned SHA, dispatches and
   re-verifies real Actions dry runs and applies, exercises the local topology, the remote export, the
-  ledger single-writer lease (two callers), an interrupted-apply recovery and the safe negative
-  scenarios, and writes a JSON plus a Markdown evidence file under `out/e2e/`. The negative phase
+  ledger single-writer lease (the manual interruption harness racing an ordinary apply, plus the
+  separate fact that the called workflow's own group serialises two ordinary callers), the crash
+  window of an interrupted apply and its later recovery, and the safe negative
+  scenarios, and writes a JSON plus a Markdown evidence file under `out/e2e/`. The interruption
+  workflow converts the millisecond timer to GNU timeout's seconds form (a real run rejected
+  `<n>ms` with exit `125` before the scan ran) and prints a small CLI error envelope, so a lease
+  refusal is visible in the log; the `interrupt` row is `REAL` only when the kill lands in the crash
+  window and the `interrupt-recovery` row only after a later apply exits `0` with `created=0`, a
+  record for every issue and no duplicate. The negative phase
   records what the product actually does: outside/inside envelope edits fail `export` with exit `3`
   (reconcile `0`/`6`), a closed issue is an `issue-closed` export skip (`0`), and a byte-identical
   forged envelope is `task-id-duplicated` drift (reconcile `6`, export `0`). `advance-upstream --tag`
