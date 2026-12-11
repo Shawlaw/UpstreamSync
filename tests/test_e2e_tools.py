@@ -3516,3 +3516,27 @@ def test_a_second_install_of_another_commit_of_the_tool_is_rejected(e2e) -> None
         e2e.parse_pinned_install_line(log + "\n" + look_alike, VALID_SHA)
         == f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{VALID_SHA}"
     )
+
+
+def test_negative_reconcile_discounts_only_the_expected_local_finding(e2e, monkeypatch, tmp_path) -> None:
+    """A scenario is judged by the drift it adds, not by a finding that predates it."""
+    seen: list[list[str]] = []
+
+    def fake_cli(argv, **_kwargs):
+        seen.append(list(argv))
+        assert argv[:2] == ["reconcile", "--config"]
+        return subprocess.CompletedProcess(argv, code, json.dumps(payload), "")
+
+    local = {"kind": "issue-without-record", "severity": "error"}
+    config = tmp_path / "upstream-sync.toml"
+    cases = [
+        (6, {"findings": [local]}, 0),  # only the pre-existing local-topology finding
+        (6, {"findings": [local, {"kind": "task-id-duplicated", "severity": "error"}]}, 6),
+        (6, {"findings": [{"kind": "issue-without-record", "severity": "warning"}]}, 6),
+        (0, {"findings": []}, 0),
+        (4, None, 4),  # a failed reconcile is never discounted
+    ]
+    for code, payload, expected in cases:
+        monkeypatch.setattr(e2e, "_cli", fake_cli)
+        assert e2e._negative_reconcile(config) == expected, (code, payload)
+    assert len(seen) == len(cases)
