@@ -329,6 +329,14 @@ def test_concurrency_and_interrupt_templates(e2e) -> None:
         assert len(reference) == 40 and reference == reference.lower(), action
     assert "timeout -s KILL" in interrupt_job["steps"][-1]["run"]
     harness = interrupt_job["steps"][-1]["run"]
+    # GNU timeout takes seconds, not a "<n>ms" suffix (a real run exited 125 before the scan).
+    assert 'kill_seconds="$(awk -v ms="$KILL_AFTER_MS" \'BEGIN { printf "%.3f", ms / 1000 }\')"' in harness
+    assert 'timeout -s KILL "${kill_seconds}s"' in harness
+    assert '"${KILL_AFTER_MS}ms"' not in harness
+    # Small CLI error envelopes are printed; they name the class/reason and carry no secret.
+    assert 'if [ "$(wc -c < "$report")" -lt 2000 ]' in harness
+    assert 'echo "report: $(cat "$report")"' in harness
+    assert "124/137 = killed by the timer" in harness
     assert "set -x" not in interrupt["jobs"]["interrupt"]["steps"][0].get("run", "")
     assert "sed -E 's/(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/<redacted>/g'" in harness
     for document in (first, second, interrupt):
@@ -337,34 +345,47 @@ def test_concurrency_and_interrupt_templates(e2e) -> None:
         assert secrets <= {"STATE_TOKEN", "GITHUB_TOKEN"}, secrets
 
 
-def test_cmd_concurrency_proves_the_single_writer_lease(e2e, monkeypatch, tmp_path: Path) -> None:
-    """One creating apply + one exit-6 refusal, from two different caller workflows."""
-    out_dir = tmp_path / "out"
-    _session(out_dir)
-    exit6_log = _apply_log(0, 0).replace(
-        "scan exit code: 0 (ok)",
-        "scan exit code: 6 (state conflict: at least one stream is BLOCKED; read the report's "
-        "blocked reasons and next_action)",
-    )
-    exit6_log += (
-        "\n2026-12-10T00:00:31.0000000Z\tsummary\tscan stopped: state: the ledger writer lease "
-        "is held by another run"
-    )
+def _concurrency_handler(e2e, *, callers: bool, harness_code: int | None = None):
+    """Fake GitHub for the harness/apply race (and optionally the two-caller probe)."""
+    if harness_code is None:
+        harness_code = e2e.EXIT_STATE
+    task_body = '{"task_id": "task-' + "a" * 64 + '"}'
+    task_issue = {
+        "number": 1,
+        "title": "task",
+        "state": "OPEN",
+        "url": "https://example.invalid/issues/1",
+        "body": task_body,
+    }
     runs: list[dict] = []
-    workflows: list[str] = []
-    logs = {1: _apply_log(1, 1), 2: exit6_log}
+    logs: dict[int, str] = {}
+    dispatches: list[str] = []
+    issue_calls = {"value": 0}
+    scan_calls = {"value": 0}
 
     def handler(command: list[str]):
         if command[:3] == ["gh", "secret", "list"]:
             return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
         if command[:3] == ["gh", "workflow", "run"]:
-            workflows.append(command[3])
+            workflow = command[3]
+            dispatches.append(workflow)
             run_id = len(runs) + 1
+            if workflow == e2e.INTERRUPT_WORKFLOW:
+                log = f"interrupted scan: exit code {harness_code} after 6562 ms\n"
+                conclusion = "success" if harness_code == 0 else "failure"
+            else:
+                created = 1
+                if callers and workflow in (e2e.WORKFLOW_FILE, e2e.SCAN_B_WORKFLOW):
+                    scan_calls["value"] += 1
+                    created = 1 if scan_calls["value"] in (1, 2) else 0
+                log = _apply_log(0, created)
+                conclusion = "success"
+            logs[run_id] = log
             runs.append(
                 {
                     "databaseId": run_id,
                     "status": "completed",
-                    "conclusion": "success" if run_id == 1 else "failure",
+                    "conclusion": conclusion,
                     "url": f"https://example.invalid/runs/{run_id}",
                     "createdAt": e2e.utc_now(),
                 }
@@ -375,43 +396,224 @@ def test_cmd_concurrency_proves_the_single_writer_lease(e2e, monkeypatch, tmp_pa
         if command[:3] == ["gh", "run", "view"]:
             return subprocess.CompletedProcess(command, 0, logs[int(command[3])], "")
         if command[:3] == ["gh", "issue", "list"]:
-            return subprocess.CompletedProcess(command, 0, "[]", "")
+            issue_calls["value"] += 1
+            if callers:
+                return subprocess.CompletedProcess(command, 0, json.dumps([task_issue]), "")
+            issues = [] if issue_calls["value"] == 1 else [task_issue]
+            return subprocess.CompletedProcess(command, 0, json.dumps(issues), "")
         raise AssertionError(f"unexpected command: {command}")
 
+    return handler, dispatches
+
+
+def test_cmd_concurrency_races_the_harness_against_an_apply(e2e, monkeypatch, tmp_path: Path) -> None:
+    """The manual harness (outside the watch group) and an apply really contend for the lease."""
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    handler, dispatches = _concurrency_handler(e2e, callers=False)
     _install(e2e, monkeypatch, handler)
     assert (
         e2e.cmd_concurrency(
-            argparse_namespace({"tool_sha": VALID_SHA, "expect_created": 1, "out": str(out_dir)})
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "expect_created": 1,
+                    "kill_after_ms": 120_000,
+                    "callers": False,
+                    "out": str(out_dir),
+                }
+            )
         )
         == 0
     )
-    assert workflows == [e2e.WORKFLOW_FILE, e2e.SCAN_B_WORKFLOW]
+    assert dispatches == [e2e.INTERRUPT_WORKFLOW, e2e.WORKFLOW_FILE]
     payload = json.loads((out_dir / "concurrency.json").read_text(encoding="utf-8"))
-    assert payload["steps"] == {"first": 0, "second": e2e.EXIT_STATE}
+    assert payload["steps"] == {"interrupt": e2e.EXIT_STATE, "apply": 0}
+    assert payload["winner"] == "apply"
     assert payload["created"] == 1
     assert payload["duplicates"] == 0
     assert payload["ok"] is True
     observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
     assert e2e.classify(observations["concurrency"]).klass == e2e.REAL
+    assert "callers-serialised" not in observations
 
 
-def test_cmd_concurrency_rejects_a_queued_second_run(e2e, monkeypatch, tmp_path: Path) -> None:
-    """Both callers exiting 0 is a queue, not a lease refusal: the row must fail."""
+def test_cmd_concurrency_records_the_two_caller_serialisation(e2e, monkeypatch, tmp_path: Path) -> None:
+    """--callers records the documented serialisation row; it is not a lease test."""
+    out_dir = tmp_path / "callers"
+    _session(out_dir)
+    handler, dispatches = _concurrency_handler(e2e, callers=True)
+    _install(e2e, monkeypatch, handler)
+    assert (
+        e2e.cmd_concurrency(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "expect_created": 1,
+                    "kill_after_ms": 120_000,
+                    "callers": True,
+                    "out": str(out_dir),
+                }
+            )
+        )
+        == 0
+    )
+    assert dispatches == [
+        e2e.INTERRUPT_WORKFLOW,
+        e2e.WORKFLOW_FILE,
+        e2e.WORKFLOW_FILE,
+        e2e.SCAN_B_WORKFLOW,
+    ]
+    callers = json.loads((out_dir / "concurrency-callers.json").read_text(encoding="utf-8"))
+    assert callers["steps"] == {"first": 0, "second": 0}
+    assert sorted(callers["created"].values()) == [0, 1]
+    assert callers["ok"] is True
+    observations = e2e._observations_from_artifacts(out_dir, session=callers["session"])
+    evidence = e2e.classify(observations["callers-serialised"])
+    assert evidence.klass == e2e.REAL
+    assert "not a lease test" in evidence.justification
+
+
+def test_cmd_concurrency_rejects_both_scans_succeeding(e2e, monkeypatch, tmp_path: Path) -> None:
+    """Both scans exiting 0 is a serialisation/queue, not a lease refusal: the row must fail."""
     out_dir = tmp_path / "queued"
     _session(out_dir)
+    handler, _ = _concurrency_handler(e2e, callers=False, harness_code=0)
+    _install(e2e, monkeypatch, handler)
+    with pytest.raises(e2e.AcceptanceFailure):
+        e2e.cmd_concurrency(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "expect_created": 1,
+                    "kill_after_ms": 120_000,
+                    "callers": False,
+                    "out": str(out_dir),
+                }
+            )
+        )
+    payload = json.loads((out_dir / "concurrency.json").read_text(encoding="utf-8"))
+    assert payload["ok"] is False
+
+
+def test_cmd_interrupt_records_the_crash_window(e2e, monkeypatch, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    config = tmp_path / "upstream-sync.toml"
+    config.write_text("[upstream]\n", encoding="utf-8")
+    task_issue = {
+        "number": 1,
+        "title": "task",
+        "state": "OPEN",
+        "url": "https://example.invalid/issues/1",
+        "body": '{"task_id": "task-' + "a" * 64 + '"}',
+    }
     runs: list[dict] = []
-    logs = {1: _apply_log(1, 1), 2: _apply_log(0, 0)}
+    issue_calls = {"value": 0}
 
     def handler(command: list[str]):
         if command[:3] == ["gh", "secret", "list"]:
-            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
+            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated\n", "")
+        if command[:3] == ["gh", "workflow", "run"]:
+            runs.append(
+                {
+                    "databaseId": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "url": "https://example.invalid/runs/1",
+                    "createdAt": e2e.utc_now(),
+                }
+            )
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["gh", "run", "list"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(runs), "")
+        if command[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(
+                command, 0, "interrupted scan: exit code 124 after 24114 ms\n", ""
+            )
+        if command[:3] == ["gh", "issue", "list"]:
+            issue_calls["value"] += 1
+            issues = [] if issue_calls["value"] == 1 else [task_issue]
+            return subprocess.CompletedProcess(command, 0, json.dumps(issues), "")
+        if len(command) > 3 and command[1:3] == ["-m", "upstream_sync"]:
+            if command[3] == "status":
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    json.dumps(
+                        {
+                            "intents": {
+                                "pending": 0,
+                                "creating": 1,
+                                "created": 1,
+                                "verified": 0,
+                                "abandoned": 0,
+                            },
+                            "unrecorded_verified": 1,
+                            "records": 1,
+                        }
+                    ),
+                    "",
+                )
+            if command[3] == "reconcile":
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps({"findings": [{"kind": "issue-without-record"}]}), ""
+                )
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    assert (
+        e2e.cmd_interrupt(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "kill_after_ms": 25000,
+                    "recover": False,
+                    "lease_wait_seconds": 0,
+                    "config": str(config),
+                    "out": str(out_dir),
+                }
+            )
+        )
+        == 0
+    )
+    payload = json.loads((out_dir / "interrupt.json").read_text(encoding="utf-8"))
+    assert payload["interrupted_code"] == 124
+    assert payload["killed_by_timer"] is True
+    assert payload["crash_hit"] is True
+    assert payload["crash_evidence"]["creating"] == 1
+    assert payload["ok"] is True
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
+    assert e2e.classify(observations["interrupt"]).klass == e2e.REAL
+
+
+def _recover_handler(e2e, *, attempts: int):
+    runs: list[dict] = []
+    logs: dict[int, str] = {}
+    exit6 = _apply_log(0, 0).replace(
+        "scan exit code: 0 (ok)",
+        "scan exit code: 6 (state conflict: the ledger writer lease is held by another run)",
+    )
+    task_issue = {
+        "number": 1,
+        "title": "task",
+        "state": "OPEN",
+        "url": "https://example.invalid/issues/1",
+        "body": '{"task_id": "task-' + "a" * 64 + '"}',
+    }
+
+    def handler(command: list[str]):
+        if command[:3] == ["gh", "secret", "list"]:
+            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated\n", "")
         if command[:3] == ["gh", "workflow", "run"]:
             run_id = len(runs) + 1
+            success = run_id > attempts
+            logs[run_id] = _apply_log(0, 0) if success else exit6
             runs.append(
                 {
                     "databaseId": run_id,
                     "status": "completed",
-                    "conclusion": "success",
+                    "conclusion": "success" if success else "failure",
                     "url": f"https://example.invalid/runs/{run_id}",
                     "createdAt": e2e.utc_now(),
                 }
@@ -422,16 +624,93 @@ def test_cmd_concurrency_rejects_a_queued_second_run(e2e, monkeypatch, tmp_path:
         if command[:3] == ["gh", "run", "view"]:
             return subprocess.CompletedProcess(command, 0, logs[int(command[3])], "")
         if command[:3] == ["gh", "issue", "list"]:
-            return subprocess.CompletedProcess(command, 0, "[]", "")
+            return subprocess.CompletedProcess(command, 0, json.dumps([task_issue]), "")
+        if len(command) > 3 and command[1:3] == ["-m", "upstream_sync"] and command[3] == "reconcile":
+            return subprocess.CompletedProcess(command, 0, json.dumps({"findings": []}), "")
         raise AssertionError(f"unexpected command: {command}")
 
-    _install(e2e, monkeypatch, handler)
-    with pytest.raises(e2e.AcceptanceFailure):
-        e2e.cmd_concurrency(
-            argparse_namespace({"tool_sha": VALID_SHA, "expect_created": 1, "out": str(out_dir)})
+    return handler
+
+
+def test_cmd_recover_polls_until_the_dead_lease_expires(e2e, monkeypatch, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    config = tmp_path / "upstream-sync.toml"
+    config.write_text("[upstream]\n", encoding="utf-8")
+    (out_dir / "interrupt.json").write_text(
+        json.dumps({"session": "2026-12-10T00:00:00Z", "crash_hit": True}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(e2e.time, "sleep", lambda _seconds: None)
+    _install(e2e, monkeypatch, _recover_handler(e2e, attempts=2))
+    assert (
+        e2e.cmd_recover(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "config": str(config),
+                    "lease_wait_seconds": 60,
+                    "out": str(out_dir),
+                }
+            )
         )
-    payload = json.loads((out_dir / "concurrency.json").read_text(encoding="utf-8"))
-    assert payload["ok"] is False
+        == 0
+    )
+    payload = json.loads((out_dir / "recovery.json").read_text(encoding="utf-8"))
+    assert len(payload["attempts"]) == 3
+    assert [attempt["scan_exit_code"] for attempt in payload["attempts"]] == [6, 6, 0]
+    assert payload["created"] == 0
+    assert payload["recovered"] is True
+    assert payload["bound_hit"] is False
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
+    assert e2e.classify(observations["interrupt-recovery"]).klass == e2e.REAL
+
+
+def test_cmd_recover_records_a_bound_hit_as_not_tested(e2e, monkeypatch, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    config = tmp_path / "upstream-sync.toml"
+    config.write_text("[upstream]\n", encoding="utf-8")
+    (out_dir / "interrupt.json").write_text(
+        json.dumps({"session": "2026-12-10T00:00:00Z", "crash_hit": True}),
+        encoding="utf-8",
+    )
+    _install(e2e, monkeypatch, _recover_handler(e2e, attempts=99))
+    assert (
+        e2e.cmd_recover(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "config": str(config),
+                    "lease_wait_seconds": 0,
+                    "out": str(out_dir),
+                }
+            )
+        )
+        == 0
+    )
+    payload = json.loads((out_dir / "recovery.json").read_text(encoding="utf-8"))
+    assert payload["bound_hit"] is True
+    assert payload["recovered"] is False
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
+    assert e2e.classify(observations["interrupt-recovery"]).klass == e2e.NOT_TESTED
+
+
+def test_cmd_recover_requires_a_recorded_crash_window(e2e, monkeypatch, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    monkeypatch.setattr(e2e, "dispatch_workflow", lambda *args, **kwargs: pytest.fail("no dispatch"))
+    with pytest.raises(e2e.UsageError, match="interrupt phase first"):
+        e2e.cmd_recover(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "config": str(tmp_path / "missing.toml"),
+                    "lease_wait_seconds": 0,
+                    "out": str(out_dir),
+                }
+            )
+        )
 
 
 def test_local_template_renders_and_validates(e2e, tmp_path: Path) -> None:
@@ -2022,17 +2301,18 @@ def test_classifier_concurrency_requires_one_winner_and_one_refusal(e2e) -> None
         row="concurrency",
         row_type="concurrency",
         executed=True,
-        steps={"first": 0, "second": e2e.EXIT_STATE},
+        steps={"interrupt": e2e.EXIT_STATE, "apply": 0},
         created=1,
         expected_created=1,
         duplicates=0,
+        created_by="apply",
     )
     assert _classes(e2e, good)[0] == e2e.REAL
     both_ok = e2e.Observation(
         row="concurrency",
         row_type="concurrency",
         executed=True,
-        steps={"first": 0, "second": 0},
+        steps={"interrupt": 0, "apply": 0},
         created=1,
         expected_created=1,
         duplicates=0,
@@ -2042,7 +2322,7 @@ def test_classifier_concurrency_requires_one_winner_and_one_refusal(e2e) -> None
         row="concurrency",
         row_type="concurrency",
         executed=True,
-        steps={"first": 0, "second": e2e.EXIT_STATE},
+        steps={"interrupt": e2e.EXIT_STATE, "apply": 0},
         created=1,
         expected_created=1,
         duplicates=1,
@@ -2052,8 +2332,8 @@ def test_classifier_concurrency_requires_one_winner_and_one_refusal(e2e) -> None
         row="concurrency",
         row_type="concurrency",
         executed=True,
-        steps={"first": 0, "second": e2e.EXIT_STATE},
-        created=2,
+        steps={"interrupt": 0, "apply": e2e.EXIT_STATE},
+        created=0,
         expected_created=1,
         duplicates=0,
     )
@@ -2062,39 +2342,95 @@ def test_classifier_concurrency_requires_one_winner_and_one_refusal(e2e) -> None
     assert "expected 1" in justification
 
 
-def test_classifier_interrupt_requires_recovery_and_clean_ledger(e2e) -> None:
-    not_recovered = e2e.Observation(
+def test_classifier_callers_serialisation_requires_both_success_and_one_creator(e2e) -> None:
+    good = e2e.Observation(
+        row="callers-serialised",
+        row_type="callers",
+        executed=True,
+        steps={"first": 0, "second": 0},
+        created_counts={"first": 1, "second": 0},
+        expected_created=1,
+        duplicates=0,
+    )
+    assert _classes(e2e, good)[0] == e2e.REAL
+    wrong = e2e.Observation(
+        row="callers-serialised",
+        row_type="callers",
+        executed=True,
+        steps={"first": 0, "second": 0},
+        created_counts={"first": 1, "second": 1},
+        expected_created=1,
+        duplicates=0,
+    )
+    assert _classes(e2e, wrong)[0] == e2e.NOT_TESTED
+    refused = e2e.Observation(
+        row="callers-serialised",
+        row_type="callers",
+        executed=True,
+        steps={"first": 0, "second": e2e.EXIT_STATE},
+        created_counts={"first": 1, "second": 0},
+        expected_created=1,
+        duplicates=0,
+    )
+    assert _classes(e2e, refused)[0] == e2e.NOT_TESTED
+
+
+def test_classifier_interrupt_requires_the_crash_window(e2e) -> None:
+    crash = e2e.Observation(
         row="interrupt",
         row_type="interrupt",
         executed=True,
-        recovered=False,
-        steps={"interrupt": 137},
+        crash_hit=True,
+        steps={"interrupt": 124},
     )
-    klass, justification = _classes(e2e, not_recovered)
-    assert klass == e2e.NOT_TESTED
-    assert "--recover" in justification
-    good = e2e.Observation(
+    assert _classes(e2e, crash)[0] == e2e.REAL
+    no_crash = e2e.Observation(
         row="interrupt",
         row_type="interrupt",
+        executed=True,
+        crash_hit=False,
+        steps={"interrupt": 0},
+    )
+    klass, justification = _classes(e2e, no_crash)
+    assert klass == e2e.NOT_TESTED
+    assert "crash window" in justification
+
+
+def test_classifier_recovery_requires_exit_zero_created_zero_and_clean_ledger(e2e) -> None:
+    good = e2e.Observation(
+        row="interrupt-recovery",
+        row_type="interrupt_recovery",
         executed=True,
         recovered=True,
-        steps={"interrupt": 137, "recovery": 0, "reconcile": 0},
+        created=0,
+        steps={"apply": 0, "reconcile": 0},
         duplicates=0,
         ledger_complete=True,
     )
     assert _classes(e2e, good)[0] == e2e.REAL
-    bad = e2e.Observation(
-        row="interrupt",
-        row_type="interrupt",
+    not_yet = e2e.Observation(
+        row="interrupt-recovery",
+        row_type="interrupt_recovery",
         executed=True,
-        recovered=True,
-        steps={"interrupt": 137, "recovery": 0, "reconcile": e2e.EXIT_STATE},
+        recovered=False,
+        steps={"apply": e2e.EXIT_STATE, "reconcile": 0},
         duplicates=0,
         ledger_complete=False,
     )
-    klass, justification = _classes(e2e, bad)
+    klass, justification = _classes(e2e, not_yet)
     assert klass == e2e.NOT_TESTED
-    assert "record" in justification
+    assert "900 s" in justification
+    created = e2e.Observation(
+        row="interrupt-recovery",
+        row_type="interrupt_recovery",
+        executed=True,
+        recovered=True,
+        created=1,
+        steps={"apply": 0, "reconcile": 0},
+        duplicates=0,
+        ledger_complete=True,
+    )
+    assert _classes(e2e, created)[0] == e2e.NOT_TESTED
 
 
 def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
@@ -2435,7 +2771,8 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
         json.dumps(
             {
                 "session": session,
-                "steps": {"first": 0, "second": e2e.EXIT_STATE},
+                "steps": {"interrupt": e2e.EXIT_STATE, "apply": 0},
+                "winner": "apply",
                 "created": 1,
                 "expected_created": 1,
                 "issues": [],
@@ -2447,8 +2784,21 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
         json.dumps(
             {
                 "session": session,
-                "steps": {"interrupt": 137, "recovery": 0, "reconcile": 0},
+                "steps": {"interrupt": 124},
+                "crash_hit": True,
+                "duplicates": 0,
+                "issues": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "recovery.json").write_text(
+        json.dumps(
+            {
+                "session": session,
+                "steps": {"apply": 0, "reconcile": 0},
                 "recovered": True,
+                "created": 0,
                 "duplicates": 0,
                 "ledger_complete": True,
                 "issues": [],
@@ -2534,7 +2884,9 @@ def test_collect_writes_the_evidence_document_offline(e2e, monkeypatch, tmp_path
     assert classes["guard-allowlist"] == e2e.MOCK
     assert classes["remote-export"] == e2e.REAL, classes["remote-export"]
     assert classes["concurrency"] == e2e.REAL, classes["concurrency"]
+    assert classes["callers-serialised"] == e2e.NOT_TESTED
     assert classes["interrupt"] == e2e.REAL, classes["interrupt"]
+    assert classes["interrupt-recovery"] == e2e.REAL, classes["interrupt-recovery"]
     assert classes["negative-rewrite"] == e2e.NOT_TESTED
     assert payload["remote_state"]["exists"] is True
     assert payload["secret_names"] == ["STATE_TOKEN"]
