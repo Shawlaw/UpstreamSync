@@ -1305,6 +1305,9 @@ class Observation:
     duplicates: int | None = None
     ledger_complete: bool | None = None
     recovered: bool | None = None
+    crash_hit: bool | None = None
+    created_counts: Mapping[str, int] | None = None
+    created_by: str | None = None
     blocked_reason: str | None = None
     mock_tests: tuple[str, ...] = ()
     notes: str = ""
@@ -1627,42 +1630,93 @@ def classify(observation: Observation) -> Evidence:
             return Evidence(
                 row,
                 NOT_TESTED,
-                "expected exactly one successful caller and one exit-6 lease refusal; observed "
+                "expected exactly one creating scan and one exit-6 lease refusal; observed "
                 + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
             )
         if observation.created != observation.expected_created:
             return Evidence(
                 row,
                 NOT_TESTED,
-                f"the successful caller created {observation.created!r} issue(s), expected "
+                f"the winning scan created {observation.created!r} issue(s), expected "
                 f"{observation.expected_created!r}",
             )
         return Evidence(
             row,
             REAL,
-            "two callers dispatched together produced exactly one successful apply "
-            f"({succeeded[0]} created {observation.created}) and one ledger-lease refusal "
-            f"({refused[0]} exit 6), with no duplicate task id",
-            {"steps": steps},
+            "the manual interruption harness and an ordinary apply were dispatched together and "
+            f"contended for the ledger writer lease: {succeeded[0]} created {observation.created} "
+            f"task(s), {refused[0]} refused with exit 6, and no duplicate task id exists",
+            {"steps": steps, "winner": observation.created_by},
+        )
+    if observation.row_type == "callers":
+        if not observation.executed:
+            return _mock(observation)
+        steps = dict(observation.steps or {})
+        counts = dict(observation.created_counts or {})
+        if observation.duplicates is None or observation.duplicates != 0:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"the issue list contains {observation.duplicates!r} duplicate task id(s)",
+            )
+        if set(steps) != {"first", "second"} or any(code != 0 for code in steps.values()):
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "callers of the called workflow are serialised: both must succeed; observed "
+                + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
+            )
+        if sorted(counts.values()) != [0, observation.expected_created]:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                f"expected exactly one caller to create {observation.expected_created!r} task(s) "
+                f"and the other 0; observed {counts!r}",
+            )
+        return Evidence(
+            row,
+            REAL,
+            "two callers of the called workflow are serialised by its own "
+            "upstream-sync-watch-<owner/repo> group: both succeeded and exactly one created "
+            f"{observation.expected_created} task(s) ({counts}); this is not a lease test",
+            {"steps": steps, "created": counts},
         )
     if observation.row_type == "interrupt":
+        if not observation.executed:
+            return _mock(observation)
+        if observation.crash_hit is not True:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the kill did not land in the crash window: the ledger shows no intent without a "
+                "record and no record without an issue",
+            )
+        steps = dict(observation.steps or {})
+        return Evidence(
+            row,
+            REAL,
+            "the kill landed in the real crash window: the ledger shows an intent without a "
+            "record or a record without an issue after the interrupted scan "
+            f"({', '.join(f'{name}={code}' for name, code in sorted(steps.items()))})",
+            {"steps": steps, "crash_hit": True},
+        )
+    if observation.row_type == "interrupt_recovery":
         if not observation.executed:
             return _mock(observation)
         if observation.recovered is not True:
             return Evidence(
                 row,
                 NOT_TESTED,
-                "the interruption harness ran but no --recover apply was recorded; the crash "
-                "alone never proves recovery",
+                "no later apply has yet recovered the interrupted scan; a kill after the lease "
+                "was taken can legitimately refuse with exit 6 until its 900 s lifetime expires",
             )
         steps = dict(observation.steps or {})
-        if steps.get("recovery") != 0:
+        if steps.get("apply") != 0 or observation.created != 0:
             return Evidence(
                 row,
                 NOT_TESTED,
-                f"the recovery apply exited {steps.get('recovery')!r}, not 0; a kill after the "
-                "lease was taken can legitimately refuse with exit 6 until its 900 s lifetime "
-                "expires",
+                f"the recovery apply exited {steps.get('apply')!r} with created="
+                f"{observation.created!r}; recovery must exit 0 and create nothing",
             )
         if observation.duplicates is None or observation.duplicates != 0:
             return Evidence(
@@ -1679,8 +1733,9 @@ def classify(observation: Observation) -> Evidence:
         return Evidence(
             row,
             REAL,
-            "an interrupted scan was recovered by a later apply: the recovery run exited 0, no "
-            "duplicate task id exists, and reconcile proves a record for every task issue",
+            "an interrupted scan was recovered by a later apply: the recovery run exited 0 with "
+            "created=0, no duplicate task id exists, and reconcile proves a record for every task "
+            "issue and no finding",
             {"steps": steps},
         )
     if observation.row_type == "prepare":
@@ -2267,13 +2322,25 @@ def _scan_log_facts(log: str) -> dict[str, Any]:
     }
 
 
-def cmd_concurrency(args: argparse.Namespace) -> int:
-    """Dispatch the two callers together and prove the ledger's single-writer lease."""
-    tool_sha = require_sha(args.tool_sha)
-    expected_created = require_count(args.expect_created, what="expect-created", minimum=1, maximum=50)
-    out_dir = _out_dir(args.out)
-    require_session(out_dir)
-    require_state_token(TARGET_REPOSITORY)
+def parse_interrupt_exit(log: str) -> tuple[int, int] | None:
+    """The harness line ``interrupted scan: exit code N after M ms`` (one only)."""
+    regex = re.compile(r"^interrupted scan: exit code (\d+) after (\d+) ms")
+    matches = [match for match in (regex.match(message) for message in log_messages(log)) if match]
+    if len(matches) != 1:
+        return None
+    return int(matches[0].group(1)), int(matches[0].group(2))
+
+
+def _task_issue_count(issues: Sequence[Mapping[str, Any]]) -> int:
+    return sum(1 for issue in issues if issue.get("task_issue"))
+
+
+def _run_concurrency_callers(tool_sha: str, *, expected_created: int, out_dir: Path) -> dict[str, Any]:
+    """The documented observation that the called workflow's own group serialises callers.
+
+    This is *not* a lease test: both callers succeed, one creates and the other sees the
+    already-advanced ledger.  Kept as its own row so the serialisation fact is evidence.
+    """
     first = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha, workflow=WORKFLOW_FILE)
     second = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha, workflow=SCAN_B_WORKFLOW)
     runs: dict[str, dict[str, Any]] = {}
@@ -2283,38 +2350,24 @@ def cmd_concurrency(args: argparse.Namespace) -> int:
         run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
         runs[name] = run
         log = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
-        log_paths[name] = str(save_log(out_dir, f"concurrency-{name}", run, log))
+        log_paths[name] = str(save_log(out_dir, f"callers-{name}", run, log))
         facts[name] = _scan_log_facts(log)
     steps = {
-        "first": int(
-            facts["first"]["scan_exit_code"]
-            if facts["first"]["scan_exit_code"] is not None
-            else EXIT_INTERNAL
-        ),
-        "second": int(
-            facts["second"]["scan_exit_code"]
-            if facts["second"]["scan_exit_code"] is not None
-            else EXIT_INTERNAL
-        ),
+        name: int(
+            facts[name]["scan_exit_code"] if facts[name]["scan_exit_code"] is not None else EXIT_INTERNAL
+        )
+        for name in ("first", "second")
     }
+    created = {name: int((facts[name]["summary"] or {}).get("created", 0)) for name in ("first", "second")}
     issues = _collect_issues(TARGET_REPOSITORY)
     duplicates = duplicate_task_ids(issues)
-    successes = [
-        name
-        for name in ("first", "second")
-        if steps[name] == 0
-        and facts[name]["summary"] is not None
-        and facts[name]["summary"]["created"] == expected_created
-        and runs[name].get("conclusion") == "success"
-    ]
-    refusals = [
-        name
-        for name in ("first", "second")
-        if steps[name] == EXIT_STATE
-        and (facts[name]["stopped"] is not None or runs[name].get("conclusion") == "failure")
-    ]
-    created = facts[successes[0]]["summary"]["created"] if successes else 0
-    ok = len(successes) == 1 and len(refusals) == 1 and duplicates == 0
+    counts = sorted(created.values())
+    ok = (
+        steps == {"first": 0, "second": 0}
+        and counts == [0, expected_created]
+        and duplicates == 0
+        and all(run.get("conclusion") == "success" for run in runs.values())
+    )
     payload = {
         "generated_at": utc_now(),
         "session": prepare_session_id(out_dir),
@@ -2329,113 +2382,365 @@ def cmd_concurrency(args: argparse.Namespace) -> int:
         "log_paths": log_paths,
         "ok": ok,
         "notes": (
-            "two callers with distinct concurrency groups were dispatched together; exactly one "
-            "must win the ledger writer lease (created == expected) and the other must refuse with "
-            "scan exit code 6. A queued second run (both runs exiting 0) is not accepted. A kill "
-            "after the lease was taken leaves it held for its 900 s lifetime."
+            "two callers of the reusable workflow are serialised by the called workflow's own "
+            "group upstream-sync-watch-<owner/repo>: both succeed and exactly one creates. This "
+            "is not a ledger-lease test."
+        ),
+    }
+    write_json(out_dir / "concurrency-callers.json", payload)
+    print("concurrency-callers  " + ", ".join(f"{name}={code}" for name, code in steps.items()))
+    print(f"  created {created} (expected one of {expected_created}, one 0)  duplicates {duplicates}")
+    return payload
+
+
+def cmd_concurrency(args: argparse.Namespace) -> int:
+    """Race the manual interruption harness (outside the watch group) against an apply."""
+    tool_sha = require_sha(args.tool_sha)
+    expected_created = require_count(args.expect_created, what="expect-created", minimum=1, maximum=50)
+    out_dir = _out_dir(args.out)
+    require_session(out_dir)
+    require_state_token(TARGET_REPOSITORY)
+    before_issues = _collect_issues(TARGET_REPOSITORY)
+    before_tasks = _task_issue_count(before_issues)
+    # The harness is a manual scan: it does not use the called workflow's concurrency group, so
+    # it can really overlap an ordinary apply and contend for the ledger writer lease.  A large
+    # timer keeps the harness unbudgeted (the lease race, not the timer, must decide the loser).
+    harness = dispatch_interrupt_workflow(
+        TARGET_REPOSITORY, tool_sha=tool_sha, kill_after_ms=args.kill_after_ms
+    )
+    apply = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha)
+    runs: dict[str, dict[str, Any]] = {}
+    log_paths: dict[str, str] = {}
+    logs: dict[str, str] = {}
+    for name, dispatch in (("interrupt", harness), ("apply", apply)):
+        run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
+        runs[name] = run
+        logs[name] = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
+        log_paths[name] = str(save_log(out_dir, f"concurrency-{name}", run, logs[name]))
+    interrupt_result = parse_interrupt_exit(logs["interrupt"])
+    interrupt_code = EXIT_INTERNAL if interrupt_result is None else interrupt_result[0]
+    apply_facts = _scan_log_facts(logs["apply"])
+    apply_code = (
+        EXIT_INTERNAL if apply_facts["scan_exit_code"] is None else int(apply_facts["scan_exit_code"])
+    )
+    steps = {"interrupt": interrupt_code, "apply": apply_code}
+    issues = _collect_issues(TARGET_REPOSITORY)
+    duplicates = duplicate_task_ids(issues)
+    after_tasks = _task_issue_count(issues)
+    apply_created = int((apply_facts["summary"] or {}).get("created", 0)) if apply_code == 0 else None
+    harness_created = after_tasks - before_tasks if interrupt_code == 0 else None
+    winner: str | None = None
+    created = 0
+    if apply_code == 0 and interrupt_code == EXIT_STATE and apply_created == expected_created:
+        winner, created = "apply", int(apply_created or 0)
+    elif interrupt_code == 0 and apply_code == EXIT_STATE and harness_created == expected_created:
+        winner, created = "interrupt", int(harness_created or 0)
+    ok = winner is not None and duplicates == 0 and sorted(steps.values()) == [0, EXIT_STATE]
+    payload = {
+        "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
+        "tool_sha": tool_sha,
+        "kill_after_ms": args.kill_after_ms,
+        "steps": steps,
+        "winner": winner,
+        "created": created,
+        "expected_created": expected_created,
+        "duplicates": duplicates,
+        "issues": issues,
+        "issue_counts": {"before": before_tasks, "after": after_tasks},
+        "runs": runs,
+        "facts": {"apply": apply_facts},
+        "interrupted": None if interrupt_result is None else list(interrupt_result),
+        "log_paths": log_paths,
+        "ok": ok,
+        "notes": (
+            "the manual interruption harness (outside the called workflow's watch group) and an "
+            "ordinary apply were dispatched together: exactly one scan must create the expected "
+            "task and the other must refuse with exit 6 (ledger writer lease held); no duplicate "
+            "task id may remain. Two callers of the reusable workflow are serialised by its own "
+            "group, so they can not provoke this race (see concurrency-callers)."
         ),
     }
     path = write_json(out_dir / "concurrency.json", payload)
     print("concurrency  " + ", ".join(f"{name}={code}" for name, code in steps.items()))
-    print(f"  duplicates {duplicates}  created {created} (expected {expected_created})")
+    print(f"  winner {winner}  created {created} (expected {expected_created})  duplicates {duplicates}")
     print(f"  evidence {path}")
-    for name in ("first", "second"):
+    for name in ("interrupt", "apply"):
         print(
-            f"  {name:<7} run={runs[name].get('url')} conclusion={runs[name].get('conclusion')} "
+            f"  {name:<9} run={runs[name].get('url')} conclusion={runs[name].get('conclusion')} "
             f"scan exit={steps[name]}"
         )
+    callers: dict[str, Any] | None = None
+    if args.callers:
+        callers = _run_concurrency_callers(tool_sha, expected_created=expected_created, out_dir=out_dir)
+        if not callers["ok"]:
+            raise AcceptanceFailure(
+                "the two-caller observation did not show serialisation (both succeed, exactly one creates)",
+                detail=f"steps={callers['steps']!r} created={callers['created']!r}",
+            )
     if not ok:
         raise AcceptanceFailure(
-            "the concurrent apply attempt did not produce exactly one creating run and one "
+            "the harness/apply race did not produce exactly one creating scan and one exit-6 "
             "ledger-lease refusal with no duplicate task id",
-            detail=(f"successes={successes!r} refusals={refusals!r} duplicates={duplicates} steps={steps!r}"),
+            detail=(
+                f"steps={steps!r} winner={winner!r} created={created!r} "
+                f"duplicates={duplicates} tasks={before_tasks}->{after_tasks}"
+            ),
         )
     return EXIT_OK
 
 
+def resolve_target_config(out_dir: Path, value: str | None) -> Path:
+    """The explicit config path, or the one `prepare` recorded in prepare.json."""
+    prepare = require_session(out_dir)
+    if value is not None:
+        return Path(value)
+    recorded = prepare.get("target_config")
+    return Path(recorded) if isinstance(recorded, str) else out_dir / "target" / "upstream-sync.toml"
+
+
+def _status_payload(config_path: Path) -> dict[str, Any]:
+    result = _cli(["status", "--config", str(config_path), "--json"])
+    try:
+        payload = json.loads(result.stdout) if result.stdout.strip() else None
+    except ValueError:
+        payload = None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _reconcile_kinds(config_path: Path) -> tuple[int, list[str]]:
+    result = _cli(["reconcile", "--config", str(config_path), "--json"])
+    try:
+        payload = json.loads(result.stdout) if result.stdout.strip() else None
+    except ValueError:
+        payload = None
+    return result.returncode, reconcile_finding_kinds(payload if isinstance(payload, dict) else None)
+
+
+CRASH_FINDINGS = {"issue-without-record", "record-without-issue"}
+
+
+def _crash_evidence(config_path: Path) -> dict[str, Any]:
+    """What the ledger shows after a kill: an intent without a record or the reverse."""
+    status = _status_payload(config_path)
+    intents = status.get("intents") if isinstance(status.get("intents"), Mapping) else {}
+    creating = int(intents.get("creating") or 0)
+    unrecorded = int(status.get("unrecorded_verified") or 0)
+    reconcile_code, kinds = _reconcile_kinds(config_path)
+    hit = creating > 0 or unrecorded > 0 or bool(CRASH_FINDINGS & set(kinds))
+    return {
+        "status": status,
+        "intents": dict(intents),
+        "creating": creating,
+        "unrecorded_verified": unrecorded,
+        "records": status.get("records"),
+        "reconcile_code": reconcile_code,
+        "reconcile_kinds": kinds,
+        "crash_hit": hit,
+    }
+
+
+def _recover_apply(
+    tool_sha: str,
+    config_path: Path,
+    out_dir: Path,
+    *,
+    lease_wait_seconds: int,
+) -> dict[str, Any]:
+    """Bounded poll of the recovery apply until it stops answering 6 or the bound is hit."""
+    deadline = time.monotonic() + lease_wait_seconds
+    attempts: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    duplicates = 0
+    recovered = False
+    ledger_complete = False
+    created: int | None = None
+    exit_code: int | None = None
+    reconcile_code: int | None = None
+    bound_hit = False
+    runs: list[dict[str, Any]] = []
+    while True:
+        dispatch = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha)
+        run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
+        runs.append(run)
+        log = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
+        path = save_log(out_dir, f"recover-{len(attempts) + 1}", run, log)
+        facts = _scan_log_facts(log)
+        exit_code = EXIT_INTERNAL if facts["scan_exit_code"] is None else int(facts["scan_exit_code"])
+        summary = facts["summary"] or {}
+        created = int(summary.get("created", 0)) if exit_code == 0 else None
+        issues = _collect_issues(TARGET_REPOSITORY)
+        duplicates = duplicate_task_ids(issues)
+        reconcile_code, kinds = _reconcile_kinds(config_path)
+        ledger_complete = reconcile_code == 0 and not (CRASH_FINDINGS & set(kinds))
+        attempts.append(
+            {
+                "run": run,
+                "log_path": str(path),
+                "scan_exit_code": exit_code,
+                "created": created,
+                "duplicates": duplicates,
+                "reconcile_code": reconcile_code,
+                "reconcile_kinds": kinds,
+            }
+        )
+        if exit_code == 0:
+            recovered = (
+                created == 0 and duplicates == 0 and ledger_complete and run.get("conclusion") == "success"
+            )
+            break
+        if exit_code != EXIT_STATE:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            bound_hit = True
+            break
+        time.sleep(min(30.0, remaining))
+    payload = {
+        "generated_at": utc_now(),
+        "session": prepare_session_id(out_dir),
+        "tool_sha": tool_sha,
+        "lease_wait_seconds": lease_wait_seconds,
+        "attempts": attempts,
+        "steps": {
+            "apply": EXIT_INTERNAL if exit_code is None else int(exit_code),
+            "reconcile": EXIT_INTERNAL if reconcile_code is None else int(reconcile_code),
+        },
+        "created": created,
+        "recovered": recovered,
+        "duplicates": duplicates,
+        "ledger_complete": ledger_complete,
+        "bound_hit": bound_hit,
+        "issues": issues,
+        "runs": runs,
+        "ok": recovered,
+        "notes": (
+            "a kill after the lease was taken leaves it held for its 900 s lifetime; the recovery "
+            "apply is expected to refuse with exit 6 until then, and the row is only REAL when a "
+            "later apply exits 0 with created=0, a record for every task issue and no duplicate"
+        ),
+    }
+    write_json(out_dir / "recovery.json", payload)
+    print(
+        f"recover  apply={payload['steps']['apply']} created={created!r} "
+        f"recovered={recovered} bound_hit={bound_hit} attempts={len(attempts)}"
+    )
+    return payload
+
+
 def cmd_interrupt(args: argparse.Namespace) -> int:
-    """Kill a real apply mid-flight, then optionally prove a later apply recovers it."""
+    """Kill a real apply mid-flight and record the crash-window evidence from the ledger."""
     tool_sha = require_sha(args.tool_sha)
     kill_after_ms = require_count(args.kill_after_ms, what="kill-after-ms", minimum=1, maximum=600_000)
     out_dir = _out_dir(args.out)
-    require_session(out_dir)
-    require_state_token(TARGET_REPOSITORY)
-    config_path = Path(args.config)
+    config_path = resolve_target_config(out_dir, args.config)
     if not config_path.is_file():
         raise UsageError(
             f"the remote target configuration is missing: {config_path}",
             detail="run prepare first (it writes the rendered configuration under the work directory)",
         )
+    require_state_token(TARGET_REPOSITORY)
+    before_issues = _collect_issues(TARGET_REPOSITORY)
     dispatch = dispatch_interrupt_workflow(TARGET_REPOSITORY, tool_sha=tool_sha, kill_after_ms=kill_after_ms)
     run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=dispatch)
     log = fetch_run_log(TARGET_REPOSITORY, int(run["databaseId"]))
     log_path = save_log(out_dir, "interrupt", run, log)
-    match = re.search(r"interrupted scan: exit code (\d+) after (\d+) ms", log)
-    interrupted_code = None if match is None else int(match.group(1))
-    steps: dict[str, int] = {"interrupt": EXIT_INTERNAL if interrupted_code is None else interrupted_code}
+    result = parse_interrupt_exit(log)
+    if result is None:
+        raise AcceptanceFailure(
+            "the interruption harness log has no single 'interrupted scan: exit code ...' line",
+            detail=_tail(log),
+        )
+    interrupted_code, elapsed_ms = result
+    evidence = _crash_evidence(config_path)
     issues = _collect_issues(TARGET_REPOSITORY)
     duplicates = duplicate_task_ids(issues)
-    recovered = False
-    recovery_run: dict[str, Any] | None = None
-    ledger_complete = False
-    recovery_exit: int | None = None
-    notes = (
-        "a kill after the ledger lease was taken leaves it held for its 900 s lifetime, so the "
-        "recovery apply may legitimately answer exit 6 until it expires"
-    )
-    if args.recover:
-        recovery_dispatch = dispatch_workflow(TARGET_REPOSITORY, mode="apply", tool_sha=tool_sha)
-        recovery_run = wait_for_workflow_run(TARGET_REPOSITORY, dispatch=recovery_dispatch)
-        recovery_log = fetch_run_log(TARGET_REPOSITORY, int(recovery_run["databaseId"]))
-        save_log(out_dir, "interrupt-recovery", recovery_run, recovery_log)
-        recovery_facts = _scan_log_facts(recovery_log)
-        recovery_exit = (
-            EXIT_INTERNAL
-            if recovery_facts["scan_exit_code"] is None
-            else int(recovery_facts["scan_exit_code"])
-        )
-        steps["recovery"] = recovery_exit
-        reconcile = _cli(["reconcile", "--config", str(config_path), "--json"])
-        steps["reconcile"] = reconcile.returncode
-        ledger_complete = reconcile.returncode == 0
-        duplicates = duplicate_task_ids(issues)
-        recovered = (
-            recovery_run.get("conclusion") == "success"
-            and recovery_exit == 0
-            and duplicates == 0
-            and ledger_complete
-        )
+    killed = interrupted_code in {124, 137}
     payload = {
         "generated_at": utc_now(),
         "session": prepare_session_id(out_dir),
         "tool_sha": tool_sha,
         "kill_after_ms": kill_after_ms,
-        "steps": steps,
+        "steps": {"interrupt": interrupted_code},
         "interrupted_code": interrupted_code,
-        "recovered": recovered,
-        "recovery_run": recovery_run,
+        "elapsed_ms": elapsed_ms,
+        "killed_by_timer": killed,
+        "crash_hit": evidence["crash_hit"],
+        "crash_evidence": evidence,
+        "issue_counts": {
+            "before": _task_issue_count(before_issues),
+            "after": _task_issue_count(issues),
+        },
         "duplicates": duplicates,
-        "ledger_complete": ledger_complete,
         "issues": issues,
+        "run": run,
         "log_path": str(log_path),
-        "ok": recovered,
-        "notes": notes,
+        "ok": bool(killed and evidence["crash_hit"]),
+        "notes": (
+            "a crash-window hit is REAL when the ledger shows an intent without a record (or a "
+            "record without an issue) after the kill. The dead writer's lease then makes an "
+            "immediate recovery apply refuse with exit 6; run the separate recover phase once the "
+            "900 s lease has expired."
+        ),
     }
     path = write_json(out_dir / "interrupt.json", payload)
-    print("interrupt  " + ", ".join(f"{name}={code}" for name, code in steps.items()))
-    print(f"  killed with {interrupted_code!r}; recovered={recovered}")
+    print(
+        f"interrupt  exit={interrupted_code} after {elapsed_ms} ms  killed={killed}  "
+        f"crash_hit={evidence['crash_hit']}"
+    )
+    print(
+        f"  intents.creating={evidence['creating']} unrecorded={evidence['unrecorded_verified']} "
+        f"reconcile={evidence['reconcile_code']} kinds={evidence['reconcile_kinds']}"
+    )
+    print(f"  issues {payload['issue_counts']['before']} -> {payload['issue_counts']['after']}")
     print(f"  evidence {path}")
-    if not args.recover:
-        print("  NOT TESTED: pass --recover to dispatch the recovery apply and prove the ledger")
-        return EXIT_OK
-    if not recovered:
-        raise AcceptanceFailure(
-            "the recovery apply did not prove a clean ledger after the interrupted scan",
-            detail=(
-                f"recovery exit={recovery_exit!r} duplicates={duplicates} "
-                f"ledger_complete={ledger_complete}. {notes}"
-            ),
+    if not payload["ok"]:
+        print(
+            "  NOT TESTED: the kill did not land in the crash window"
+            if not evidence["crash_hit"]
+            else "  NOT TESTED: the harness was not killed by its timer"
         )
+    if args.recover:
+        print("  --recover is deprecated: run `recover --lease-wait-seconds <n>` as a separate phase")
+        _recover_apply(
+            tool_sha,
+            config_path,
+            out_dir,
+            lease_wait_seconds=args.lease_wait_seconds,
+        )
+    return EXIT_OK
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """Prove that a later ordinary apply recovers the interrupted scan's ledger state."""
+    tool_sha = require_sha(args.tool_sha)
+    out_dir = _out_dir(args.out)
+    require_session(out_dir)
+    interrupt = read_json(out_dir / "interrupt.json")
+    if not isinstance(interrupt, dict) or interrupt.get("session") != prepare_session_id(out_dir):
+        raise UsageError(
+            "no interrupt.json for this session; run the interrupt phase first",
+            detail=f"expected {out_dir / 'interrupt.json'}",
+        )
+    config_path = resolve_target_config(out_dir, args.config)
+    if not config_path.is_file():
+        raise UsageError(
+            f"the remote target configuration is missing: {config_path}",
+            detail="run prepare first (it writes the rendered configuration under the work directory)",
+        )
+    if not interrupt.get("crash_hit"):
+        raise UsageError(
+            "the recorded interrupt did not hit the crash window; there is nothing to recover",
+            detail="re-run interrupt with a larger --kill-after-ms (the real crash window was around "
+            "25 s for a one-commit advance)",
+        )
+    require_state_token(TARGET_REPOSITORY)
+    lease_wait = require_count(args.lease_wait_seconds, what="lease-wait-seconds", minimum=0, maximum=3_600)
+    payload = _recover_apply(tool_sha, config_path, out_dir, lease_wait_seconds=lease_wait)
+    if not payload["ok"] and payload["bound_hit"]:
+        print("  NOT TESTED: the dead writer's lease is still held; re-run recover after it expires")
+    elif not payload["ok"]:
+        print("  NOT TESTED: the recovery apply did not prove a clean ledger")
     return EXIT_OK
 
 
@@ -3040,13 +3345,23 @@ ACCEPTANCE_ROWS: tuple[tuple[str, str], ...] = (
     ),
     (
         "concurrency",
-        "Two callers dispatched together produce one creating apply and one ledger-lease refusal, "
-        "with no duplicate task id.",
+        "The manual interruption harness and an ordinary apply race for the ledger writer lease: "
+        "exactly one scan creates and the other refuses with exit 6; no duplicate task id.",
+    ),
+    (
+        "callers-serialised",
+        "Two callers of the called workflow are serialised by its own group: both succeed and "
+        "exactly one creates; this is not a lease test.",
     ),
     (
         "interrupt",
-        "An interrupted apply is recovered by a later apply with a record for every task issue and "
-        "no duplicate task id.",
+        "The kill lands in the crash window: the ledger shows an intent without a record or a "
+        "record without an issue after the interrupted scan.",
+    ),
+    (
+        "interrupt-recovery",
+        "A later apply recovers the interrupted scan: exit 0 with created=0, a record for every "
+        "task issue and no duplicate task id.",
     ),
     (
         "fault-injection",
@@ -3397,6 +3712,7 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
         ("remote-export", "remote-export", "remote_export"),
         ("concurrency", "concurrency", "concurrency"),
         ("interrupt", "interrupt", "interrupt"),
+        ("recovery", "interrupt-recovery", "interrupt_recovery"),
     ):
         payload = read_json(out_dir / f"{label}.json")
         if not isinstance(payload, dict) or payload.get("session") != session:
@@ -3428,6 +3744,16 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
                 created=int(payload.get("created") or 0),
                 expected_created=int(payload.get("expected_created") or 0),
                 duplicates=duplicate_task_ids(payload.get("issues") or []),
+                created_by=payload.get("winner"),
+            )
+        elif row_type == "interrupt":
+            observations[row] = Observation(
+                row=row,
+                row_type=row_type,
+                executed=True,
+                steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
+                crash_hit=bool(payload.get("crash_hit")),
+                duplicates=duplicate_task_ids(payload.get("issues") or []),
             )
         else:
             observations[row] = Observation(
@@ -3436,9 +3762,21 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
                 executed=True,
                 steps={str(name): int(code) for name, code in (payload.get("steps") or {}).items()},
                 recovered=bool(payload.get("recovered")),
+                created=int(payload.get("created") or 0),
                 duplicates=duplicate_task_ids(payload.get("issues") or []),
                 ledger_complete=bool(payload.get("ledger_complete")),
             )
+    callers = read_json(out_dir / "concurrency-callers.json")
+    if isinstance(callers, dict) and callers.get("session") == session:
+        observations["callers-serialised"] = Observation(
+            row="callers-serialised",
+            row_type="callers",
+            executed=True,
+            steps={str(name): int(code) for name, code in (callers.get("steps") or {}).items()},
+            created_counts={str(name): int(count) for name, count in (callers.get("created") or {}).items()},
+            expected_created=int(callers.get("expected_created") or 0),
+            duplicates=duplicate_task_ids(callers.get("issues") or []),
+        )
     negative = read_json(out_dir / "negative.json")
     if isinstance(negative, dict) and negative.get("session") == session:
         for row in negative.get("scenarios") or []:
@@ -3800,35 +4138,83 @@ def build_parser() -> argparse.ArgumentParser:
 
     concurrency = sub.add_parser(
         "concurrency",
-        help="dispatch both callers together and prove the ledger's single-writer lease",
+        help="race the manual interruption harness against an ordinary apply for the writer lease",
     )
     concurrency.add_argument("--tool-sha", required=True, help="full 40-character tool commit SHA")
     concurrency.add_argument(
-        "--expect-created", type=int, default=1, help="created count of the winning apply"
+        "--expect-created", type=int, default=1, help="created count of the winning scan"
+    )
+    concurrency.add_argument(
+        "--kill-after-ms",
+        type=int,
+        default=120_000,
+        help=(
+            "timer for the manual harness in the race (default: 120000, large enough that the "
+            "lease, not the timer, decides the loser)"
+        ),
+    )
+    concurrency.add_argument(
+        "--callers",
+        action="store_true",
+        help=(
+            "also record the two-caller observation (the called workflow's own group serialises "
+            "them; both succeed and exactly one creates) as its own documented row"
+        ),
     )
     concurrency.add_argument("--out", default=None, help="work directory (default: out/e2e)")
     concurrency.set_defaults(func=cmd_concurrency)
 
     interrupt = sub.add_parser(
         "interrupt",
-        help="kill a real apply mid-flight and optionally prove a later apply recovers it",
+        help="kill a real apply mid-flight and record the crash-window ledger evidence",
     )
     interrupt.add_argument("--tool-sha", required=True, help="full 40-character tool commit SHA")
     interrupt.add_argument(
-        "--kill-after-ms", type=int, default=800, help="kill the scan process after this many ms"
+        "--kill-after-ms", type=int, default=25000, help="kill the scan process after this many ms"
     )
     interrupt.add_argument(
         "--recover",
         action="store_true",
-        help="dispatch the recovery apply and require a clean ledger",
+        help=(
+            "deprecated: immediately dispatch the recovery apply (use the separate recover phase "
+            "with --lease-wait-seconds instead)"
+        ),
+    )
+    interrupt.add_argument(
+        "--lease-wait-seconds",
+        type=int,
+        default=0,
+        help="only with --recover: bounded poll for the dead writer's lease",
     )
     interrupt.add_argument(
         "--config",
-        default=str(DEFAULT_OUT / "target" / "upstream-sync.toml"),
-        help="the target configuration (default: the one prepare rendered)",
+        default=None,
+        help="the target configuration (default: the path prepare recorded)",
     )
     interrupt.add_argument("--out", default=None, help="work directory (default: out/e2e)")
     interrupt.set_defaults(func=cmd_interrupt)
+
+    recover = sub.add_parser(
+        "recover",
+        help="dispatch the recovery apply and prove the interrupted scan was recovered",
+    )
+    recover.add_argument("--tool-sha", required=True, help="full 40-character tool commit SHA")
+    recover.add_argument(
+        "--lease-wait-seconds",
+        type=int,
+        default=900,
+        help=(
+            "bounded poll until the dead writer's 900 s lease expires and the apply stops "
+            "answering exit 6 (default: 900)"
+        ),
+    )
+    recover.add_argument(
+        "--config",
+        default=None,
+        help="the target configuration (default: the path prepare recorded)",
+    )
+    recover.add_argument("--out", default=None, help="work directory (default: out/e2e)")
+    recover.set_defaults(func=cmd_recover)
 
     negative = sub.add_parser("negative", help="the safe negative scenarios on the test repositories")
     negative.add_argument(

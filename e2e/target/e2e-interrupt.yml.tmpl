@@ -88,13 +88,23 @@ jobs:
           fi
           report="$RUNNER_TEMP/upstream-sync-report.json"
           stderr_file="$RUNNER_TEMP/upstream-sync-scan.stderr"
+          # GNU timeout takes seconds (with decimals); "600000ms" is rejected with exit 125.
+          kill_seconds="$(awk -v ms="$KILL_AFTER_MS" 'BEGIN { printf "%.3f", ms / 1000 }')"
           start="$(date +%s%3N)"
           code=0
-          timeout -s KILL "${KILL_AFTER_MS}ms" python -m upstream_sync scan --config upstream-sync.toml --apply --json > "$report" 2> "$stderr_file" || code=$?
+          timeout -s KILL "${kill_seconds}s" python -m upstream_sync scan --config upstream-sync.toml --apply --json > "$report" 2> "$stderr_file" || code=$?
           end="$(date +%s%3N)"
-          echo "interrupted scan: exit code $code after $((end - start)) ms (137 = killed by the timer)"
+          echo "interrupted scan: exit code $code after $((end - start)) ms (124/137 = killed by the timer)"
           if [ -s "$report" ]; then
             echo "report bytes: $(wc -c < "$report")"
+            # The CLI's JSON error envelope names the exit class and the reason (a lease
+            # conflict, a policy refusal, ...); it carries no credentials. Only a small
+            # envelope is printed - a full success report stays in the file.
+            if [ "$(wc -c < "$report")" -lt 2000 ]; then
+              echo "report: $(cat "$report")"
+            else
+              echo 'report: (a full scan report; see the file on the runner)'
+            fi
           else
             echo "report: empty (the process was killed before it could write one)"
           fi
