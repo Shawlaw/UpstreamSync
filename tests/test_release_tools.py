@@ -485,12 +485,12 @@ def test_venv_paths_are_platform_specific(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert release._venv_console_script(tmp_path).name == "upstream-sync"
 
 
-def test_package_version_is_the_release_candidate_everywhere() -> None:
+def test_package_version_is_the_release_everywhere() -> None:
     """One version string: pyproject, the runtime module and uv.lock must agree."""
     import upstream_sync
 
     metadata = release.project_metadata(REPO_ROOT)
-    assert metadata["version"] == "1.0.0rc2"
+    assert metadata["version"] == "1.0.0"
     assert upstream_sync.__version__ == metadata["version"]
     locked = release.lock_versions(REPO_ROOT)
     assert locked[release.normalise_name(metadata["name"])] == metadata["version"]
@@ -519,7 +519,7 @@ def test_stdlib_metadata_carries_the_real_pyproject_metadata() -> None:
     assert "Metadata-Version: 2.4" in text
     assert "License-Expression: MIT" in text
     assert "License-File: LICENSE" in text
-    assert "Classifier: Development Status :: 3 - Alpha" in text
+    assert "Classifier: Development Status :: 5 - Production/Stable" in text
     assert "Keywords: github,upstream,sync,automation,provenance" in text
     assert "Project-URL: Homepage, https://github.com/Shawlaw/UpstreamSync" in text
     assert "Requires-Dist: jsonschema>=4.22,<5" in text

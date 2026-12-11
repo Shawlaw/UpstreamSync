@@ -446,7 +446,7 @@ wheels = [
 
 [[package]]
 name = "upstream-sync"
-version = "1.0.0rc2"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "jsonschema" },

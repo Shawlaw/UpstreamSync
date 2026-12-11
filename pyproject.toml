@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "upstream-sync"
-version = "1.0.0rc2"
+version = "1.0.0"
 description = "Deterministic upstream monitoring that turns upstream commits, releases and advisories into contract-checked port tasks."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -12,7 +12,7 @@ license = { file = "LICENSE" }
 authors = [{ name = "Shawlaw" }]
 keywords = ["github", "upstream", "sync", "automation", "provenance"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 __all__ = ["__version__", "CONTRACT_VERSION"]
 
-__version__ = "1.0.0rc2"
+__version__ = "1.0.0"
 
 #: Version of the vendored public issue-task contract (``contracts/issue-task/v1``).
 CONTRACT_VERSION = "1.0.0"
