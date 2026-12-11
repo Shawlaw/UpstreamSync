@@ -183,7 +183,12 @@ Consequences that the tests pin:
 * when an upstream has no new events, no issue and no meaningless state commit is produced.
 
 The ledger records full SHAs, issue identifiers/URLs and disposition evidence; every stored
-digest is recomputed on read, so a hand-edited store is refused rather than trusted.
+digest is recomputed on read, so a hand-edited store is refused rather than trusted. For a
+disposition record that means the `evidence` map is re-derived with the same canonical digest
+function the writer used and compared with its recorded `evidence_digest` on **every** read of
+either backend; a mismatch is corruption (exit `6`) naming the task id, never a repair. The
+read-only projections classify the ledger as `not-initialised`, `empty` or `ready`; only `ready`
+is a complete projection, and a read failure is a failed command rather than a state.
 
 ### Event identity and changed content
 
@@ -208,6 +213,13 @@ document is committed to a dedicated `upstream-state` ref, never to the default 
   stored, an `export` from remote state recovers it from the target issue the trusted record
   points at and re-proves the association, the body digest, the payload digest and the identity
   before emitting anything; that read is `GET`-only and needs no state write token;
+* per-record evidence integrity: a record's `evidence` map is re-hashed with the same canonical
+  digest function the writer used on every read, so an edited `evidence.issue_number` that leaves
+  the declared digests in place is corruption (exit `6`) naming the task id. Intent
+  `issue_number`/`issue_url` are not digest-signed (they are verification bookkeeping, and an
+  export follows the record's evidence instead); the state ref itself is trusted state — write
+  access to it is the state token, so a writer that recomputes every digest is indistinguishable
+  from a legitimate one;
 * a document schema version that older builds can read and upgrade in memory, and unknown
   versions are refused rather than guessed.
 

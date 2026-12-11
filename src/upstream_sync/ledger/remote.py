@@ -39,10 +39,21 @@ Read-your-own-write is tolerated, not assumed
 
 The document is versioned, migratable and deterministic
     ``schema_version`` is checked on every read (an unknown version is refused, never guessed)
-    and version ``1`` documents are upgraded in memory and written back as ``2`` on the next
-    mutation, so a state ref written by an earlier build stays readable instead of failing
+    and older documents are upgraded in memory and written back as the current version on the
+    next mutation, so a state ref written by an earlier build stays readable instead of failing
     closed on an incompatible field.  Every stored digest is recomputed (a hand-edited document
-    is ``StoreCorruptionError``), and the bytes written are key-sorted compact JSON with a
+    is ``StoreCorruptionError``), including the record's **evidence** map: it is re-hashed with
+    the same canonical :func:`~upstream_sync.ledger.records.digest_value` the writer used, so
+    editing ``evidence.issue_number`` while leaving both declared digests in place is refused
+    on every read (open, refresh after a CAS write, read-only open).  Intent entries are not
+    digest-signed as a whole — ``payload_digest``/``body_digest`` cover the payload and the
+    verified issue body, while the intent's ``issue_number``/``issue_url`` are verification
+    bookkeeping written next to them.  A remote export never follows those fields to locate a
+    carrier (the record's evidence is the carrier) and the issue URL / body-digest checks refuse
+    a wrong carrier, so they cannot redirect a task.  An editor who changes evidence *and*
+    consistently recomputes both digests produces a different document this tool cannot tell
+    from a legitimately written one; the state ref therefore has to be treated as trusted state
+    (write access is the state token).  The bytes written are key-sorted compact JSON with a
     trailing newline — identical state produces identical bytes, so a diff of the state ref is
     reviewable.  The document is also size bounded: an oversized document is a bug, and a bug
     must not be committed.
@@ -347,6 +358,9 @@ class RemoteLedger(Ledger):
             if not isinstance(host, str) or not host or "/" in host or " " in host:
                 raise ContractError("evidence_hosts must be bare host names", detail=repr(host))
         self._evidence_hosts = frozenset(host.casefold() for host in hosts)
+        #: Whether the state document existed at the latest read; ``None`` until one happens.
+        #: A read failure raises, so ``False`` always means "the store answered: no document".
+        self._initialised: bool | None = None
 
     # -- introspection ----------------------------------------------------
     @property
@@ -379,6 +393,20 @@ class RemoteLedger(Ledger):
         document, _sha = self._read_document()
         return int(document["revision"])
 
+    @property
+    def initialised(self) -> bool:
+        """Whether the state document existed at the latest read.
+
+        Every document read refreshes the answer, and a write that creates the document
+        counts as initialised.  The first access before any read performs one (validating)
+        read, so this property is never a stale guess.  A network/auth failure or a corrupt
+        document raises instead of answering ``False``: "not initialised" must only ever
+        describe a store that explicitly said it has no document.
+        """
+        if self._initialised is None:
+            self._read_document()
+        return bool(self._initialised)
+
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"RemoteLedger({self._state_repo}@{self._ref}, mode={self._mode!r})"
 
@@ -401,8 +429,11 @@ class RemoteLedger(Ledger):
         """Read and validate the document; returns ``(document, blob_sha_or_None)``."""
         ledger_ref = self._store.read_state_ledger(self._state_repo, ref=self._ref)
         if ledger_ref is None:
+            self._initialised = False
             return self._empty_document(), None
-        return self._parse(ledger_ref.content), ledger_ref.sha
+        document = self._parse(ledger_ref.content)
+        self._initialised = True
+        return document, ledger_ref.sha
 
     def _parse(self, content: bytes) -> dict[str, Any]:
         if not isinstance(content, (bytes, bytearray)):
@@ -551,6 +582,12 @@ class RemoteLedger(Ledger):
             if not isinstance(entry, dict) or set(entry) != _RECORD_FIELDS:
                 raise StoreCorruptionError("malformed record entry", detail=str(key))
             record = self._record_from_entry(str(key), entry)
+            # F02: ``record_digest`` binds only the *declared* evidence digest, so the evidence
+            # map itself must be re-derived with the same canonical ``digest_value`` the writer
+            # used.  Without this an edited ``evidence.issue_number`` travels with unchanged
+            # digests.  Fail closed, name the task id, and never "repair" the document.
+            if digest_value(record.evidence) != record.evidence_digest:
+                raise StoreCorruptionError("stored evidence does not match its digest", detail=str(key))
             if record.digest != record_digest(record):
                 raise StoreCorruptionError("stored record failed its digest check", detail=str(key))
         for key, entry in document["leases"].items():
@@ -634,6 +671,8 @@ class RemoteLedger(Ledger):
                     break
                 self._wait(attempt)
                 continue
+            # A successful write created the document if it did not exist yet.
+            self._initialised = True
             return payload
         raise StateError(
             "the remote ledger update lost the CAS race too many times",

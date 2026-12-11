@@ -303,11 +303,12 @@ def test_u11_export_remote_happy_path_across_pages_of_issues(
     assert {request.method for request in fake.requests} == {"GET"}
 
 
-def test_u11_export_remote_empty_ledger_is_an_empty_stream(
+def test_u11_export_remote_missing_document_is_not_initialised_not_empty(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A missing state ref still exports exit 0, but JSONL says the ledger never existed."""
     config = _config(tmp_path)
     fake, client = _fake()
     with _remote(client):
@@ -315,7 +316,9 @@ def test_u11_export_remote_empty_ledger_is_an_empty_stream(
     assert _export(monkeypatch, config, client, "--format", "jsonl") == 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "nothing recorded to export" in captured.err
+    assert (
+        "export: the ledger is not initialised — an empty stream here does NOT mean all tasks were processed"
+    ) in captured.err
     assert {request.method for request in fake.requests} <= {"GET"}
 
 
@@ -1046,6 +1049,7 @@ def test_u11_export_remote_json_envelope_shape(
     assert payload["repository"] == TARGET
     assert payload["state_mode"] == "remote"
     assert payload["ledger_available"] is True
+    assert payload["ledger_state"] == "ready"
     assert payload["format"] == "jsonl"
     assert payload["task_count"] == 1
     assert payload["tasks"] == [task]
@@ -1068,6 +1072,7 @@ def test_u11_export_remote_report_api_returns_the_same_result(
         lines = list(report.export_jsonl(config, reader, client))
     assert result.tasks == (task,)
     assert result.skipped == ()
+    assert result.ledger_state == report.LEDGER_READY
     assert lines == [contracts.dumps_canonical(task) + "\n"]
 
 
@@ -1142,3 +1147,170 @@ def test_u11_export_local_path_is_byte_identical_and_needs_no_client(
     payload = json.loads(capsys.readouterr().out)
     assert payload["state_mode"] == "local"
     assert payload["task_count"] == 2
+    assert payload["ledger_state"] == "ready"
+
+
+# --------------------------------------------------------------------------
+# F02 — a hand-edited record fails every read-only command (exit 6, no output)
+# --------------------------------------------------------------------------
+def _status(monkeypatch: pytest.MonkeyPatch, config: Config, client: Any, *extra: str) -> int:
+    """Run the real CLI ``status`` against the fake transport (no socket, no token)."""
+    monkeypatch.setattr("upstream_sync.runtime.build_client", lambda *args, **kwargs: client)
+    return int(cli_main(["status", "--config", str(config.config_path), *extra]))
+
+
+def _reconcile(monkeypatch: pytest.MonkeyPatch, config: Config, client: Any, *extra: str) -> int:
+    """Run the real CLI ``reconcile`` against the fake transport (no socket, no token)."""
+    monkeypatch.setattr("upstream_sync.runtime.build_client", lambda *args, **kwargs: client)
+    return int(cli_main(["reconcile", "--config", str(config.config_path), *extra]))
+
+
+def _edit_record_evidence(fake: FakeGitHub, task_id: str, number: int) -> None:
+    """Change ``evidence.issue_number`` in the stored document, leaving both digests alone."""
+    document = _state_document(fake)
+    document["records"][task_id]["evidence"]["issue_number"] = number
+    document["records"][task_id]["evidence"]["issue_url"] = f"https://github.com/{TARGET}/issues/{number}"
+    _write_state_document(fake, document)
+
+
+def test_f02_remote_edited_evidence_fails_status_export_and_reconcile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config(tmp_path)
+    fake, client = _fake()
+    task = _task()
+    _add_issue(fake, _issue_body(task), number=7)
+    with _remote(client) as ledger:
+        _seed_record(ledger, task, number=7)
+    _edit_record_evidence(fake, task["task_id"], 9)
+
+    # status: a failed command, never a status document
+    assert _status(monkeypatch, config, client, "--json") == 6
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "corruption"
+    assert "upstreams" not in payload
+    assert task["task_id"] in payload["detail"]
+
+    # export: no task on stdout, the task id is named on stderr
+    assert _export(monkeypatch, config, client, "--format", "jsonl") == 6
+    captured = capsys.readouterr()
+    _assert_empty_stdout(captured.out)
+    assert task["task_id"] in captured.err
+    assert "evidence" in captured.err
+
+    # reconcile: a failed command, never a findings document
+    assert _reconcile(monkeypatch, config, client, "--json") == 6
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "corruption"
+    assert "findings" not in payload
+    assert task["task_id"] in payload["detail"]
+
+
+# --------------------------------------------------------------------------
+# F03 — the ledger state is machine-readable, and a read failure is not a state
+# --------------------------------------------------------------------------
+def _initialise_empty_remote_ledger(client: Any) -> None:
+    """Create a real (initialised) state document that holds neither intents nor records."""
+    with _remote(client) as ledger:
+        ledger.acquire_writer("scan", "runner-a", lease_seconds=60).release()
+
+
+def test_f03_status_distinguishes_not_initialised_empty_and_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config(tmp_path)
+    fake, client = _fake()
+
+    # 1. no persisted document: not-initialised, and not "available"
+    assert _status(monkeypatch, config, client, "--json") == 0
+    ledger_view = json.loads(capsys.readouterr().out)["ledger"]
+    assert ledger_view["state"] == "not-initialised"
+    assert ledger_view["available"] is False
+    assert ledger_view["revision"] is None
+
+    # 2. the document appears between two status calls: the state refreshes to "empty"
+    _initialise_empty_remote_ledger(client)
+    assert _status(monkeypatch, config, client, "--json") == 0
+    ledger_view = json.loads(capsys.readouterr().out)["ledger"]
+    assert ledger_view["state"] == "empty"
+    assert ledger_view["available"] is True
+    assert ledger_view["revision"] == 0
+
+    # 3. a document with an intent is "ready"
+    with _remote(client) as ledger:
+        _seed_record(ledger, _task(), number=7)
+    assert _status(monkeypatch, config, client, "--json") == 0
+    ledger_view = json.loads(capsys.readouterr().out)["ledger"]
+    assert ledger_view["state"] == "ready"
+    assert ledger_view["available"] is True
+
+
+def test_f03_export_json_reports_not_initialised_and_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config(tmp_path)
+    fake, client = _fake()
+    assert _export(monkeypatch, config, client, "--json") == 0
+    not_initialised = json.loads(capsys.readouterr().out)
+    assert not_initialised["ledger_state"] == "not-initialised"
+    assert not_initialised["ledger_available"] is False
+    assert not_initialised["task_count"] == 0
+
+    _initialise_empty_remote_ledger(client)
+    assert _export(monkeypatch, config, client, "--json") == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["ledger_state"] == "empty"
+    assert empty["ledger_available"] is True
+    assert empty["task_count"] == 0
+    assert empty["skipped"] == []
+
+
+def test_f03_status_read_failure_stays_a_failed_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """403/404 on the contents root, a transport error and a corrupt document are failures."""
+    config = _config(tmp_path)
+
+    # An absent document on a repository whose contents the token cannot read is exit 5.
+    fake, client = _fake()
+    fake.set_visibility(TARGET, "private")
+    fake.queue("GET", f"/repos/{TARGET}/contents", (404, {"message": "Not Found"}))
+    assert _status(monkeypatch, config, client, "--json") == 5
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "auth"
+    assert "upstreams" not in payload
+
+    # A transport error is exit 4, not an empty status.
+    fake, client = _fake()
+    fake.queue("GET", f"/repos/{TARGET}/contents/{STATE_LEDGER_PATH}", OSError("socket closed"))
+    assert _status(monkeypatch, config, client, "--json") == 4
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "network"
+    assert "upstreams" not in payload
+
+    # A corrupt document is exit 6, not "not initialised".
+    fake, client = _fake()
+    _initialise_empty_remote_ledger(client)
+    fake.repo(TARGET).add_file(STATE_LEDGER_PATH, b'{"schema_version": "9"}', branch=STATE_REF)
+    assert _status(monkeypatch, config, client, "--json") == 6
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["kind"] == "corruption"
+    assert "upstreams" not in payload

@@ -70,7 +70,8 @@ means a human has to look.
     "backend": "local-sqlite",
     "executor_mode": "local",
     "revision": 12,
-    "message": null
+    "message": null,
+    "state": "ready"
   },
   "lease": {
     "observable": false,
@@ -122,6 +123,14 @@ Field notes:
 
 * `ledger.revision` is the store's monotone mutation counter — the cheapest way to tell whether
   a scan changed anything.
+* `ledger.state` is the machine-readable read outcome, exactly one of `not-initialised` (no
+  local ledger file / no remote `upstream-state` document; `available` is `false` there),
+  `empty` (initialised, but no intents and no records — cursors may exist) or `ready` (at least
+  one intent or record). **Only `ready` may be consumed as a complete projection.** `empty` and
+  `not-initialised` are not "everything was processed"; the difference is whether a durable
+  ledger exists at all. A **read failure is not a state**: the command exits `4` (network), `5`
+  (authentication) or `6` (corrupt/unreadable state) with the error envelope and no status
+  document, so a permission problem can never look like an empty task queue.
 * `cursor_state` is `recorded`, `none` (we could ask, there is no cursor) or `not-observable`.
   The last one only occurs for `ref = "default"`: the branch name is resolved by a scan, so a
   ledger that has rows for the upstream teaches the projection the real ref, and one that does
@@ -162,11 +171,23 @@ task payload, in ledger order. `--format json` / `--json` writes an envelope:
   "config_path": "...",
   "state_mode": "local",
   "ledger_available": true,
+  "ledger_state": "ready",
   "task_count": 1,
   "tasks": [{"schema_version": "1.0.0", "task_id": "task-...", "...": "..."}],
   "skipped_count": 0,
   "skipped": []
 }
+```
+
+`ledger_state` uses the same vocabulary as `status` (`not-initialised` / `empty` / `ready`);
+only `ready` may be consumed as a complete task stream. `ledger_available` is `false` exactly
+when `ledger_state` is `not-initialised` (the local file is absent or the remote document does
+not exist), matching `ledger.available` in `status --json`; it is `true` for `empty` and
+`ready`. In JSONL mode a ledger that was never initialised prints one stderr line and keeps the
+compatible exit code `0`:
+
+```
+export: the ledger is not initialised — an empty stream here does NOT mean all tasks were processed
 ```
 
 What "recorded" means here — deliberately narrow:
@@ -230,20 +251,26 @@ check and never echo an issue body.
 
 Two read-side limits are documented rather than hidden:
 
-* **An absent remote document exports as an empty success (exit `0`).** On a readable non-empty
-  repository this is the documented "no state yet" case; it is not proof that the remote ledger
-  records no tasks. A missing document on a non-empty repository whose contents root the token
-  cannot read is exit `5`. A repository GitHub reports with `size == 0` is trusted without the
-  readability probe (documented in `src/upstream_sync/github/api.py`), so an empty stream there is
-  the documented no-state case rather than a readability guarantee.
-* **A record's `evidence` is not digest-checked on read.** The remote `_validate_entries` re-checks
-  `record_digest` over `evidence_digest` but does not re-derive it from the evidence map (the local
-  backend does). A hand-edited `evidence.issue_number` can point at a closed non-envelope issue
-  (export exits `0` with an `issue-closed` skip, quietly retiring the task), at an open
-  non-envelope issue (exit `3`, contract) or at a missing number (exit `6`, state). It can only
-  drop a task or fail the export; it can never make an unverified task be emitted. **Operator
-  rule:** treat the `upstream-state` ref as trusted state (write access is the state token) and
-  investigate any unexpected `issue-closed` skip.
+* **An absent remote document exports as an empty success (exit `0`), but it is reported as
+  `ledger_available: false` / `ledger_state: "not-initialised"` and, in JSONL mode, with the
+  stderr warning above.** On a readable non-empty repository this is the documented "no state yet"
+  case; it is not proof that the remote ledger records no tasks. A missing document on a non-empty
+  repository whose contents root the token cannot read is exit `5`. A repository GitHub reports
+  with `size == 0` is trusted without the readability probe (documented in
+  `src/upstream_sync/github/api.py`), so an empty stream there is the documented no-state case
+  rather than a readability guarantee.
+* **The state ref itself is trusted state; the integrity checks cover the record, not intent
+  bookkeeping.** Every record's `evidence` map is re-hashed with the same canonical digest function
+  the writer used on **every** remote read (open, read-only open, and the re-read a CAS retry
+  performs); a hand-edited `evidence.issue_number` is a `StoreCorruptionError` (exit `6`) naming
+  the task id — never a repair, migration or silent skip. An editor who changes the evidence
+  **and** consistently recomputes both declared digests produces a different, internally
+  consistent document no reader can tell from a legitimately written one: that is why write
+  access to the `upstream-state` ref (the state token) is the trust boundary. Intent entries are
+  not digest-signed as a whole — their `issue_number`/`issue_url` are verification bookkeeping,
+  and a remote `export` never uses them to locate the carrier (the record's evidence is the
+  carrier); the issue URL and body-digest checks refuse a wrong carrier, so they cannot redirect
+  a task.
 
 A record whose issue is closed is the `issue-closed` skip; a second issue that happens to carry
 the same task id, or a forged envelope nobody recorded, is **ignored** by `export` (reporting it
@@ -282,7 +309,7 @@ in the test suite pins the request methods to `GET`.
   "config_path": "...",
   "state_mode": "local",
   "ledger": {"available": true, "backend": "local-sqlite", "executor_mode": "local",
-             "revision": 12, "message": null},
+             "revision": 12, "message": null, "state": "ready"},
   "checked": {"issues": 4, "task_issues": 3, "unparseable_issues": 1, "records": 3, "cursors": 1},
   "findings": [
     {

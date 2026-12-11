@@ -1344,3 +1344,39 @@ def test_u05_local_load_refuses_a_poisoned_lease_owner(tmp_path: Path, column: s
         assert "invalid owner" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
     finally:
         ledger.close()
+
+
+# --------------------------------------------------------------------------
+# F02/F03 — the local backend is unchanged; it just answers ``initialised``
+# --------------------------------------------------------------------------
+def test_f03_local_initialised_counts_the_file_a_writer_open_created(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    assert not path.exists()
+    with _open(path) as ledger:
+        assert ledger.initialised is True, "a writer open that creates the file is initialised"
+    assert path.is_file()
+    with LocalLedger(path, read_only=True) as reader:
+        assert reader.initialised is True
+
+
+def test_f02_local_edited_evidence_is_still_corruption(tmp_path: Path) -> None:
+    """The local backend already re-derived the digest; the remote fix must not change it."""
+    path = tmp_path / "state.sqlite"
+    with _open(path) as ledger:
+        _begin(ledger)
+        _verify(ledger)
+        ledger.record_disposition(
+            TASK, "deferred", evidence={"event_id": "commit-range:range", "issue_number": 7}
+        )
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.execute(
+            "UPDATE records SET evidence = ? WHERE task_id = ?",
+            (json.dumps({"event_id": "commit-range:range", "issue_number": 9}), TASK),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    with _open(path) as ledger, pytest.raises(StoreCorruptionError) as caught:
+        ledger.find_task(TASK)
+    assert TASK in f"{caught.value} {caught.value.detail}"

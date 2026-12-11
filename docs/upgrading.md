@@ -44,6 +44,25 @@ mutation (see the schema sections below). What changed for an operator:
   prints that one sentence (stream names and machine reasons only, no upstream repository name);
   the full report with `blocked[].next_action` is in `--json` or `verbose: true`.
 
+### The ledger state is machine-readable (`1.0.0`)
+
+`status --json` and `export --json` now state whether a durable ledger exists, and the two
+commands agree on the same fact:
+
+* for a remote ledger whose `upstream-state` document does not exist, `status --json` reports
+  `ledger.available: false` (it previously reported `true` with `revision: 0`) and
+  `ledger.state: "not-initialised"`; `export --json` reports the matching
+  `ledger_available: false` and `ledger_state: "not-initialised"`. An absent **local** file keeps
+  its long-standing `available: false`;
+* an existing document or file with no intents and no records is `empty` (cursors may exist),
+  and `ready` is the only state that may be consumed as a complete projection;
+* exit codes and streams are unchanged: a missing document still exits `0`, the JSONL stream is
+  still empty (plus one stderr warning that it does **not** mean all tasks were processed), and a
+  read failure is still exit `4`/`5`/`6` with the error envelope — a failure is never a state.
+
+A consumer that treated `available: true` + `revision: 0` as "nothing to do" must branch on
+`state`/`ledger_state` instead.
+
 
 ## Configuration schema (`1.0.0`, strict)
 
@@ -129,8 +148,18 @@ ref, updated only through CAS. Its shape is versioned separately from SQLite:
 * Unknown versions, unknown top-level fields, unknown entry fields and unsupported document
   sizes are refused (`StoreCorruptionError`, exit `6`) instead of guessed.
 * Every stored cursor/intent/record digest is recomputed on read: a hand-edited document is
-  refused. A resolution that reports an old document as `"schema_version": "4"` but keeps the old
-  shape fails the digest/field checks — do not hand-edit the state ref.
+  refused. That explicitly includes the record's `evidence` map, which is re-derived with the
+  same canonical digest function the writer used and compared with the stored
+  `evidence_digest`; a mismatch names the task id (exit `6`). Documents written by this or an
+  earlier build use the same function, so an upgrade does not invalidate them. A resolution that
+  reports an old document as `"schema_version": "4"` but keeps the old shape fails the
+  digest/field checks — do not hand-edit the state ref.
+* An editor who changes the evidence **and** consistently recomputes every digest produces a
+  different, internally consistent document that no read can distinguish from a legitimately
+  written one. The state ref is trusted state: write access to it (the state token) is the
+  integrity boundary. Intent `issue_number`/`issue_url` are bookkeeping and are not
+  digest-signed; a remote `export` never follows them to locate the carrier, and the issue URL /
+  body-digest checks refuse a wrong carrier.
 * `executor_mode` (`local`/`cloud`) is enforced on every open: one state ref serves one ledger
   writer mode. It is the **scanner/ledger** fence (the stored writer kind), not the executor
   role; `execution_owner` and the consumer's claim leases are independent of it.
@@ -154,7 +183,7 @@ each has a sanctioned way forward:
 | A file that is not an upstream-sync ledger, or a ledger whose `schema_migrations` table is missing/empty | The file is not trusted; reading it as a ledger would invent history. | Point `--state` at the right file, or let the first `--apply` create a new ledger. |
 | A local store written by a **newer** build | The older build does not know the newer fields and could misread them. | Upgrade the tool (or restore a backup taken before the newer build ran). Never downgrade in place. |
 | A read-only open of a store that needs migration | A read-only command must not write (and must not disturb a concurrent writer). | Run `scan --apply` once with the new build (it migrates in a transaction), then the read-only command works. |
-| A remote document with an unknown version/fields or a failed digest | The document may be hand-edited or written by an incompatible build. | Inspect the state ref's git history; restore the previous revision of the document, or upgrade the tool. Do not hand-edit. |
+| A remote document with an unknown version/fields or a failed digest (including a record whose `evidence` no longer matches its `evidence_digest`) | The document may be hand-edited or written by an incompatible build. | Inspect the state ref's git history; restore the previous revision of the document, or upgrade the tool. Do not hand-edit. |
 | A configuration with unknown keys or an unsupported `schema_version` | A typo must not silently select a default. | Fix the key; `validate` names the key and the file. |
 
 The public contract is the fourth kind of "not migrated": `contracts/issue-task/v1` is frozen and

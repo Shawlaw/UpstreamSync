@@ -491,7 +491,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         payload["state_mode"] = config.state_mode
         _print_json(payload)
     else:
-        if not result.tasks:
+        if result.ledger_state == report.LEDGER_NOT_INITIALISED:
+            # An empty stream from a ledger that was never created is not a complete stream;
+            # keep the compatible exit code (0) but say so on stderr, one line, unambiguously.
+            print(
+                "export: the ledger is not initialised — an empty stream here does NOT mean "
+                "all tasks were processed",
+                file=sys.stderr,
+            )
+        elif not result.tasks:
             # An empty JSONL stream is the honest projection of a recordless ledger:
             # no record is ever fabricated, and stdout stays pipeable.
             print("export: nothing recorded to export", file=sys.stderr)

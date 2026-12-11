@@ -459,8 +459,14 @@ class LocalLedger(Ledger):
         self._session = uuid.uuid4().hex
         self._conn: sqlite3.Connection | None = None
         self._lock = OSFileLock(self._lock_path)
+        #: Whether the ledger file exists: a read-only open requires it and a writer open that
+        #: creates it counts as initialised, so an open instance always reports ``True``.  The
+        #: "not initialised" case is a caller that could not open a ledger at all (the CLI maps
+        #: an absent file to ``None`` before constructing one).
+        self._initialised = self._path.is_file()
         if self._read_only:
             self._open_read_only()
+            self._initialised = True
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if not self._lock.acquire():
@@ -490,6 +496,8 @@ class LocalLedger(Ledger):
                 self._conn = None
             self._lock.release()
             raise
+        # A writer open creates the file (and its schema) when it was absent.
+        self._initialised = True
 
     # -- read-only construction -------------------------------------------
     def _open_read_only(self) -> None:
@@ -760,6 +768,11 @@ class LocalLedger(Ledger):
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def initialised(self) -> bool:
+        """Whether the ledger file exists (a writer open that created it counts as initialised)."""
+        return self._initialised
 
     @property
     def revision(self) -> int:

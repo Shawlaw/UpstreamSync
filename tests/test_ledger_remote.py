@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from support.fake_github import FakeContent, FakeGitHub, FakeTransport
 
-from upstream_sync.errors import ContractError, PolicyError, StateError
+from upstream_sync.errors import ContractError, NetworkError, PolicyError, StateError
 from upstream_sync.github.api import STATE_LEDGER_PATH, STATE_REF, GitHubClient, LedgerRef
 from upstream_sync.ledger import (
     Cursor,
@@ -29,11 +29,13 @@ from upstream_sync.ledger import (
     LeaseConflictError,
     LeaseFence,
     LocalLedger,
+    Record,
     RemoteLedger,
     StoreCorruptionError,
     assert_public_document,
     digest_value,
     encode_document,
+    record_digest,
 )
 from upstream_sync.ledger.remote import DOCUMENT_SCHEMA_VERSION
 
@@ -1613,3 +1615,227 @@ def test_u05_remote_load_refuses_a_poisoned_resolution_operator() -> None:
         ledger.get_intent(TASK)
     assert "invalid operator" in f"{caught.value} {getattr(caught.value, 'detail', '')}"
     assert _puts(fake) == puts, "a refused read must never republish the document"
+
+
+# --------------------------------------------------------------------------
+# F02 — the record's evidence is re-derived from its digest on every read
+# --------------------------------------------------------------------------
+OTHER = "task-" + "d" * 64
+EVIDENCE_URL = "https://github.com/Owner/Target/issues/7"
+
+
+def _record_evidence(number: int = 7) -> dict[str, Any]:
+    return {
+        "event_id": "commit-range:range",
+        "issue_number": number,
+        "issue_url": f"https://github.com/Owner/Target/issues/{number}",
+    }
+
+
+def _edit_document(fake: FakeGitHub, mutate: Any) -> None:
+    document = _document(fake)
+    mutate(document)
+    _write_document(fake, encode_document(document))
+
+
+def test_f02_remote_writer_path_record_and_resolution_round_trip() -> None:
+    """Documents this code writes keep validating, including the re-derived evidence digest."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _verify(ledger)
+    written = ledger.record_disposition(TASK, "deferred", evidence=_record_evidence())
+    assert written.evidence_digest == digest_value(written.evidence)
+
+    # A second task exercises the resolve_block writer path the brief asks to prove.
+    _begin(ledger, OTHER, position=2)
+    ledger.mark_intent_creating(OTHER)
+    ledger.mark_intent_created(OTHER, 7, EVIDENCE_URL)
+    ledger.abandon_intent(OTHER, "issue-not-visible")
+    resolved = ledger.resolve_block(OTHER, operator="ops-bot", note="the issue is readable again")
+    assert resolved.state == "created"
+
+    # A fresh handle is what every read-only projection opens; it validates the document.
+    reader = _ledger(client)
+    assert reader.initialised is True
+    reread = reader.find_task(TASK)
+    assert reread is not None
+    assert reread.evidence == written.evidence
+    assert reread.evidence_digest == digest_value(reread.evidence)
+    assert [record.task_id for record in reader.list_records()] == [TASK]
+    assert reader.get_intent(OTHER).state == "created"
+    assert _document(fake)["schema_version"] == DOCUMENT_SCHEMA_VERSION
+
+
+def test_f02_remote_edited_evidence_is_corruption_on_every_read_path() -> None:
+    """An edit of ``evidence.issue_number`` that leaves both digests in place fails closed."""
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _verify(ledger)
+    ledger.record_disposition(TASK, "deferred", evidence=_record_evidence())
+
+    def edit_evidence(document: dict[str, Any]) -> None:
+        document["records"][TASK]["evidence"]["issue_number"] = 99
+        document["records"][TASK]["evidence"]["issue_url"] = "https://github.com/Owner/Target/issues/99"
+
+    _edit_document(fake, edit_evidence)
+
+    # A fresh handle (the read-only open every projection performs) fails closed ...
+    with pytest.raises(StoreCorruptionError) as caught:
+        _ = _ledger(client).find_task(TASK)
+    assert TASK in f"{caught.value} {caught.value.detail}"
+    # ... ``initialised`` never answers "no document" for a document it cannot validate.
+    with pytest.raises(StoreCorruptionError):
+        _ = _ledger(client).initialised
+    # ... a handle that already read the valid document re-reads on the next call (the refresh
+    # a CAS retry performs) and refuses instead of serving the stale in-memory copy ...
+    with pytest.raises(StoreCorruptionError):
+        ledger.list_records()
+    # ... and a mutation re-reads before writing: nothing is rewritten, repaired or skipped.
+    puts = _puts(fake)
+    with pytest.raises(StoreCorruptionError):
+        ledger.put_cursor(
+            REPO,
+            REF,
+            STREAM,
+            Cursor.design(REPO, REF, STREAM, sha=SHA_1, event_id="commit-range:range", position=1),
+        )
+    assert _puts(fake) == puts
+    assert _document(fake)["records"][TASK]["evidence"]["issue_number"] == 99
+
+
+def test_f02_remote_edited_evidence_digest_is_refused() -> None:
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _verify(ledger)
+    ledger.record_disposition(TASK, "deferred", evidence=_record_evidence())
+    _edit_document(fake, lambda document: document["records"][TASK].update({"evidence_digest": "0" * 64}))
+    with pytest.raises(StoreCorruptionError) as caught:
+        _ledger(client).list_records()
+    assert TASK in f"{caught.value} {caught.value.detail}"
+
+
+def test_f02_remote_a_consistently_resigned_document_is_out_of_the_integrity_model() -> None:
+    """The digest chain detects edits, not an editor who recomputes every digest.
+
+    This is the documented trust boundary: the ``upstream-state`` ref itself must be treated as
+    trusted state (write access is the state token).  The read alone cannot tell this document
+    from a legitimately written one; the ``export`` chain still refuses a carrier whose body /
+    identity does not match the recorded digests.
+    """
+    fake, client = _fake()
+    ledger = _ledger(client)
+    _begin(ledger)
+    _verify(ledger)
+    ledger.record_disposition(TASK, "deferred", evidence=_record_evidence())
+
+    def resign(document: dict[str, Any]) -> None:
+        entry = document["records"][TASK]
+        entry["evidence"]["issue_number"] = 99
+        entry["evidence"]["issue_url"] = "https://github.com/Owner/Target/issues/99"
+        entry["evidence_digest"] = digest_value(entry["evidence"])
+        prototype = Record(
+            task_id=TASK,
+            repo=entry["repo"],
+            ref=entry["ref"],
+            stream=entry["stream"],
+            event_id=entry["event_id"],
+            disposition=entry["disposition"],
+            evidence=entry["evidence"],
+            evidence_digest=entry["evidence_digest"],
+            recorded_at=entry["recorded_at"],
+            updated_at=entry["updated_at"],
+            digest="",
+        )
+        entry["digest"] = record_digest(prototype)
+
+    _edit_document(fake, resign)
+    record = _ledger(client).find_task(TASK)
+    assert record is not None
+    assert record.evidence["issue_number"] == 99, (
+        "a document whose digests were consistently recomputed is a different document; "
+        "that is why the state ref itself is trusted state"
+    )
+
+
+def test_f02_remote_upgraded_v1_document_with_a_record_still_validates() -> None:
+    """An upgradeable older-schema document keeps validating after the evidence check."""
+    fake, client = _fake()
+    _begin(_ledger(client))  # creates the state ref so the fake serves the document
+    evidence = {
+        "event_id": "release:9",
+        "issue_number": 1,
+        "issue_url": "https://github.com/Owner/Target/issues/1",
+    }
+    evidence_digest = digest_value(evidence)
+    timestamp = "2024-01-01T00:00:00.000000Z"
+    prototype = Record(
+        task_id=TASK,
+        repo=REPO,
+        ref=REF,
+        stream="releases",
+        event_id="release:9",
+        disposition="deferred",
+        evidence=evidence,
+        evidence_digest=evidence_digest,
+        recorded_at=timestamp,
+        updated_at=timestamp,
+        digest="",
+    )
+    document = _v1_document()
+    document["records"] = {
+        TASK: {
+            "repo": REPO,
+            "ref": REF,
+            "stream": "releases",
+            "event_id": "release:9",
+            "disposition": "deferred",
+            "evidence": evidence,
+            "evidence_digest": evidence_digest,
+            "recorded_at": timestamp,
+            "updated_at": timestamp,
+            "digest": record_digest(prototype),
+        }
+    }
+    _write_document(fake, encode_document(document))
+
+    reader = _ledger(client)
+    record = reader.find_task(TASK)
+    assert record is not None
+    assert record.evidence_digest == digest_value(record.evidence)
+    # The v1 document is still upgraded in memory and rewritten as the current version.
+    reader.abandon_intent(TASK, "content-changed", observed_digest="e" * 64)
+    assert _document(fake)["schema_version"] == DOCUMENT_SCHEMA_VERSION
+
+
+# --------------------------------------------------------------------------
+# F03 — "not initialised" is a read answer, not a read failure
+# --------------------------------------------------------------------------
+def test_f03_remote_initialised_follows_the_latest_read() -> None:
+    fake, client = _fake()
+    reader = _ledger(client)
+    assert reader.initialised is False, "the store answered: there is no document"
+    _begin(_ledger(client))  # a writer creates the document
+    assert reader.initialised is False, "no read happened since the writer's commit"
+    assert reader.revision == 1  # this re-read refreshes the answer
+    assert reader.initialised is True
+    assert _ledger(client).initialised is True, "a fresh read-only handle sees the document"
+
+
+def test_f03_remote_initialised_never_turns_a_read_failure_into_no_state() -> None:
+    fake, client = _fake()
+
+    class BrokenStore(StoreWrapper):
+        def read_state_ledger(self, repo: str, ref: str = STATE_REF) -> Any:
+            raise NetworkError("the state ref read failed")
+
+    broken = RemoteLedger(BrokenStore(client), STATE_REPO, clock=FakeClock(), sleep=lambda _delay: None)
+    with pytest.raises(NetworkError):
+        _ = broken.initialised
+
+    _begin(_ledger(client))  # a real document, then corrupted bytes
+    _write_document(fake, b"this is not the ledger document")
+    with pytest.raises(StoreCorruptionError):
+        _ = _ledger(client).initialised
