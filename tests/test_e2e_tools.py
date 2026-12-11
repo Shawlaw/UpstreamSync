@@ -65,6 +65,70 @@ APPLY_LOG = "\n".join(
     ]
 )
 
+# --------------------------------------------------------------------------
+# Fixtures copied from the real Actions job logs of the first real acceptance
+# (runs 48582414164, 48619079375, 48684797556, 48684916001, 48584584330).
+#
+# A real log contains the step's echoed `run:` script as well as command output. The source
+# lines below are the exact shapes that produced the false "scan stopped" match.  The
+# `36;1m`-wrapped line is how the runner colours the script; the saved copies used here
+# were plain text, so both forms are represented.
+# --------------------------------------------------------------------------
+REAL_SHA_D0EDB05 = "d0edb05d303765cf2f8adfd1ed82f7c28c578a03"
+REAL_SHA_28971DB = "28971db34a2ed86bf58eab5ad6b0a35b4c21cec7"
+REAL_SOURCE_LINES = [
+    '    echo "scan mode: $MODE"',
+    '    echo "scan exit code: $code ($meaning)"',
+    '    print(f"scan stopped: {kind}: {message}")',
+    '    print(f"summary: {counts}")',
+    '    "repository: {}  state_mode: {}  state_source: {}".format(',
+    '    kind = report.get("kind") or "error"',
+    '    message = report.get("message") or "the scan stopped without a message"',
+    '    echo "::warning::no scan exit code was recorded (an earlier step failed); reporting 8"',
+]
+REAL_SUMMARY = (
+    "summary: upstreams=1, streams=3, planned=0, created=0, adopted=0, skipped=0, blocked=0, refused=0"
+)
+REAL_REPOSITORY = "repository: Shawlaw/UpstreamSync-E2E-Target  state_mode: remote  state_source: ledger"
+
+
+def _real_success_log(sha: str, mode: str, *, cyan: bool = False) -> str:
+    source = list(REAL_SOURCE_LINES)
+    if cyan:
+        source.insert(
+            2,
+            '\x1b[36;1m    print(f"scan stopped: {kind}: {message}")\x1b[0m',
+        )
+    return "\n".join(
+        [
+            f"Uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{sha}",
+            "contract OK  version=1.0.0  files=13",
+            *source,
+            f"scan mode: {mode}",
+            "scan exit code: 0 (ok)",
+            REAL_SUMMARY,
+            REAL_REPOSITORY,
+        ]
+    )
+
+
+REAL_DRY_1_LOG = _real_success_log(REAL_SHA_D0EDB05, "dry-run", cyan=True)
+REAL_DRY_2_LOG = _real_success_log(REAL_SHA_28971DB, "dry-run")
+REAL_DRY_3_LOG = _real_success_log(REAL_SHA_28971DB, "dry-run")
+REAL_APPLY_1_LOG = _real_success_log(REAL_SHA_28971DB, "apply")
+REAL_APPLY_REFUSED_LOG = "\n".join(
+    [
+        f"Uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{REAL_SHA_D0EDB05}",
+        "contract OK  version=1.0.0  files=13",
+        *REAL_SOURCE_LINES,
+        "##[warning]no scan exit code was recorded (an earlier step failed); reporting 8",
+        "scan mode: apply",
+        "scan exit code: 8 (unexpected internal error)",
+        "no JSON scan report was produced; the scan did not run to completion",
+        "##[error]Process completed with exit code 8.",
+    ]
+)
+
 
 @pytest.fixture(scope="module")
 def e2e() -> object:
@@ -853,8 +917,12 @@ def test_parse_summary_refuses_a_malformed_line(e2e) -> None:
 
 def test_parsers_require_exactly_one_marker(e2e) -> None:
     """R1-6: a forged first block cannot win over the genuine second one."""
-    forged = "summary: upstreams=1, streams=1, planned=1, created=1"
-    genuine = "summary: upstreams=1, streams=1, planned=0, created=0"
+    forged = (
+        "summary: upstreams=1, streams=1, planned=1, created=1, adopted=0, skipped=0, blocked=0, refused=0"
+    )
+    genuine = (
+        "summary: upstreams=1, streams=1, planned=0, created=0, adopted=0, skipped=0, blocked=0, refused=0"
+    )
     log = forged + "\n" + DRY_RUN_LOG + "\n" + genuine
     assert e2e.parse_scan_summary(log) is None
     assert e2e.parse_scan_exit_code(DRY_RUN_LOG.replace("scan exit code:", "scan exit code:")) == 0
@@ -872,6 +940,119 @@ def test_inspect_log_requires_the_mode_line(e2e) -> None:
     log = "\n".join(line for line in APPLY_LOG.splitlines() if "scan mode:" not in line)
     with pytest.raises(e2e.AcceptanceFailure):
         e2e.inspect_scan_log(log, mode="apply", tool_sha=VALID_SHA, expect_created=1)
+
+
+@pytest.mark.parametrize(
+    ("name", "log", "sha", "mode", "expect_created"),
+    [
+        ("dry-1 48582414164", REAL_DRY_1_LOG, REAL_SHA_D0EDB05, "dry-run", None),
+        ("dry-2 48619079375", REAL_DRY_2_LOG, REAL_SHA_28971DB, "dry-run", None),
+        ("dry-3 48684797556", REAL_DRY_3_LOG, REAL_SHA_28971DB, "dry-run", None),
+        ("apply-1 48684916001", REAL_APPLY_1_LOG, REAL_SHA_28971DB, "apply", 0),
+    ],
+    ids=["dry-1-48582414164", "dry-2-48619079375", "dry-3-48684797556", "apply-1-48684916001"],
+)
+def test_real_actions_logs_parse_as_success(e2e, name, log, sha, mode, expect_created) -> None:
+    """The real job logs (copied) parse as success with the right counts, not a stop."""
+    assert e2e.parse_scan_stopped(log) is None
+    parsed = e2e.inspect_scan_log(log, mode=mode, tool_sha=sha, expect_created=expect_created)
+    assert parsed["scan_exit_code"] == 0
+    assert parsed["scan_mode"] == mode
+    assert parsed["contract_version"] == "1.0.0"
+    assert parsed["summary"] == {
+        "upstreams": 1,
+        "streams": 3,
+        "planned": 0,
+        "created": 0,
+        "adopted": 0,
+        "skipped": 0,
+        "blocked": 0,
+        "refused": 0,
+    }
+    assert parsed["repository"] == {
+        "repository": "Shawlaw/UpstreamSync-E2E-Target",
+        "state_mode": "remote",
+        "state_source": "ledger",
+    }
+
+
+def test_real_refused_apply_log_reports_exit_8_without_a_false_stop(e2e) -> None:
+    """The preflight-refused apply log: exit 8, no summary, and no source-derived stop."""
+    facts = e2e._scan_log_facts(REAL_APPLY_REFUSED_LOG)
+    assert facts["scan_exit_code"] == e2e.EXIT_INTERNAL
+    assert facts["summary"] is None
+    assert facts["stopped"] is None
+    with pytest.raises(e2e.AcceptanceFailure, match="scan exit code was 8"):
+        e2e.inspect_scan_log(
+            REAL_APPLY_REFUSED_LOG,
+            mode="apply",
+            tool_sha=REAL_SHA_D0EDB05,
+            expect_created=0,
+        )
+
+
+def test_a_real_scan_stopped_output_line_is_rejected(e2e) -> None:
+    """A genuine `scan stopped:` command-output line is still a failed run."""
+    log = REAL_DRY_3_LOG + "\nscan stopped: config: a cloud scanner needs shared remote state"
+    assert e2e.parse_scan_stopped(log) == ("config: a cloud scanner needs shared remote state")
+    with pytest.raises(e2e.AcceptanceFailure, match="scan stopped instead of completing"):
+        e2e.inspect_scan_log(log, mode="dry-run", tool_sha=REAL_SHA_28971DB, expect_created=None)
+
+
+def test_cyan_script_source_lines_are_dropped(e2e) -> None:
+    """The runner's 36;1m cyan source block is never parsed as output."""
+    assert "\x1b[36;1m" in REAL_DRY_1_LOG
+    assert e2e.parse_scan_stopped(REAL_DRY_1_LOG) is None
+    messages = e2e.log_messages(REAL_DRY_1_LOG)
+    assert not any("print(f" in message for message in messages)
+    assert not any("echo " in message for message in messages)
+    assert messages.count("scan mode: dry-run") == 1
+
+
+def test_apply_saves_the_raw_log_and_run_id_when_the_log_check_fails(
+    e2e, monkeypatch, tmp_path: Path
+) -> None:
+    """Fail closed, but leave the run id and the raw log for diagnosis."""
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    bad_log = "\n".join(
+        [
+            f"Uses: Shawlaw/UpstreamSync@{VALID_SHA}",
+            "contract OK  version=1.0.0  files=13",
+            "scan exit code: 0 (ok)",
+        ]
+    )
+    runs: list[dict] = []
+
+    def handler(command: list[str]):
+        if command[:3] == ["gh", "secret", "list"]:
+            return subprocess.CompletedProcess(command, 0, "STATE_TOKEN\tUpdated 2026-12-10\n", "")
+        if command[:3] == ["gh", "run", "list"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(runs), "")
+        if command[:3] == ["gh", "workflow", "run"]:
+            runs.append(
+                {
+                    "databaseId": 1,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "url": "https://example.invalid/runs/1",
+                    "createdAt": e2e.utc_now(),
+                }
+            )
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["gh", "run", "view"]:
+            return subprocess.CompletedProcess(command, 0, bad_log, "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    _install(e2e, monkeypatch, handler)
+    with pytest.raises(e2e.AcceptanceFailure):
+        e2e._run_acceptance(mode="apply", tool_sha=VALID_SHA, out_dir=out_dir, expect_created=0)
+    failure = json.loads((out_dir / "apply-failed.json").read_text(encoding="utf-8"))
+    assert failure["run_id"] == 1
+    assert failure["mode"] == "apply"
+    assert Path(failure["log_path"]).is_file()
+    assert (out_dir / "runs" / "1-apply.log").is_file()
+    assert "scan mode" in failure["error"]
 
 
 def test_tags_from_refs_prefers_the_peeled_commit(e2e) -> None:

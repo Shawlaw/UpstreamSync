@@ -457,25 +457,83 @@ def require_state_token(repository: str) -> None:
 # --------------------------------------------------------------------------
 # logs and scan evidence
 # --------------------------------------------------------------------------
-def _exactly_one(log: str, pattern: str) -> re.Match[str] | None:
-    """Return the single match of ``pattern``, or ``None`` when there are zero or several.
+#: Source-shaped prefixes of the echoed ``run:`` script. A real Actions job log contains the
+#: step's script source (sometimes wrapped in ANSI ``36;1m`` cyan) as well as its output; the
+#: source must never be parsed as a result line.
+SOURCE_LINE_PREFIXES = (
+    'print(f"',
+    'print("',
+    "kind = report.get(",
+    "message = report.get(",
+    "detail = report.get(",
+    "counts = ",
+    "summary = report.get(",
+    "verbose_flag = ",
+    'echo "',
+    "echo '",
+    "case ",
+    "if [ ",
+    "elif [ ",
+    "esac",
+    '"repository: ',
+    "python - ",
+    "raise SystemExit(",
+    "import json",
+    "import sys",
+    "shell: ",
+    "env:",
+)
+
+
+def _looks_like_source(message: str) -> bool:
+    probe = message.lstrip()
+    return probe.startswith(SOURCE_LINE_PREFIXES)
+
+
+def log_messages(log: str) -> list[str]:
+    """The command-output lines of a job log, with echoed script source removed.
+
+    * A line carrying the SGR sequence ``36;1m`` (cyan bold) is echoed script source - the
+      runner colours the whole script block and leaves command output uncoloured.
+    * After stripping ANSI, the message is the text after the last ``gh run view --log``
+      ``job<TAB>step<TAB>`` prefix (plain API job logs have no prefix).
+    * A line whose text starts with a known source shape is dropped as well, so a log saved
+      without its colour still cannot feed source into a parser.
+    """
+    messages: list[str] = []
+    for raw in log.splitlines():
+        if "36;1m" in raw:
+            continue
+        line = _strip_ansi(raw).rstrip()
+        message = line.split("\t")[-1]
+        if not message.strip() or _looks_like_source(message):
+            continue
+        messages.append(message)
+    return messages
+
+
+def _exactly_one(messages: Sequence[str], pattern: str) -> re.Match[str] | None:
+    """Return the single anchored match over command-output lines, or ``None``.
 
     A log is runner output that a human can paste or concatenate; the acceptance must not
-    read the first line that looks right when a second (forged or stale) block follows it.
+    read the first line that looks right when a second (forged or stale) block follows it,
+    and the patterns are anchored (with optional leading whitespace) so prose or echoed
+    source cannot match.
     """
-    matches = list(re.finditer(pattern, log))
+    regex = re.compile(pattern)
+    matches = [match for match in (regex.match(message) for message in messages) if match]
     return matches[0] if len(matches) == 1 else None
 
 
 def parse_contract_line(log: str) -> tuple[str, int] | None:
-    match = _exactly_one(log, r"contract OK\s+version=(\S+)\s+files=(\d+)")
+    match = _exactly_one(log_messages(log), r"^\s*contract OK\s+version=(\S+)\s+files=(\d+)\s*$")
     if match is None:
         return None
     return match.group(1), int(match.group(2))
 
 
 def parse_pinned_install_line(log: str, tool_sha: str) -> str | None:
-    """The single log line proving the tool was installed from the pinned SHA."""
+    """The single command-output line proving the tool was installed from the pinned SHA."""
     require_sha(tool_sha)
     markers = (
         "Uses:",
@@ -483,53 +541,61 @@ def parse_pinned_install_line(log: str, tool_sha: str) -> str | None:
         f"git+https://github.com/{TOOL_REPOSITORY}@",
     )
     matches = [
-        _strip_ansi(raw_line).strip()
-        for raw_line in log.splitlines()
-        if tool_sha in raw_line and any(marker in raw_line for marker in markers)
+        message.strip()
+        for message in log_messages(log)
+        if tool_sha in message and any(marker in message for marker in markers)
     ]
     return matches[0] if len(matches) == 1 else None
 
 
 def parse_scan_summary(log: str) -> dict[str, int] | None:
-    match = _exactly_one(log, r"\bsummary:\s*([^\r\n]+)")
+    match = _exactly_one(
+        log_messages(log),
+        r"^\s*summary: upstreams=(\d+), streams=(\d+), planned=(\d+), created=(\d+), "
+        r"adopted=(\d+), skipped=(\d+), blocked=(\d+), refused=(\d+)\s*$",
+    )
     if match is None:
         return None
-    counts: dict[str, int] = {}
-    for item in match.group(1).split(","):
-        key, separator, value = item.strip().partition("=")
-        if not separator:
-            return None
-        try:
-            counts[key.strip()] = int(value.strip())
-        except ValueError:
-            return None
-    for required in ("upstreams", "streams", "planned", "created"):
-        if required not in counts:
-            return None
-    return counts
+    keys = (
+        "upstreams",
+        "streams",
+        "planned",
+        "created",
+        "adopted",
+        "skipped",
+        "blocked",
+        "refused",
+    )
+    return {key: int(value) for key, value in zip(keys, match.groups(), strict=True)}
 
 
 def parse_scan_mode(log: str) -> str | None:
-    match = _exactly_one(log, r"scan mode:\s*(\S+)")
+    match = _exactly_one(log_messages(log), r"^\s*scan mode: (dry-run|apply)\s*$")
     return None if match is None else match.group(1)
 
 
 def parse_scan_exit_code(log: str) -> int | None:
-    match = _exactly_one(log, r"scan exit code:\s*(\d+)")
+    # The parenthesised meaning is the workflow's own text: exit 0/2/3/4/5/7/8 are short, but
+    # exit 6 carries a long sentence with capitals and punctuation, so only require one.
+    match = _exactly_one(log_messages(log), r"^\s*scan exit code: (\d+) \([^)]+\)\s*$")
     return None if match is None else int(match.group(1))
 
 
 def parse_scan_stopped(log: str) -> str | None:
-    matches = list(re.finditer(r"scan stopped:\s*([^\r\n]+)", log))
+    regex = re.compile(r"^\s*scan stopped: ([a-z][a-z-]*): (\S.*)$")
+    matches = [match for match in (regex.match(message) for message in log_messages(log)) if match]
     if not matches:
         return None
     if len(matches) > 1:
         return "multiple 'scan stopped:' envelopes in one log"
-    return matches[0].group(1).strip()
+    return f"{matches[0].group(1)}: {matches[0].group(2).strip()}"
 
 
 def parse_repository_line(log: str) -> dict[str, str] | None:
-    match = _exactly_one(log, r"repository:\s*(\S+)\s+state_mode:\s*(\S+)\s+state_source:\s*(\S+)")
+    match = _exactly_one(
+        log_messages(log),
+        r"^\s*repository: (\S+)\s+state_mode: (\S+)\s+state_source: (\S+)\s*$",
+    )
     if match is None:
         return None
     return {
@@ -551,7 +617,8 @@ def inspect_scan_log(
     require_sha(tool_sha)
     if mode not in {"dry-run", "apply"}:
         raise UsageError("mode must be exactly 'dry-run' or 'apply'", detail=repr(mode))
-    log = _strip_ansi(log)
+    # The raw log is kept: `log_messages` drops the coloured source block before any parser
+    # runs, so stripping ANSI here would lose the marker that identifies it.
     run_url = None if run is None else run.get("url")
     location = f" (run {run_url})" if run_url else ""
     if run is not None:
@@ -1136,7 +1203,7 @@ def fetch_run_log(repository: str, run_id: int) -> str:
         ),
         what=f"gh run view {run_id} --log",
     )
-    return _strip_ansi(result.stdout)
+    return result.stdout
 
 
 # --------------------------------------------------------------------------
@@ -1648,7 +1715,30 @@ def _run_acceptance(*, mode: str, tool_sha: str, out_dir: Path, expect_created: 
     run_id = int(run["databaseId"])
     log = fetch_run_log(TARGET_REPOSITORY, run_id)
     log_path = save_log(out_dir, mode, run, log)
-    parsed = inspect_scan_log(log, mode=mode, tool_sha=tool_sha, expect_created=expect_created, run=run)
+    try:
+        parsed = inspect_scan_log(log, mode=mode, tool_sha=tool_sha, expect_created=expect_created, run=run)
+    except E2EError as exc:
+        # Fail closed, but leave the raw log, the run id and the reason in the work directory
+        # so a parser false negative can be diagnosed without re-dispatching.
+        failure = {
+            "generated_at": utc_now(),
+            "session": prepare_session_id(out_dir),
+            "mode": mode,
+            "tool_sha": tool_sha,
+            "expect_created": expect_created,
+            "run_id": run_id,
+            "run": dict(run),
+            "log_path": str(log_path),
+            "error": exc.message,
+            "detail": exc.detail,
+            "log_messages": log_messages(log),
+        }
+        failure_path = write_json(out_dir / f"{mode}-failed.json", failure)
+        print(
+            f"{mode} FAILED: {exc.message}; raw log {log_path}; run id {run_id}; diagnostics {failure_path}",
+            file=sys.stderr,
+        )
+        raise
     parsed["log_path"] = str(log_path)
     parsed["dispatched_at_epoch"] = dispatch.started
     parsed["dispatched_at"] = datetime.fromtimestamp(dispatch.started, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
