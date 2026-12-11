@@ -891,6 +891,56 @@ def remote_head(repository: str) -> str | None:
     return remote_ref(repository, "refs/heads/main").get("refs/heads/main")
 
 
+#: The note published for an acceptance release. The product's release stream reads GitHub
+#: Release objects (``release:<id>``), so a bare git tag produces no release task.
+RELEASE_NOTES = "E2E test release"
+
+
+def create_release(repository: str, tag: str) -> dict[str, Any]:
+    """Publish the GitHub Release for ``tag``, never overwriting an existing release.
+
+    ``advance-upstream --tag`` publishes the tag *and* its release, because the product's
+    release stream tracks GitHub Release objects; a bare tag is not a release event. An
+    existing release is reused (idempotent, never updated).
+    """
+    require_allowed(repository, operation="publish a release")
+    if TAG.fullmatch(tag) is None:
+        raise UsageError("a tag must look like vX.Y.Z", detail=repr(tag))
+    view = _gh_run(["release", "view", tag, "--repo", repository, "--json", "tagName,isDraft,url"])
+    if view.returncode == 0:
+        try:
+            payload = json.loads(view.stdout or "{}")
+        except ValueError as exc:
+            raise NetworkFailure(
+                f"gh release view {tag} returned output that is not JSON",
+                detail=_tail(view.stdout),
+            ) from exc
+        return {
+            "tag": tag,
+            "created": False,
+            "url": payload.get("url") if isinstance(payload, Mapping) else None,
+            "draft": payload.get("isDraft") if isinstance(payload, Mapping) else None,
+        }
+    if "not found" not in view.stderr.casefold() and "404" not in view.stderr:
+        raise NetworkFailure(f"gh release view {tag} failed", detail=_tail(view.stderr))
+    result = gh(
+        [
+            "release",
+            "create",
+            tag,
+            "--repo",
+            repository,
+            "--title",
+            tag,
+            "--notes",
+            RELEASE_NOTES,
+        ],
+        what=f"gh release create {tag}",
+    )
+    url = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else None
+    return {"tag": tag, "created": True, "url": url, "draft": False}
+
+
 def tags_from_refs(refs: Mapping[str, str]) -> dict[str, str]:
     """``{tag: commit sha}`` for annotated and lightweight tags in ``ls-remote`` output.
 
@@ -1533,8 +1583,9 @@ def classify(observation: Observation) -> Evidence:
             return Evidence(
                 row,
                 NOT_TESTED,
-                "the phase artefact records the scenario as not passing (ok=false); observed "
-                "exit codes: " + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
+                "the phase artefact records the scenario as not passing (ok=false; expected "
+                f"{observation.expected_after_mutation!r}); observed exit codes: "
+                + ", ".join(f"{name}={code}" for name, code in sorted(steps.items())),
             )
         if observation.expected_after_mutation is None:
             return Evidence(row, NOT_TESTED, "the scenario did not record its expected detection")
@@ -1698,6 +1749,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         },
         "upstream": upstream,
         "target": target,
+        "target_config": str(out_dir / "target" / "upstream-sync.toml"),
         "v0_1_0": upstream["tags"].get("v0.1.0"),
         "v0_2_0": upstream["tags"].get("v0.2.0"),
     }
@@ -1858,11 +1910,17 @@ def advance_upstream(commits: int, *, tag: str | None, out_dir: Path) -> dict[st
             what="git push the advanced upstream",
         )
         after = git(["rev-parse", "HEAD"], cwd=directory, what="git rev-parse HEAD").stdout.strip()
+    release: dict[str, Any] | None = None
+    if tag is not None:
+        # A bare git tag is not a release event: publish the GitHub Release as well, so the
+        # next apply can see the product's `release:<id>` stream entry.
+        release = create_release(UPSTREAM_REPOSITORY, tag)
     payload = {
         "generated_at": utc_now(),
         "repository": UPSTREAM_REPOSITORY,
         "commits": commits,
         "tag": tag,
+        "release": release,
         "before": before,
         "after": after,
     }
@@ -1870,7 +1928,12 @@ def advance_upstream(commits: int, *, tag: str | None, out_dir: Path) -> dict[st
     print(f"advance-upstream OK  {UPSTREAM_REPOSITORY}")
     print(f"  head  {before} -> {after}")
     if tag:
-        print(f"  tag   {tag}")
+        print(f"  tag   {tag} (annotated)")
+    if release is not None:
+        print(
+            f"  release {tag} "
+            + ("published" if release.get("created") else "already existed (not overwritten)")
+        )
     print(f"  evidence {path}")
     return payload
 
@@ -2078,7 +2141,20 @@ def _baseline_from_prepare(out_dir: Path) -> str | None:
 # --------------------------------------------------------------------------
 def cmd_remote_export(args: argparse.Namespace) -> int:
     """export + reconcile + example claim against the remote ledger (read-only)."""
-    config_path = Path(args.config)
+    out_dir = _out_dir(args.out)
+    prepare = require_session(out_dir)
+    if args.config is not None:
+        config_path = Path(args.config)
+    else:
+        recorded = prepare.get("target_config")
+        config_path = (
+            Path(recorded) if isinstance(recorded, str) else out_dir / "target" / "upstream-sync.toml"
+        )
+    if not config_path.is_file():
+        raise UsageError(
+            f"the configuration is not readable: {config_path}",
+            detail="run prepare first, or pass --config explicitly",
+        )
     try:
         document = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -2096,8 +2172,6 @@ def cmd_remote_export(args: argparse.Namespace) -> int:
             "remote-export needs state_mode = 'remote'",
             detail="a local SQLite ledger is never presented as the remote ledger",
         )
-    out_dir = _out_dir(args.out)
-    require_session(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     handoff_dir = out_dir / "remote" / "handoff"
     handoff_dir.mkdir(parents=True, exist_ok=True)
@@ -2402,10 +2476,8 @@ def find_task_issue(repository: str) -> dict[str, Any] | None:
 
 def edit_issue_body(repository: str, number: int, body: str) -> None:
     require_allowed(repository, operation="edit an issue body")
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", suffix=".md", delete=False, newline="\n"
-    ) as handle:
-        handle.write(body)
+    with tempfile.NamedTemporaryFile("wb", suffix=".md", delete=False) as handle:
+        handle.write(body.encode("utf-8"))
         path = Path(handle.name)
     try:
         gh(
@@ -2418,10 +2490,10 @@ def edit_issue_body(repository: str, number: int, body: str) -> None:
 
 def create_issue(repository: str, *, title: str, body: str) -> dict[str, Any]:
     require_allowed(repository, operation="create an issue")
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", suffix=".md", delete=False, newline="\n"
-    ) as handle:
-        handle.write(body)
+    # Exact bytes: the forged-envelope scenario depends on a body that is byte-identical
+    # to the recorded issue, and a text-mode file would be free to translate newlines.
+    with tempfile.NamedTemporaryFile("wb", suffix=".md", delete=False) as handle:
+        handle.write(body.encode("utf-8"))
         path = Path(handle.name)
     try:
         result = gh(
@@ -2530,8 +2602,135 @@ def _negative_reconcile(config_path: Path) -> int:
     return _cli(["reconcile", "--config", str(config_path), "--json"]).returncode
 
 
+def _negative_reconcile_report(config_path: Path) -> tuple[int, dict[str, Any] | None]:
+    result = _cli(["reconcile", "--config", str(config_path), "--json"])
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(result.stdout) if result.stdout.strip() else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        payload = parsed
+    return result.returncode, payload
+
+
+def reconcile_finding_kinds(payload: Mapping[str, Any] | None) -> list[str]:
+    """The machine ``kind`` of every reconcile finding (empty for a clean result)."""
+    if not isinstance(payload, Mapping):
+        return []
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        return []
+    return sorted(str(finding.get("kind")) for finding in findings if isinstance(finding, Mapping))
+
+
 def _negative_export(config_path: Path) -> int:
     return _cli(["export", "--config", str(config_path), "--format", "jsonl"]).returncode
+
+
+def _negative_export_result(config_path: Path) -> tuple[int, int]:
+    result = _cli(["export", "--config", str(config_path), "--format", "jsonl"])
+    return result.returncode, count_jsonl_tasks(result.stdout)
+
+
+def _byte_identical(a: str, b: str) -> bool:
+    return a.encode("utf-8") == b.encode("utf-8")
+
+
+def _run_forged_scenario(config_path: Path, number: int) -> dict[str, Any]:
+    """The exact by-hand sequence for a forged envelope.
+
+    1. read the recorded issue's body and create a new issue with a byte-identical copy
+       (fetched immediately before the copy; written as bytes; read back and compared);
+    2. export: exit 0, the recovered task count is unchanged (the forged carrier is ignored);
+    3. reconcile: exit 6 with the ``task-id-duplicated`` finding;
+    4. close the forged issue and clear its body;
+    5. reconcile: exit 0.
+
+    Nothing is cleared before step 3. The scenario is only ``ok`` when every observation
+    holds, so a non-identical copy is a failure with the digest evidence, never a silent 0.
+    """
+    before_code, before_tasks = _negative_export_result(config_path)
+    reconcile_before = _negative_reconcile(config_path)
+    source = _issue_body(TARGET_REPOSITORY, number)
+    source_body = str(source.get("body") or "")
+    forged_number: int | None = None
+    identical = False
+    export_code: int | None = None
+    export_tasks: int | None = None
+    reconcile_code: int | None = None
+    findings: list[str] = []
+    record: dict[str, Any] = {
+        "scenario": "forged-envelope",
+        "executed": True,
+        "reconcile_before": reconcile_before,
+        "export_before": before_code,
+        "export_task_count_before": before_tasks,
+        "expected_after_mutation": EXIT_STATE,
+        "reconcile_after_mutation": None,
+        "export_after_mutation": None,
+        "export_task_count_after": None,
+        "reconcile_after_restore": None,
+        "restored": False,
+        "ok": False,
+        "body_identical": False,
+        "forged_issue": None,
+        "forged_findings": [],
+        "notes": (
+            "an exact byte copy of a recorded issue's body must be reported as "
+            "task-id-duplicated (reconcile exit 6) while export ignores the forged carrier"
+        ),
+    }
+    try:
+        forged = create_issue(
+            TARGET_REPOSITORY,
+            title="E2E forged envelope (test artifact; removed after the scenario)",
+            body=source_body,
+        )
+        forged_number = int(forged["number"])
+        record["forged_issue"] = {"number": forged_number, "url": forged.get("url")}
+        read_back = _issue_body(TARGET_REPOSITORY, forged_number)
+        identical = _byte_identical(str(read_back.get("body") or ""), source_body)
+        record["body_identical"] = identical
+        if not identical:
+            raise AcceptanceFailure(
+                "the forged issue body is not a byte-identical copy of the recorded issue",
+                detail=(
+                    f"recorded issue #{number}: {len(source_body.encode('utf-8'))} bytes; "
+                    f"forged issue #{forged_number}: "
+                    f"{len(str(read_back.get('body') or '').encode('utf-8'))} bytes"
+                ),
+            )
+        export_code, export_tasks = _negative_export_result(config_path)
+        record["export_after_mutation"] = export_code
+        record["export_task_count_after"] = export_tasks
+        reconcile_code, reconcile_payload = _negative_reconcile_report(config_path)
+        findings = reconcile_finding_kinds(reconcile_payload)
+        record["reconcile_after_mutation"] = reconcile_code
+        record["forged_findings"] = findings
+    finally:
+        if forged_number is not None:
+            try:
+                close_issue(TARGET_REPOSITORY, forged_number)
+                edit_issue_body(
+                    TARGET_REPOSITORY,
+                    forged_number,
+                    "E2E test artifact: the copied envelope was removed after the scenario.\n",
+                )
+            except E2EError as exc:  # pragma: no cover - reported, never hidden
+                record["restore_error"] = str(exc)
+        restored_code = _negative_reconcile(config_path)
+        record["reconcile_after_restore"] = restored_code
+        record["restored"] = restored_code == 0
+    record["ok"] = bool(
+        identical
+        and export_code == 0
+        and export_tasks == before_tasks
+        and reconcile_code == EXIT_STATE
+        and "task-id-duplicated" in findings
+        and record["restored"]
+    )
+    return record
 
 
 def _scan_dry_run(config_path: Path) -> tuple[int, dict[str, Any] | None]:
@@ -2569,6 +2768,17 @@ def rewrite_detection(payload: Mapping[str, Any] | None) -> str:
     return ""
 
 
+def scenario_executed(row: Mapping[str, Any]) -> bool:
+    """Whether a negative artefact row is an executed scenario.
+
+    The writer sets ``executed`` explicitly; older artefacts omit it for executed rows, so
+    only an explicit ``false`` (or a blocked row without a verdict) means "not executed".
+    """
+    return not (
+        row.get("executed") is False or (row.get("blocked_reason") is not None and row.get("ok") is None)
+    )
+
+
 def _scenario(
     config_path: Path,
     name: str,
@@ -2600,6 +2810,7 @@ def _scenario(
             restore_error = str(exc)
     record = {
         "scenario": name,
+        "executed": True,
         "reconcile_before": before,
         "reconcile_after_mutation": after,
         "expected_after_mutation": expected_after,
@@ -2692,36 +2903,7 @@ def cmd_negative(args: argparse.Namespace) -> int:
         )
     )
 
-    forged: dict[str, Any] = {}
-
-    def create_forged() -> None:
-        forged.update(
-            create_issue(
-                TARGET_REPOSITORY,
-                title="E2E forged envelope (test artifact; removed after the scenario)",
-                body=body,
-            )
-        )
-
-    def remove_forged() -> None:
-        forged_number = int(forged["number"])
-        edit_issue_body(
-            TARGET_REPOSITORY,
-            forged_number,
-            "E2E test artifact: the copied envelope was removed after the scenario.\n",
-        )
-        close_issue(TARGET_REPOSITORY, forged_number)
-
-    scenarios.append(
-        _scenario(
-            config_path,
-            "forged-envelope",
-            mutate=create_forged,
-            restore=remove_forged,
-            expected_after=EXIT_STATE,
-            notes="a copied envelope claiming a recorded task id is drift; the forged body is cleared",
-        )
-    )
+    scenarios.append(_run_forged_scenario(config_path, number))
 
     rewrite_row: dict[str, Any] = {
         "scenario": "history-rewrite",
@@ -2771,10 +2953,10 @@ def cmd_negative(args: argparse.Namespace) -> int:
         "scenarios": scenarios,
     }
     path = write_json(out_dir / "negative.json", payload)
-    failed = [row for row in scenarios if row.get("executed") and not row.get("ok")]
+    failed = [row for row in scenarios if scenario_executed(row) and not row.get("ok")]
     print("negative scenarios")
     for row in scenarios:
-        if not row.get("executed"):
+        if not scenario_executed(row):
             print(f"  {row['scenario']:<22} BLOCKED: {row.get('blocked_reason')}")
         else:
             outcome = "ok" if row.get("ok") else "FAILED"
@@ -3270,11 +3452,13 @@ def _observations_from_artifacts(out_dir: Path, *, session: str | None) -> dict[
             }.get(scenario)
             if mapped is None:
                 continue
-            if not row.get("executed"):
+            if not scenario_executed(row):
                 observations[mapped] = Observation(
                     row=mapped,
                     row_type="negative",
-                    blocked_reason=str(row.get("blocked_reason")),
+                    blocked_reason=str(
+                        row.get("blocked_reason") or "the phase recorded the scenario as not executed"
+                    ),
                 )
                 continue
             if scenario == "history-rewrite":
@@ -3585,7 +3769,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     advance = sub.add_parser("advance-upstream", help="add commits (and optionally a tag) upstream")
     advance.add_argument("--commits", type=int, default=1, help="number of ordinary commits")
-    advance.add_argument("--tag", default=None, help="annotated tag to add, e.g. v0.3.0")
+    advance.add_argument(
+        "--tag",
+        default=None,
+        help=(
+            "annotated tag to add AND publish as a GitHub Release, e.g. v0.3.0; a bare tag is "
+            "not a release event for the product's release stream"
+        ),
+    )
     advance.add_argument("--out", default=None, help="work directory (default: out/e2e)")
     advance.set_defaults(func=cmd_advance_upstream)
 
@@ -3597,7 +3788,13 @@ def build_parser() -> argparse.ArgumentParser:
     local.set_defaults(func=cmd_local_flow)
 
     remote = sub.add_parser("remote-export", help="export/reconcile/claim against the remote ledger")
-    remote.add_argument("--config", required=True, help="the target configuration (state_mode remote)")
+    remote.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "the target configuration (state_mode remote); default: the path prepare recorded in prepare.json"
+        ),
+    )
     remote.add_argument("--out", default=None, help="work directory (default: out/e2e)")
     remote.set_defaults(func=cmd_remote_export)
 
