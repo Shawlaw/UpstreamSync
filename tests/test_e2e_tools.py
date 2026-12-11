@@ -952,6 +952,9 @@ def test_every_mutating_function_refuses_a_foreign_repository(e2e, monkeypatch, 
     attempts = [
         lambda: e2e.ensure_repository(foreign),
         lambda: e2e.dispatch_workflow(foreign, mode="dry-run", tool_sha=VALID_SHA),
+        # The harness dispatch has no inner guarded helper after its guard, so this test is
+        # the only thing that makes its `require_allowed` load-bearing (review U12-R2-1).
+        lambda: e2e.dispatch_interrupt_workflow(foreign, tool_sha=VALID_SHA, kill_after_ms=25000),
         lambda: e2e.wait_for_workflow_run(foreign, dispatch=e2e.Dispatch(0.0, frozenset())),
         lambda: e2e.edit_issue_body(foreign, 1, "body"),
         lambda: e2e.create_issue(foreign, title="x", body="y"),
@@ -3497,3 +3500,19 @@ def test_the_pip_install_proof_must_appear_exactly_once(e2e) -> None:
     assert e2e.parse_pinned_install_line(other, VALID_SHA) is None
     with pytest.raises(e2e.AcceptanceFailure, match="installed from"):
         e2e.inspect_scan_log(other, mode="apply", tool_sha=VALID_SHA, expect_created=0)
+
+
+def test_a_second_install_of_another_commit_of_the_tool_is_rejected(e2e) -> None:
+    """One pinned install plus one install of ANOTHER commit leaves "what is installed" unproven."""
+    log = _gh_run_view_log(VALID_SHA, "apply", created=0)
+    second_install = f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{OTHER_SHA}"
+    assert e2e.parse_pinned_install_line(log + "\n" + second_install, VALID_SHA) is None
+    with pytest.raises(e2e.AcceptanceFailure, match="installed from"):
+        e2e.inspect_scan_log(log + "\n" + second_install, mode="apply", tool_sha=VALID_SHA, expect_created=0)
+    # A tool-repository look-alike or another repository in the same line shape is not counted
+    # as an install of the tool, so it cannot hide a real second install either way.
+    look_alike = f"Collecting git+https://github.com/Shawlaw/UpstreamSyncx@{OTHER_SHA}"
+    assert (
+        e2e.parse_pinned_install_line(log + "\n" + look_alike, VALID_SHA)
+        == f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{VALID_SHA}"
+    )

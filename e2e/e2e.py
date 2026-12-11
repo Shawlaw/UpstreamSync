@@ -545,11 +545,16 @@ def parse_pinned_install_line(log: str, tool_sha: str) -> str | None:
     *installed code* is the pinned commit, and a run installs it exactly once.
     """
     require_sha(tool_sha)
+    # Exactly one pip "Collecting" line for the tool repository in the whole log, and it
+    # names the pinned commit: a second install of another commit of the same repository
+    # would leave "which code is installed" unproven.
     match = _exactly_one(
         log_messages(log),
-        rf"^\s*Collecting git\+https://github\.com/{re.escape(TOOL_REPOSITORY)}@{tool_sha}\s*$",
+        rf"^\s*Collecting git\+https://github\.com/{re.escape(TOOL_REPOSITORY)}@([0-9a-f]{{40}})\s*$",
     )
-    return None if match is None else match.group(0).strip()
+    if match is None or match.group(1) != tool_sha:
+        return None
+    return match.group(0).strip()
 
 
 def parse_workflow_pin(log: str) -> list[str]:
