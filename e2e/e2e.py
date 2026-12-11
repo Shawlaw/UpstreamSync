@@ -3210,7 +3210,17 @@ def rewrite_detection(payload: Mapping[str, Any] | None, *, before: str = "") ->
 
 
 def _negative_reconcile(config_path: Path) -> int:
-    return _cli(["reconcile", "--config", str(config_path), "--json"]).returncode
+    """The reconcile exit code with the expected local-topology finding discounted.
+
+    A scenario is judged by the drift it *adds*.  The one ``issue-without-record`` finding the
+    local-topology phase legitimately leaves on a shared target is present before and after the
+    mutation, so an exit 6 caused by that finding alone counts as "no new drift" (0).  Any other
+    finding, or that finding together with another one, keeps its real code.
+    """
+    code, findings = _reconcile_findings(config_path)
+    if code == EXIT_STATE and is_expected_local_finding(findings):
+        return EXIT_OK
+    return code
 
 
 def _negative_reconcile_report(config_path: Path) -> tuple[int, dict[str, Any] | None]:
