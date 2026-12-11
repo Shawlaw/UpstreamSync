@@ -105,7 +105,10 @@ level; instead the caller supplies a dedicated fine-grained token as `state_toke
 only to the preflight and scan steps and is used only by the ledger client. The remote state ref
 should be writable only by that trusted control layer. The read-only projections — `status`,
 `export`, `reconcile` and the consumer — need capability 1 only: they never require or read
-`state_token`, and a remote `export` is pinned to `GET` requests by the test suite.
+`state_token`, and a remote `export` is pinned to `GET` requests by the test suite. The consumer
+does need read access to the target's issues for its claim-time re-check, so a token (or anonymous
+read access) that can list them is required in every topology — without it the consumer claims
+nothing.
 
 If the permissions cannot be isolated this way, **disable automatic apply** rather than broadening
 the job token. The workflow enforces this: `mode: apply` with remote state and no `state_token`
@@ -149,6 +152,15 @@ honours: `"local"` allows it, `"cloud"` means the cloud executor owns the queue,
 `"disabled"` is not an authorization to auto-execute. `scan_owner` is an independent scanner
 role and never grants execution authority.
 
+That authorization is evaluated **at claim time**, from the configuration file the consumer reads
+again immediately before its first claim, and it is paired with a re-read of the target's issue:
+the task is claimable only while its recorded issue exists, is open, is the target's canonical
+issue, still has the body digest the trusted ledger verified and still parses as an envelope
+carrying the same task id. The check and the claim are not one atomic transaction across GitHub
+and the claim store — an issue closed or an authorization revoked in that window is not detected
+— so the executor re-confirms the authorization before it starts and owns cancelling a task that
+is already running.
+
 ## Fail-closed rules
 
 The security posture is summarised by "unknown is never safe":
@@ -166,6 +178,10 @@ The security posture is summarised by "unknown is never safe":
 * a ledger that was never initialised is reported as `not-initialised` / `empty`, never as a
   complete projection: only `ready` may be consumed, and a read failure is a failed command
   (exit `4`/`5`/`6`), never a status or an empty export;
+* a claim-time issue walk that cannot be confirmed claims **nothing** for the whole batch: a
+  transport error, an HTTP error, a missing/unauthorized token or an issue that is closed, missing,
+  edited, foreign or no longer carrying its task id refuses the task (exit `4`/`5`/`6`), and a read
+  failure never degrades into "assume it is still open";
 * a lost compare-and-swap is re-read and re-decided, not overwritten;
 * unparseable or unverifiable remote state is refused rather than interpreted loosely;
 * a read-only remote ledger open proves the token can actually read the repository's contents

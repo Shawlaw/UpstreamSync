@@ -252,6 +252,16 @@ store with one row per task id under its own OS lock and its own leases, so a cl
 on a scan lease and a scan never waits on a claim (the two are proved independent by the test
 suite). `execution_owner = "disabled"` authorizes no claims at all.
 
+A claim is a decision about two sources, so the consumer re-reads both immediately before its
+first claim of a batch: the configuration file (an `execution_owner` change is honoured at claim
+time) and the target's current issues (one complete issue walk through the product's read-only
+adapter). A task whose recorded issue is closed, missing, edited, foreign or no longer carries the
+task id is refused, and any failure to confirm that state claims nothing for the batch. This is
+deliberately **not** one atomic transaction with GitHub: a close or a revocation in the window
+between the re-check and the claim row is not detected, and a `CLAIMED` snapshot is not proof that
+the issue is still open. The executor re-confirms the authorization before it starts and owns
+cancelling a running task.
+
 Read-only projections never take a lease: a `status`, `export`, `reconcile` or dry run must not
 make a concurrent `--apply` fail.
 
