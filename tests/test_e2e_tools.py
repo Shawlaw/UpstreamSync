@@ -345,7 +345,7 @@ def test_concurrency_and_interrupt_templates(e2e) -> None:
         assert secrets <= {"STATE_TOKEN", "GITHUB_TOKEN"}, secrets
 
 
-def _concurrency_handler(e2e, *, callers: bool, harness_code: int | None = None):
+def _concurrency_handler(e2e, *, callers: bool, harness_code: int | None = None, apply_code: int = 0):
     """Fake GitHub for the harness/apply race (and optionally the two-caller probe)."""
     if harness_code is None:
         harness_code = e2e.EXIT_STATE
@@ -378,8 +378,14 @@ def _concurrency_handler(e2e, *, callers: bool, harness_code: int | None = None)
                 if callers and workflow in (e2e.WORKFLOW_FILE, e2e.SCAN_B_WORKFLOW):
                     scan_calls["value"] += 1
                     created = 1 if scan_calls["value"] in (1, 2) else 0
-                log = _apply_log(0, created)
-                conclusion = "success"
+                log = _apply_log(0, created if apply_code == 0 else 0)
+                if apply_code != 0:
+                    log = log.replace(
+                        "scan exit code: 0 (ok)",
+                        f"scan exit code: {apply_code} (state conflict: the ledger writer "
+                        "lease is held by another run)",
+                    )
+                conclusion = "success" if apply_code == 0 else "failure"
             logs[run_id] = log
             runs.append(
                 {
@@ -472,6 +478,36 @@ def test_cmd_concurrency_records_the_two_caller_serialisation(e2e, monkeypatch, 
     evidence = e2e.classify(observations["callers-serialised"])
     assert evidence.klass == e2e.REAL
     assert "not a lease test" in evidence.justification
+
+
+def test_cmd_concurrency_accepts_the_harness_winning(e2e, monkeypatch, tmp_path: Path) -> None:
+    """Observed the other way round: the harness creates and the apply is refused with exit 6."""
+    out_dir = tmp_path / "harness-wins"
+    _session(out_dir)
+    handler, _ = _concurrency_handler(e2e, callers=False, harness_code=0, apply_code=e2e.EXIT_STATE)
+    _install(e2e, monkeypatch, handler)
+    assert (
+        e2e.cmd_concurrency(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "expect_created": 1,
+                    "kill_after_ms": 120_000,
+                    "callers": False,
+                    "out": str(out_dir),
+                }
+            )
+        )
+        == 0
+    )
+    payload = json.loads((out_dir / "concurrency.json").read_text(encoding="utf-8"))
+    assert payload["steps"] == {"interrupt": 0, "apply": e2e.EXIT_STATE}
+    assert payload["winner"] == "interrupt"
+    assert payload["created"] == 1
+    assert payload["duplicates"] == 0
+    assert payload["ok"] is True
+    observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
+    assert e2e.classify(observations["concurrency"]).klass == e2e.REAL
 
 
 def test_cmd_concurrency_rejects_both_scans_succeeding(e2e, monkeypatch, tmp_path: Path) -> None:
