@@ -158,8 +158,9 @@ This is the one procedure that needs a write to the ledger and cannot be done fr
    (`retry` or `evidence`), an optional issue number and an audit note; it validates the
    `task-<64 hex>` shape, keeps `STATE_TOKEN` in the one resolve step, never prints the token,
    and calls `Ledger.resolve_block(operator=..., note=..., evidence=..., allow_retry=...)` inside
-   Actions. The acceptance used exactly this workflow in run `48711892940`
-   (`abandoned/create-outcome-unknown` → `pending`). For a local ledger, the Python snippet above
+   Actions. The acceptance used this procedure in run `48711892940`
+   (`abandoned/create-outcome-unknown` → `pending`); that run's audit entry names the operator
+   `e2e-acceptance-lead`, which the template also uses. For a local ledger, the Python snippet above
    performs the same audited call.
 3. **Run an ordinary apply.** After the resolution, `scan --apply` creates the task if it does
    not exist, or adopts and records the issue if it does (the acceptance's apply run

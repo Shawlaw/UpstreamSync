@@ -415,39 +415,106 @@ def test_concurrency_and_interrupt_templates(e2e) -> None:
         assert secrets <= {"STATE_TOKEN", "GITHUB_TOKEN"}, secrets
 
 
-def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> None:
-    """The operator-action workflow is reviewed code, not an untracked run:
+def _outside_env_strings(node):
+    """Every scalar string that is not under an ``env:`` or ``concurrency:`` key."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key in {"env", "concurrency"}:
+                continue
+            yield from _outside_env_strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _outside_env_strings(value)
 
-    it renders from a template, pins every action, asks for ``contents: read`` only (top level
-    and job), hands ``STATE_TOKEN`` to the one resolve step, validates the task-id shape in the
-    inline Python, and never echoes the token value.
+
+def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> None:
+    """The operator-action workflow is reviewed code, not an untracked run.
+
+    Each assertion here is load-bearing: it rejects a mutation the confirmation review showed
+    the earlier test let through (dropped ``persist-credentials``, an unpinned action, widened or
+    extra permission, a token/expression outside ``env:``, a removed refusal, a colliding
+    concurrency group, a token print, a changed operator label, a changed ``resolve_block`` call).
     """
     rendered = e2e.render_target_files(VALID_SHA)
     document = _yaml_workflow(rendered[".github/workflows/e2e-resolve-block.yml"])
     assert document["name"] == "e2e-resolve-block"
+    # Exact mappings: an extra key (issues: write, id-token: write, ...) fails the equality.
     assert document["permissions"] == {"contents": "read"}
-    assert "issues: write" not in json.dumps(document)
     (job,) = document["jobs"].values()
     assert job["permissions"] == {"contents": "read"}
-    assert "STATE_TOKEN" in json.dumps(job["steps"][-1]["env"])
-    assert "STATE_TOKEN" not in json.dumps(job["steps"][:-1])
 
-    token_steps = [step for step in job["steps"] if "UPSTREAM_SYNC_STATE_TOKEN" in (step.get("env") or {})]
-    assert len(token_steps) == 1, "the state token must reach exactly the resolve step"
-    resolve = token_steps[0]
-    assert resolve["name"] == "Resolve the block (audited ledger API)"
-    run = resolve["run"]
-    assert 're.fullmatch(r"task-[0-9a-f]{64}", task_id)' in run
-    assert "ledger.resolve_block(" in run
-    assert 'allow_retry=(action == "retry")' in run
-    assert 'echo "$UPSTREAM_SYNC_STATE_TOKEN"' not in run
-    assert 'echo "${UPSTREAM_SYNC_STATE_TOKEN}"' not in run
-    for step in job["steps"]:
+    steps = job["steps"]
+    checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+    assert checkouts, "the workflow must check out the caller's repository"
+    for checkout in checkouts:
+        assert checkout["with"]["persist-credentials"] is False, "the job token must not persist"
+    expected_actions = {
+        "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+        "actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38",
+    }
+    assert {step["uses"] for step in steps if step.get("uses")} == expected_actions
+    for step in steps:
         action = step.get("uses")
         if action:
             reference = action.rsplit("@", 1)[-1]
             assert len(reference) == 40 and reference == reference.lower(), action
-    install = next(step for step in job["steps"] if step.get("name", "").startswith("Install the tool"))
+
+    # The secret and every GitHub expression may appear only under env: (or the concurrency
+    # group). A value interpolated into a run: block or a with: input fails here, even if the
+    # same expression also appears in an env: mapping.
+    for text in _outside_env_strings(document):
+        assert "${{" not in text, f"expression outside env/concurrency: {text!r}"
+        assert "secrets." not in text, f"secret expression outside env: {text!r}"
+
+    token_steps = [step for step in steps if "UPSTREAM_SYNC_STATE_TOKEN" in (step.get("env") or {})]
+    assert len(token_steps) == 1, "the state token must reach exactly the resolve step"
+    assert token_steps[0] is steps[-1], "the token step must be the last (resolve) step"
+    assert "STATE_TOKEN" not in json.dumps(steps[:-1])
+    resolve = token_steps[0]
+    assert resolve["name"] == "Resolve the block (audited ledger API)"
+    assert resolve["env"]["UPSTREAM_SYNC_STATE_TOKEN"] == "${{ secrets.STATE_TOKEN }}"
+    run = resolve["run"]
+
+    # The token is referenced exactly once, in the fail-closed presence test, never echoed.
+    assert run.count("UPSTREAM_SYNC_STATE_TOKEN") == 1
+    token_line = next(line for line in run.splitlines() if "UPSTREAM_SYNC_STATE_TOKEN" in line)
+    assert "-z" in token_line and "echo" not in token_line and "print" not in token_line
+    for line in run.splitlines():
+        if "print(" in line or "echo " in line:
+            assert "STATE_TOKEN" not in line
+
+    # Every refusal and the audited call are pinned as whole stripped lines, so commenting a
+    # line out (which leaves the text as a substring) still fails.
+    run_lines = {line.strip() for line in run.splitlines()}
+    assert 'if not re.fullmatch(r"task-[0-9a-f]{64}", task_id):' in run_lines
+    assert 'raise SystemExit("task_id must have the form task-<64 hex>")' in run_lines
+    assert 'raise SystemExit("action must be retry or evidence, and the note must not be empty")' in run_lines
+    assert 'raise SystemExit("action=evidence needs a numeric issue_number")' in run_lines
+    assert "value.isdigit()" in run
+    assert "ledger.resolve_block(" in run
+    assert 'operator="e2e-acceptance-lead",' in run_lines
+    assert "note=note," in run_lines
+    assert "evidence=evidence," in run_lines
+    assert 'allow_retry=(action == "retry"),' in run_lines
+
+    # The four target workflows and the called workflow must all use distinct groups.
+    other_groups = {
+        _yaml_workflow(rendered[".github/workflows/e2e-scan.yml"])["concurrency"]["group"],
+        _yaml_workflow(rendered[".github/workflows/e2e-scan-b.yml"])["concurrency"]["group"],
+        _yaml_workflow(rendered[".github/workflows/e2e-interrupt.yml"])["concurrency"]["group"],
+    }
+    watch = _yaml_workflow((REPO_ROOT / ".github" / "workflows" / "watch.yml").read_text(encoding="utf-8"))
+    watch_group = watch["concurrency"]["group"]
+    group = document["concurrency"]["group"]
+    assert group == "upstream-sync-e2e-resolve-${{ github.repository }}"
+    assert len(other_groups) == 3
+    assert group not in other_groups
+    assert group != watch_group
+    assert watch_group not in other_groups
+
+    install = next(step for step in steps if step.get("name", "").startswith("Install the tool"))
     assert f"git+https://github.com/{e2e.TOOL_REPOSITORY}@" in install["run"]
 
 

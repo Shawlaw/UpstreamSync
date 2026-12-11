@@ -118,7 +118,7 @@ jobs:
               print("before:", None if before is None else {"state": before.state, "reason": before.reason})
               resolved = ledger.resolve_block(
                   task_id,
-                  operator="e2e-acceptance-operator",
+                  operator="e2e-acceptance-lead",
                   note=note,
                   evidence=evidence,
                   allow_retry=(action == "retry"),

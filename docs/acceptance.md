@@ -125,10 +125,16 @@ These are accepted limitations, not open findings:
    closed between `export` and the consumer's claim is still claimable from that stale pipe. The
    consumer re-verifies the trusted ledger, the payload digest and the claim lease at claim time,
    but it makes no issue call; `issue-closed` remains an export-only skip.
-2. **A remote record's `evidence` is not digest-checked on read.** A hand-edited
-   `evidence.issue_number` on the state ref is refused by the export chain with exit `3`
-   (contract) rather than exit `6` (state). It fails closed either way, and the local backend has
-   the stricter check.
+2. **A remote record's `evidence` is not digest-checked on read.** The remote `_validate_entries`
+   re-checks `record_digest` over `evidence_digest` but does not re-derive it from the evidence map
+   (the local backend does). A hand-edited `evidence.issue_number` on the state ref has three
+   observed outcomes: it points at a **closed** non-envelope issue → export exits `0` and reports
+   the task as an `issue-closed` skip (the task is quietly retired); it points at an **open**
+   non-envelope issue → export exits `3` (contract); it points at a **missing** number → export
+   exits `6` (state). An edited record reference can therefore only drop a task or fail the export
+   — it can never make an unverified task be emitted. **Known limitation and operator rule:** treat
+   the `upstream-state` ref as trusted state (write access is the state token) and investigate any
+   unexpected `issue-closed` skip.
 3. **An absent remote document exports as an empty success (exit `0`).** This is the documented
    "no state yet" case, not a claim that the remote repository has no recorded tasks.
 

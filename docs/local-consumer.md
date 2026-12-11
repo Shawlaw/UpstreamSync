@@ -232,12 +232,18 @@ Two read-side limits are documented rather than hidden:
 
 * **An absent remote document exports as an empty success (exit `0`).** On a readable non-empty
   repository this is the documented "no state yet" case; it is not proof that the remote ledger
-  records no tasks. A missing document on a repository whose contents root the token cannot read is
-  exit `5`, never an empty stream.
+  records no tasks. A missing document on a non-empty repository whose contents root the token
+  cannot read is exit `5`. A repository GitHub reports with `size == 0` is trusted without the
+  readability probe (documented in `src/upstream_sync/github/api.py`), so an empty stream there is
+  the documented no-state case rather than a readability guarantee.
 * **A record's `evidence` is not digest-checked on read.** The remote `_validate_entries` re-checks
   `record_digest` over `evidence_digest` but does not re-derive it from the evidence map (the local
-  backend does). A hand-edited `evidence.issue_number` is therefore refused by the export chain with
-  exit `3` (contract) rather than exit `6` (state); it fails closed either way.
+  backend does). A hand-edited `evidence.issue_number` can point at a closed non-envelope issue
+  (export exits `0` with an `issue-closed` skip, quietly retiring the task), at an open
+  non-envelope issue (exit `3`, contract) or at a missing number (exit `6`, state). It can only
+  drop a task or fail the export; it can never make an unverified task be emitted. **Operator
+  rule:** treat the `upstream-state` ref as trusted state (write access is the state token) and
+  investigate any unexpected `issue-closed` skip.
 
 A record whose issue is closed is the `issue-closed` skip; a second issue that happens to carry
 the same task id, or a forged envelope nobody recorded, is **ignored** by `export` (reporting it

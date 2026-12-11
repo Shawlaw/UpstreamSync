@@ -200,9 +200,12 @@ It is not a release.
 - **The example consumer evaluates the issue state at export time.** An issue closed between
   `export` and the claim is still claimable from that stale pipe; the consumer re-verifies the
   ledger, the payload digest and the claim lease at claim time but makes no issue call.
-- **A remote record's `evidence` is not digest-checked on read.** A hand-edited issue number is
-  refused by the export chain with exit `3` (contract) rather than exit `6` (state); it fails
-  closed either way.
+- **A remote record's `evidence` is not digest-checked on read.** A hand-edited issue number can
+  point at a closed non-envelope issue (export exits `0` with an `issue-closed` skip, quietly
+  retiring the task), at an open non-envelope issue (exit `3`, contract) or at a missing number
+  (exit `6`, state). It can only drop a task or fail the export; it can never make an unverified
+  task be emitted. **Operator rule:** treat the `upstream-state` ref as trusted state (write
+  access is the state token) and investigate any unexpected `issue-closed` skip.
 - **An absent remote document exports as an empty success (exit `0`).** This is the documented
   "no state yet" case, not proof that the remote ledger records no tasks.
 - **Maintainer-source tasks are not exported.** Their identity needs a trusted key this milestone
