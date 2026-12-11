@@ -36,6 +36,8 @@ E2E_SOURCE = REPO_ROOT / "e2e" / "e2e.py"
 
 DRY_RUN_LOG = "\n".join(
     [
+        f"2026-12-10T01:02:00.0000000Z\tinputs\tUses: Shawlaw/UpstreamSync/.github/workflows/"
+        f"watch.yml@{VALID_SHA}",
         "2026-12-10T01:02:03.0000000Z\tcontract-verify\tcontract OK  version=1.0.0  files=13",
         f"2026-12-10T01:02:04.0000000Z\tinstall\tCollecting git+https://github.com/"
         f"Shawlaw/UpstreamSync@{VALID_SHA}",
@@ -55,7 +57,10 @@ APPLY_LOG = "\n".join(
     [
         "\x1b[1;32m2026-12-10T02:00:00.0000000Z\tcontract-verify\t"
         "contract OK  version=1.0.0  files=13\x1b[0m",
-        f"2026-12-10T02:00:01.0000000Z\tinstall\tUses: Shawlaw/UpstreamSync@{VALID_SHA}",
+        f"2026-12-10T02:00:00.5000000Z\tinputs\tUses: Shawlaw/UpstreamSync/.github/workflows/"
+        f"watch.yml@{VALID_SHA}",
+        f"2026-12-10T02:00:01.0000000Z\tinstall\tCollecting git+https://github.com/"
+        f"Shawlaw/UpstreamSync@{VALID_SHA}",
         "2026-12-10T02:00:40.0000000Z\tsummary\tscan mode: apply",
         "2026-12-10T02:00:40.0000000Z\tsummary\tscan exit code: 0 (ok)",
         "2026-12-10T02:00:40.0000000Z\tsummary\tsummary: upstreams=1, streams=1, planned=1, "
@@ -102,6 +107,7 @@ def _real_success_log(sha: str, mode: str, *, cyan: bool = False) -> str:
     return "\n".join(
         [
             f"Uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{sha}",
+            f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{sha}",
             "contract OK  version=1.0.0  files=13",
             *source,
             f"scan mode: {mode}",
@@ -119,6 +125,7 @@ REAL_APPLY_1_LOG = _real_success_log(REAL_SHA_28971DB, "apply")
 REAL_APPLY_REFUSED_LOG = "\n".join(
     [
         f"Uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{REAL_SHA_D0EDB05}",
+        f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{REAL_SHA_D0EDB05}",
         "contract OK  version=1.0.0  files=13",
         *REAL_SOURCE_LINES,
         "##[warning]no scan exit code was recorded (an earlier step failed); reporting 8",
@@ -1017,7 +1024,8 @@ def test_apply_saves_the_raw_log_and_run_id_when_the_log_check_fails(
     _session(out_dir)
     bad_log = "\n".join(
         [
-            f"Uses: Shawlaw/UpstreamSync@{VALID_SHA}",
+            f"Uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{VALID_SHA}",
+            f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{VALID_SHA}",
             "contract OK  version=1.0.0  files=13",
             "scan exit code: 0 (ok)",
         ]
@@ -2043,7 +2051,7 @@ def _phase_record(
             "state_mode": "remote",
             "state_source": "ledger",
         },
-        "pinned_install_line": f"Uses: Shawlaw/UpstreamSync@{VALID_SHA}",
+        "pinned_install_line": f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{VALID_SHA}",
         "contract_version": "1.0.0",
         "contract_files": 13,
     }
@@ -2396,3 +2404,87 @@ def test_marker_file_exists_and_marks_the_repositories() -> None:
     assert "Shawlaw/UpstreamSync-E2E-Upstream" in text
     assert "Shawlaw/UpstreamSync-E2E-Target" in text
     assert "never overwritten" in text
+
+
+TARGET = "Shawlaw/UpstreamSync-E2E-Target"
+
+
+def _gh_run_view_log(sha: str, mode: str, created: int) -> str:
+    """A whole-run log exactly as ``gh run view <id> --log`` prints it.
+
+    ``job<TAB>step<TAB>`` prefix, then the runner's ISO timestamp and the message; a BOM on the
+    first line; the echoed script source of the summary step in cyan; the ``Uses:`` line once
+    per job; pip's indented ``Collecting`` line once.  Shapes copied from the real runs
+    48686888126 (dry run) and 48687005925 (apply) of the dedicated test target.
+    """
+    inputs = f"upstream-sync ({TARGET}) / validate inputs"
+    scan = f"upstream-sync ({TARGET}) / scan ({mode})"
+    summary = "Report summary (propagates the scan exit code)"
+    uses = f"Uses: Shawlaw/UpstreamSync/.github/workflows/watch.yml@{sha}"
+    pip = f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{sha}"
+    source = '\x1b[36;1m    print(f"scan stopped: {kind}: {message}")\x1b[0m'
+
+    def line(job: str, step: str, clock: str, message: str) -> str:
+        return f"{job}\t{step}\t2026-12-11T01:03:{clock}Z {message}"
+
+    rows = [
+        line(inputs, "UNKNOWN STEP", "09.1514300", "Current runner version: '2.338.2'"),
+        line(inputs, "Validate inputs (mode and tool_ref)", "10.0000000", uses),
+        line(scan, "Validate tool_ref (full commit SHA only)", "12.0000000", uses),
+        line(scan, "Install the tool at the pinned commit", "15.0000000", pip),
+        line(
+            scan,
+            "Install the tool at the pinned commit",
+            "19.0000000",
+            "  Created wheel for upstream-sync: filename=upstream_sync-1.0.0rc1-py3-none-any.whl",
+        ),
+        line(scan, "Verify the embedded contract", "21.5055823", "contract OK  version=1.0.0  files=13"),
+        line(scan, summary, "24.4979326", source),
+        line(scan, summary, "24.5123678", f"scan mode: {mode}"),
+        line(scan, summary, "24.5124142", "scan exit code: 0 (ok)"),
+        line(
+            scan,
+            summary,
+            "24.5306105",
+            f"summary: upstreams=1, streams=3, planned={created}, created={created}, "
+            "adopted=0, skipped=0, blocked=0, refused=0",
+        ),
+        line(scan, summary, "24.5306985", f"repository: {TARGET}  state_mode: remote  state_source: ledger"),
+    ]
+    return "\ufeff" + "\n".join(rows)
+
+
+def test_a_whole_run_log_in_the_real_gh_format_parses(e2e) -> None:
+    """The timestamp after the ``job<TAB>step<TAB>`` prefix and the BOM must not hide a line."""
+    log = _gh_run_view_log(VALID_SHA, "dry-run", created=0)
+    messages = e2e.log_messages(log)
+    assert not any(message[:4] == "2026" for message in messages), messages[:3]
+    assert not any("\ufeff" in message for message in messages)
+    assert not any("print(f" in message for message in messages)
+    assert e2e.parse_contract_line(log) == ("1.0.0", 13)
+    assert e2e.parse_pinned_install_line(log, VALID_SHA) == (
+        f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{VALID_SHA}"
+    )
+    assert e2e.parse_workflow_pin(log) == [VALID_SHA, VALID_SHA]  # once per job, all the same
+    parsed = e2e.inspect_scan_log(log, mode="dry-run", tool_sha=VALID_SHA, expect_created=None)
+    assert parsed["summary"]["created"] == 0
+
+
+def test_a_job_that_called_another_workflow_commit_is_rejected(e2e) -> None:
+    """Two jobs must have called the same pinned workflow; a drifted pin is a failure."""
+    log = _gh_run_view_log(VALID_SHA, "apply", created=0)
+    drifted = log.replace("watch.yml@" + VALID_SHA, "watch.yml@" + OTHER_SHA, 1)
+    assert drifted != log
+    with pytest.raises(e2e.AcceptanceFailure, match="every job"):
+        e2e.inspect_scan_log(drifted, mode="apply", tool_sha=VALID_SHA, expect_created=0)
+
+
+def test_the_pip_install_proof_must_appear_exactly_once(e2e) -> None:
+    log = _gh_run_view_log(VALID_SHA, "apply", created=0)
+    pip_line = f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{VALID_SHA}"
+    twice = log + "\n" + f"{pip_line}"
+    assert e2e.parse_pinned_install_line(twice, VALID_SHA) is None
+    other = log.replace(pip_line, f"Collecting git+https://github.com/Shawlaw/UpstreamSync@{OTHER_SHA}")
+    assert e2e.parse_pinned_install_line(other, VALID_SHA) is None
+    with pytest.raises(e2e.AcceptanceFailure, match="installed from"):
+        e2e.inspect_scan_log(other, mode="apply", tool_sha=VALID_SHA, expect_created=0)

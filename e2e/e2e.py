@@ -90,6 +90,9 @@ FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+#: The runner prefixes every log message with an ISO-8601 UTC timestamp (``gh run view --log``
+#: keeps it after the ``job<TAB>step<TAB>`` prefix; the first line also carries a BOM).
+LOG_TIMESTAMP = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
 #: A template placeholder is ``{{UPPER_CASE}}``; GitHub expressions (``${{ inputs.mode }}``)
 #: are legitimately present in the rendered workflow and are not placeholders.
 TEMPLATE_PLACEHOLDER = re.compile(r"(?<!\$)\{\{[A-Z0-9_]+\}\}")
@@ -496,7 +499,8 @@ def log_messages(log: str) -> list[str]:
     * A line carrying the SGR sequence ``36;1m`` (cyan bold) is echoed script source - the
       runner colours the whole script block and leaves command output uncoloured.
     * After stripping ANSI, the message is the text after the last ``gh run view --log``
-      ``job<TAB>step<TAB>`` prefix (plain API job logs have no prefix).
+      ``job<TAB>step<TAB>`` prefix (plain API job logs have no prefix), without the runner's
+      leading ISO timestamp and without a byte-order mark.
     * A line whose text starts with a known source shape is dropped as well, so a log saved
       without its colour still cannot feed source into a parser.
     """
@@ -505,7 +509,7 @@ def log_messages(log: str) -> list[str]:
         if "36;1m" in raw:
             continue
         line = _strip_ansi(raw).rstrip()
-        message = line.split("\t")[-1]
+        message = LOG_TIMESTAMP.sub("", line.split("\t")[-1], count=1)
         if not message.strip() or _looks_like_source(message):
             continue
         messages.append(message)
@@ -533,19 +537,27 @@ def parse_contract_line(log: str) -> tuple[str, int] | None:
 
 
 def parse_pinned_install_line(log: str, tool_sha: str) -> str | None:
-    """The single command-output line proving the tool was installed from the pinned SHA."""
+    """The single pip line proving the tool was installed from the pinned commit.
+
+    A whole-run log (``gh run view --log``) contains every job, so the reusable workflow's
+    ``Uses:`` line appears once per job; those lines are checked by
+    :func:`parse_workflow_pin` instead.  The pip ``Collecting`` line is the proof that the
+    *installed code* is the pinned commit, and a run installs it exactly once.
+    """
     require_sha(tool_sha)
-    markers = (
-        "Uses:",
-        f"github.com/{TOOL_REPOSITORY}@",
-        f"git+https://github.com/{TOOL_REPOSITORY}@",
+    match = _exactly_one(
+        log_messages(log),
+        rf"^\s*Collecting git\+https://github\.com/{re.escape(TOOL_REPOSITORY)}@{tool_sha}\s*$",
     )
-    matches = [
-        message.strip()
-        for message in log_messages(log)
-        if tool_sha in message and any(marker in message for marker in markers)
-    ]
-    return matches[0] if len(matches) == 1 else None
+    return None if match is None else match.group(0).strip()
+
+
+def parse_workflow_pin(log: str) -> list[str]:
+    """The commit SHA of every ``Uses: <tool>/.github/workflows/watch.yml@<sha>`` line."""
+    regex = re.compile(
+        rf"^\s*Uses: {re.escape(TOOL_REPOSITORY)}/\.github/workflows/watch\.yml@([0-9a-f]{{40}})"
+    )
+    return [match.group(1) for match in (regex.match(message) for message in log_messages(log)) if match]
 
 
 def parse_scan_summary(log: str) -> dict[str, int] | None:
@@ -638,7 +650,14 @@ def inspect_scan_log(
     if pinned is None:
         raise AcceptanceFailure(
             f"the log does not prove the tool was installed from {tool_sha}{location}",
-            detail="expected a pinned install line naming the full SHA",
+            detail="expected exactly one pip 'Collecting git+https://github.com/<tool>@<sha>' line",
+        )
+    workflow_pins = parse_workflow_pin(log)
+    if not workflow_pins or any(pin != tool_sha for pin in workflow_pins):
+        # One `Uses:` line per job; every job must have called the same pinned workflow.
+        raise AcceptanceFailure(
+            f"the reusable workflow was not called at {tool_sha} in every job{location}",
+            detail=f"Uses: pins observed: {sorted(set(workflow_pins))}",
         )
     scan_mode = parse_scan_mode(log)
     if scan_mode is None:
