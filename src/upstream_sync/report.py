@@ -14,7 +14,11 @@ create the very state it is describing (projections are read-only; see ``docs/de
     ``created``, ``verified``, ``abandoned``), the number of disposition records, every
     BLOCKED task with its machine reason and a suggested ``next_action``, the lease state,
     the ledger's ``revision`` and the ledger backend.  ``ledger=None`` is "no state yet" and
-    is projected as such instead of being reported as an empty but healthy ledger.
+    is projected as such instead of being reported as an empty but healthy ledger.  The
+    ``ledger`` object also carries a machine-readable ``state``: ``not-initialised`` (no local
+    file / no remote document), ``empty`` (initialised, no intents and no records) or
+    ``ready`` (at least one intent or record).  Only ``ready`` may be consumed as a complete
+    projection; a read failure is a failed command, never a state.
 
 ``export_tasks(config, ledger, client=None)`` / ``export_jsonl(config, ledger, client=None)``
     The recorded contract tasks of the target repository, one canonical JSON object per
@@ -24,7 +28,10 @@ create the very state it is describing (projections are read-only; see ``docs/de
     recorded.  Every emitted payload is re-validated against
     ``contracts/issue-task/v1/task.schema.json`` and re-identified with
     :func:`~upstream_sync.contracts.verify_task_identity`; a payload that fails either check
-    is a :class:`~upstream_sync.errors.ContractError`, never a silent skip.
+    is a :class:`~upstream_sync.errors.ContractError`, never a silent skip.  The envelope
+    carries ``ledger_state`` with the same vocabulary as ``status`` (``not-initialised`` /
+    ``empty`` / ``ready``): an empty task list from a ledger that was never created is not
+    "everything was processed", and the JSONL mode says so on stderr.
 
     The payload source depends on the backend and is *not* a difference in the output
     contract: a local ledger stores the payload, so it is read from the intent; the remote
@@ -113,7 +120,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -150,6 +157,13 @@ CURSOR_NOT_OBSERVABLE = "not-observable"
 
 #: ``lease.state`` value: a read-only projection cannot read writer leases.
 LEASE_NOT_OBSERVABLE = "not-observable"
+
+#: ``ledger.state`` / ``export.ledger_state`` values.  Only ``ready`` may be consumed as a
+#: complete projection: ``empty`` and ``not-initialised`` are *not* "everything was processed",
+#: and a read failure is not a state at all (the command fails with exit `4`/`5`/`6`).
+LEDGER_NOT_INITIALISED = "not-initialised"
+LEDGER_EMPTY = "empty"
+LEDGER_READY = "ready"
 
 #: ``export`` skip reasons.
 SKIP_MAINTAINER = "maintainer-source"
@@ -374,7 +388,7 @@ def status(config: Config, ledger: Ledger | None) -> dict[str, Any]:
         "state_mode": config.state_mode,
         "scan_owner": config.scan_owner,
         "execution_owner": config.execution_owner,
-        "ledger": _ledger_view(config, ledger),
+        "ledger": _ledger_view(config, ledger, rows),
         "lease": _lease_view(config, ledger),
         "upstreams": upstream_views,
         "unconfigured_state": [
@@ -467,9 +481,23 @@ def _stream_next_action(
     return None
 
 
-def _ledger_view(config: Config, ledger: Ledger | None) -> dict[str, Any]:
-    """The ledger backend projection (``available`` is ``False`` without a ledger)."""
-    if ledger is None:
+def _ledger_view(
+    config: Config,
+    ledger: Ledger | None,
+    rows: _LedgerRows | None = None,
+) -> dict[str, Any]:
+    """The ledger backend projection (``available`` is ``False`` without a ledger).
+
+    ``state`` makes the three read outcomes distinguishable: ``not-initialised`` (no local
+    file / no remote document; ``available`` stays ``False``), ``empty`` (initialised, but no
+    intents and no records — cursors may exist) and ``ready`` (at least one intent or record).
+    Only ``ready`` may be consumed as a complete projection.  A **read failure** raises before
+    anything is returned, so a failed command never carries a state: it is not an empty ledger.
+
+    ``rows`` is the collection pass the caller already performed (``status``); when omitted the
+    view reads the rows it needs itself.
+    """
+    if ledger is None or not ledger.initialised:
         path = "the local ledger file" if config.state_mode == "local" else "the upstream-state ref"
         return {
             "available": False,
@@ -477,13 +505,16 @@ def _ledger_view(config: Config, ledger: Ledger | None) -> dict[str, Any]:
             "executor_mode": None,
             "revision": None,
             "message": f"no state yet: {path} does not exist; run `scan --apply` to establish it",
+            "state": LEDGER_NOT_INITIALISED,
         }
+    projected = _collect(ledger) if rows is None else rows
     return {
         "available": True,
         "backend": ledger.name,
         "executor_mode": ledger.executor_mode,
         "revision": ledger.revision,
         "message": None,
+        "state": LEDGER_READY if (projected.intents or projected.records) else LEDGER_EMPTY,
     }
 
 
@@ -553,6 +584,7 @@ class ExportResult:
     tasks: tuple[dict[str, Any], ...]
     skipped: tuple[dict[str, Any], ...]
     ledger_available: bool = True
+    ledger_state: str = LEDGER_NOT_INITIALISED
 
     def lines(self) -> Iterator[str]:
         """One canonical JSON object per yielded *line* (each one newline-terminated).
@@ -573,6 +605,7 @@ class ExportResult:
             "ok": True,
             "repository": self.repository,
             "ledger_available": self.ledger_available,
+            "ledger_state": self.ledger_state,
             "task_count": len(self.tasks),
             "tasks": [dict(task) for task in self.tasks],
             "skipped_count": len(self.skipped),
@@ -591,14 +624,36 @@ def export_tasks(
     target repository issue the trusted remote record points at, so the export needs the
     issues of ``config.repository``.  It is an optional argument rather than a second command
     so both backends keep returning the same :class:`ExportResult`.
+
+    The result also carries ``ledger_state``.  An empty task list from a ledger that is
+    ``empty`` or ``not-initialised`` must not be consumed as "every task was processed"; the
+    CLI prints the not-initialised warning on stderr for a JSONL export.
     """
     if not isinstance(config, Config):
         raise ConfigError("export requires a validated Config", detail=type(config).__name__)
     if ledger is None:
         return ExportResult(config.repository, (), (), ledger_available=False)
     if config.state_mode == "remote":
-        return _export_remote(config, ledger, client)
-    return _export_local(config, ledger)
+        result = _export_remote(config, ledger, client)
+    else:
+        result = _export_local(config, ledger)
+    return replace(result, ledger_state=_export_ledger_state(ledger, result))
+
+
+def _export_ledger_state(ledger: Ledger, result: ExportResult) -> str:
+    """Classify the ledger an export just read, using the reads it already performed.
+
+    A record always surfaces as a task or a reported skip, so an empty result means "no
+    records"; the remaining question is whether the initialised ledger holds an intent (a
+    pending/in-flight task or a block), which the protocol's two intent readers answer.
+    """
+    if not ledger.initialised:
+        return LEDGER_NOT_INITIALISED
+    if result.tasks or result.skipped:
+        return LEDGER_READY
+    if ledger.pending_intents() or ledger.blocked_intents():
+        return LEDGER_READY
+    return LEDGER_EMPTY
 
 
 def _export_local(config: Config, ledger: Ledger) -> ExportResult:
@@ -1314,6 +1369,9 @@ __all__ = [
     "FINDING_TASK_ID_DUPLICATED",
     "INTENT_STATE_ORDER",
     "LEASE_NOT_OBSERVABLE",
+    "LEDGER_EMPTY",
+    "LEDGER_NOT_INITIALISED",
+    "LEDGER_READY",
     "REPORT_VERSION",
     "SKIP_FOREIGN",
     "SKIP_ISSUE_CLOSED",

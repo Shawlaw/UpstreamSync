@@ -264,6 +264,7 @@ def test_u08_status_reports_cursors_intents_records_and_revision(tmp_path: Path)
         "executor_mode": "local",
         "revision": revision,
         "message": None,
+        "state": report.LEDGER_READY,
     }
     # The lease is never guessed: a read-only projection can only say it cannot see it.
     assert payload["lease"]["observable"] is False
@@ -314,6 +315,7 @@ def test_u08_status_without_a_ledger_is_honest(tmp_path: Path) -> None:
     config = _config(tmp_path)
     payload = report.status(config, None)
     assert payload["ledger"]["available"] is False
+    assert payload["ledger"]["state"] == report.LEDGER_NOT_INITIALISED
     assert payload["ledger"]["backend"] is None
     assert payload["ledger"]["revision"] is None
     assert "no state yet" in payload["ledger"]["message"]
@@ -514,6 +516,7 @@ class _StubLedger:
     name = "stub"
     executor_mode = "local"
     revision = 1
+    initialised = True
 
     def __init__(self, records: list[Record], intents: dict[str, Any]) -> None:
         self._records = records
@@ -639,9 +642,11 @@ def test_u08_export_without_a_ledger_is_an_empty_stream(tmp_path: Path) -> None:
     config = _config(tmp_path)
     result = report.export_tasks(config, None)
     assert result.ledger_available is False
+    assert result.ledger_state == report.LEDGER_NOT_INITIALISED
     assert result.tasks == ()
     assert list(result.lines()) == []
     assert result.as_dict()["task_count"] == 0
+    assert result.as_dict()["ledger_state"] == report.LEDGER_NOT_INITIALISED
 
 
 # --------------------------------------------------------------------------
@@ -771,6 +776,7 @@ def test_u08_reconcile_without_a_ledger_does_no_network_and_invents_nothing(tmp_
     assert payload["ok"] is True
     assert payload["exit_code"] == 0
     assert payload["ledger"]["available"] is False
+    assert payload["ledger"]["state"] == report.LEDGER_NOT_INITIALISED
     assert "nothing to reconcile" in payload["message"]
     assert fake.requests == []
 
@@ -949,3 +955,30 @@ def test_u08_reconcile_errors_on_an_issue_unknown_to_the_ledger(tmp_path: Path) 
         payload = report.reconcile(config, reader, client)
     assert [item["kind"] for item in payload["findings"]] == [report.FINDING_ISSUE_WITHOUT_RECORD]
     assert payload["findings"][0]["severity"] == "error"
+
+
+# --------------------------------------------------------------------------
+# F03 — the local projections classify a fresh ledger as "empty", not "not initialised"
+# --------------------------------------------------------------------------
+def test_f03_status_reports_a_fresh_local_ledger_as_empty(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    path = tmp_path / "ledger.sqlite"
+    with _ledger(path, _Clock()):  # a writer open creates the file and its schema
+        pass
+    with LocalLedger(path, read_only=True) as reader:
+        payload = report.status(config, reader)
+    assert payload["ledger"]["available"] is True
+    assert payload["ledger"]["state"] == report.LEDGER_EMPTY
+    assert payload["ledger"]["revision"] == 0
+
+
+def test_f03_export_reports_a_fresh_local_ledger_as_empty(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    path = tmp_path / "ledger.sqlite"
+    with _ledger(path, _Clock()):
+        pass
+    with LocalLedger(path, read_only=True) as reader:
+        result = report.export_tasks(config, reader)
+    assert result.tasks == ()
+    assert result.ledger_state == report.LEDGER_EMPTY
+    assert result.as_dict()["ledger_state"] == report.LEDGER_EMPTY

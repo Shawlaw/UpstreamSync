@@ -159,6 +159,13 @@ The security posture is summarised by "unknown is never safe":
 * an ambiguous issue write is BLOCKED, never retried blindly (the read-back rule in
   [`design.md`](design.md#state-and-idempotency));
 * a ledger state without its evidence is corruption, not trust;
+* a stored digest that does not match its content is corruption, not data: a disposition
+  record's `evidence` map is re-derived with the writer's canonical digest function on every
+  read of either backend, and a mismatch exits `6` naming the task id instead of trusting,
+  repairing or skipping the record;
+* a ledger that was never initialised is reported as `not-initialised` / `empty`, never as a
+  complete projection: only `ready` may be consumed, and a read failure is a failed command
+  (exit `4`/`5`/`6`), never a status or an empty export;
 * a lost compare-and-swap is re-read and re-decided, not overwritten;
 * unparseable or unverifiable remote state is refused rather than interpreted loosely;
 * a read-only remote ledger open proves the token can actually read the repository's contents

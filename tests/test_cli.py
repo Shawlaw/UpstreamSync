@@ -547,6 +547,7 @@ def test_u01_status_json_reports_empty_ledger(tmp_path: Path, capsys: pytest.Cap
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["ledger"]["available"] is False
+    assert payload["ledger"]["state"] == "not-initialised"
     assert payload["ledger"]["revision"] is None
     assert payload["lease"]["observable"] is False
     assert payload["upstreams"][0]["streams"][0]["records"] == 0
@@ -565,7 +566,9 @@ def test_u01_export_jsonl_emits_no_fabricated_records(
     assert main(["export", "--config", str(path), "--format", "jsonl"]) == 0
     captured = capsys.readouterr()
     assert captured.out == ""  # an empty ledger is an empty stream, never invented records
-    assert "nothing recorded" in captured.err
+    # F03: a ledger that was never created must not look like a complete, empty task stream.
+    assert "the ledger is not initialised" in captured.err
+    assert "does NOT mean all tasks were processed" in captured.err
 
 
 def test_u01_export_json_format_reports_empty_task_list(
@@ -577,6 +580,7 @@ def test_u01_export_json_format_reports_empty_task_list(
     assert payload["ok"] is True
     assert payload["task_count"] == 0
     assert payload["tasks"] == []
+    assert payload["ledger_state"] == "not-initialised"
 
 
 def test_u01_export_json_flag_reports_empty_task_list(
@@ -586,6 +590,7 @@ def test_u01_export_json_flag_reports_empty_task_list(
     assert main(["export", "--config", str(path), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["tasks"] == []
+    assert payload["ledger_state"] == "not-initialised"
 
 
 def test_u01_export_rejects_unknown_format(tmp_path: Path) -> None:
@@ -610,6 +615,7 @@ def test_u01_reconcile_json_reports_no_changes(tmp_path: Path, capsys: pytest.Ca
     assert payload["ok"] is True
     assert payload["exit_code"] == 0
     assert payload["ledger"]["available"] is False
+    assert payload["ledger"]["state"] == "not-initialised"
     assert payload["findings"] == []
 
 

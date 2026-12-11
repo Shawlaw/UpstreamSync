@@ -251,6 +251,22 @@ class Ledger(ABC):
     def revision(self) -> int:
         """Monotone counter of accepted durable mutations."""
 
+    @property
+    @abstractmethod
+    def initialised(self) -> bool:
+        """Whether a persisted ledger exists, as of the latest read.
+
+        ``False`` is "not initialised": there is no local ledger file or no remote
+        ``upstream-state`` document.  Both projections read it (``status`` reports
+        ``not-initialised``, ``export`` warns on stderr) because an empty projection of a
+        ledger that was never created must never be consumed as "every task was processed".
+
+        A remote implementation refreshes the answer on every document read; a local writer
+        open that creates the file counts as initialised.  A **read failure** raises (exit
+        `4`/`5`/`6`) and is never answered as ``False``: an unreadable ledger is not an
+        absence of state.
+        """
+
     @abstractmethod
     def now(self) -> float:
         """Current time from the ledger's injectable clock (epoch seconds)."""
