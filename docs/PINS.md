@@ -46,9 +46,10 @@ block_sha256 = "<64-character-lowercase-sha256-of-the-block-without-this-line>"
 ```
 
 The values in angle brackets are **placeholders**: the numbers are specific to a released commit,
-and `1.0.0rc2` is an internal release candidate that has not been released. This document
-intentionally does not print real release numbers — they are filled into the release notes after
-the operator authorizes a release, and the release notes carry the same block for comparison.
+and `1.0.0` is the version that was declared the formal release. The tag, the release and the real
+numbers are created and filled in at publication time by the release workflow ([`release.md`](release.md)),
+and the release notes carry the same block for comparison. This document intentionally does not
+print a release number that has no tag behind it.
 
 Where each value comes from:
 
@@ -146,6 +147,16 @@ that a release note must name the builder together with the commit. Within one b
 is deterministic for a committed tree (the fallback wheel is byte-identical across rebuilds; the
 sdist's member bytes are, while its mtime is the commit timestamp).
 
+**A released artefact is never built on a developer machine.** The release workflow
+(`.github/workflows/release.yml`) installs the `build` package and runs
+`python tools/release.py build --out dist` on the tag's committed tree on `ubuntu-latest`, so the
+released bytes come from `python -m build`/hatchling and the SBOM names that builder. A local build
+with the fallback (or with either builder) is a smoke test of the tooling, not a release: its
+hashes are not the released ones. The same workflow attaches a build-provenance attestation to
+every file in `dist/` (wheel, sdist, `SBOM.json` and `SHA256SUMS`) and prints how to verify it
+(`gh attestation verify <file> --repo Shawlaw/UpstreamSync`); see [`release.md`](release.md) for
+the operator procedure.
+
 ## SBOM and artefacts
 
 `python tools/release.py build --out dist` writes, from a clean committed tree:
@@ -198,9 +209,16 @@ What it **does not** prove, and must not be claimed:
   proven by the separate real acceptance ([`acceptance.md`](acceptance.md)), not by the
   fresh-install proof;
 * it does not prove behaviour on macOS or a different Python minor version (CI runs the test
-  matrix on Linux/Windows with Python 3.12/3.13; the release job runs on Ubuntu with 3.12);
-* it proves the *built artefact*, not the tag: `1.0.0rc2` is not tagged or released.
+  matrix on Linux, macOS and Windows with Python 3.12/3.13; the release build runs on Ubuntu with
+  3.12);
+* it proves the *built artefact*, not the tag: a local build proves the tooling works on this
+  tree, while the released artefact is the one `.github/workflows/release.yml` built from the tag
+  and attested;
+* it does not attest anything: the attestation is created by the release workflow (OIDC,
+  `actions/attest-build-provenance`) for the artefacts it built.
 
 The `release` job in `.github/workflows/ci.yml` runs exactly `python tools/release.py build --out
-dist` and `python tools/release.py verify --dir dist` on `ubuntu-latest`; the same two commands
-are run locally on Windows before a release candidate is handed to an operator.
+dist` and `python tools/release.py verify --dir dist` on `ubuntu-latest`; the same two commands are
+run locally before a release candidate is handed to an operator, and the release workflow
+(`.github/workflows/release.yml`) runs them again on the tag's committed tree before it attests and
+publishes anything.

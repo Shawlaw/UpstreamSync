@@ -1,0 +1,299 @@
+name: release
+
+# Release pipeline: build, verify, attest and (only on explicit request) publish one release.
+#
+# Why this workflow exists
+#   A release artefact is only trustworthy when anybody can see where it came from. The wheel, the
+#   sdist, the SBOM and SHA256SUMS are therefore built here, on a GitHub-hosted runner, from the
+#   committed tree of an existing annotated tag - never on a developer machine and never from a
+#   branch tip. The build job proves the artefacts install in a fresh environment, records the
+#   exact bytes in SHA256SUMS, and signs a build-provenance attestation with the job's OIDC
+#   identity. The publish job publishes exactly the bytes the build job attested.
+#
+# Rules this file is held to (tests/test_release_workflow.py)
+#   * workflow_dispatch only: a release is an explicit operator action, never a side effect of a
+#     push or a pull request.
+#   * Top-level `permissions: {}`. The build job may read the repository, mint an OIDC token and
+#     write an attestation; the publish job may write the repository (the GitHub release) and
+#     nothing else. No other permission exists in this file.
+#   * No package index, no upload token, no repository secret: the release toolchain never
+#     publishes to a package index, and the job token plus OIDC are the only credentials.
+#   * Every action is pinned to a full 40-character commit SHA with a version comment.
+#   * No `${{ ... }}` expression is interpolated into a `run:` block: inputs reach the shell
+#     through `env:` only, so a hostile input cannot become shell syntax.
+#   * An existing tag is never moved, replaced or deleted, and an existing release is never
+#     overwritten: the publish job refuses instead.
+#   * The tag is verified before anything is built: vX.Y.Z shape, annotated tag object, the
+#     checkout equals the tag's commit, and pyproject.toml declares the version the tag names.
+#
+# `build-only` (the default) stops after the artefact upload and the attestation. `publish`
+# additionally creates the GitHub release behind the `release` environment; its protection rule
+# is the operator's second control (workflow-file permissions are the first).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing annotated tag to release, exactly vX.Y.Z (for example v1.0.0)."
+        required: true
+        type: string
+      mode:
+        description: "build-only: build, verify, attest and upload. publish: also create the GitHub release."
+        required: false
+        type: choice
+        default: build-only
+        options:
+          - build-only
+          - publish
+
+# No default token permission anywhere: every job below declares exactly what it needs.
+permissions: {}
+
+# One release at a time, and never cancel one that is already running: an interrupted publish
+# could leave a half-created release behind, and the refusal checks run at the start of the job.
+concurrency:
+  group: upstream-sync-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build, verify and attest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out the tag's commit
+        # `inputs.tag` and `github.event.inputs.tag` are the same value for a manual dispatch;
+        # the tag is validated by the next step before anything uses it.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify the tag and the version it carries
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if ! printf '%s\n' "$TAG" | grep -Eq "$tag_pattern"; then
+            echo "::error::the tag input must be an existing version tag of the form vX.Y.Z (for example v1.0.0); a branch, a commit SHA or anything else is refused"
+            exit 2
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/${TAG}" > /dev/null; then
+            echo "::error::the input names a tag that does not exist in this repository; create the annotated tag on the reviewed commit first"
+            exit 3
+          fi
+          tag_kind="$(git cat-file -t "refs/tags/${TAG}")"
+          if [ "$tag_kind" != "tag" ]; then
+            echo "::error::the input names a lightweight tag; the release procedure creates an annotated tag, which carries the tagger and the release message"
+            exit 3
+          fi
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          checkout_commit="$(git rev-parse --verify HEAD)"
+          if [ "$tag_commit" != "$checkout_commit" ]; then
+            echo "::error::the checkout is not the tag's commit; refusing to build from another tree"
+            exit 3
+          fi
+          declared_version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          tag_version="${TAG#v}"
+          if [ "$declared_version" != "$tag_version" ]; then
+            echo "::error::pyproject.toml declares version $declared_version but the tag names $tag_version; the tag must carry the version it publishes"
+            exit 4
+          fi
+          echo "tag $TAG verified: annotated, checked out at $tag_commit, pyproject version $declared_version"
+
+      - name: Install the build backend
+        # `python -m build` (hatchling, the project's declared backend) produces the canonical
+        # release artefacts; the builder is printed and recorded in SBOM.json.
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "build>=1.2,<2"
+
+      - name: Build the wheel, sdist, SBOM and SHA256SUMS from the committed tree
+        run: |
+          set -euo pipefail
+          python tools/release.py build --out dist
+
+      - name: Fresh-install proof for the built artefacts
+        # `verify` refuses to create or touch the tree; it installs the wheel with pip into a new
+        # virtual environment and checks the version, the embedded contract and every --help.
+        run: |
+          set -euo pipefail
+          python tools/release.py verify --dir dist
+
+      - name: Assert SHA256SUMS covers the wheel and the sdist
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import pathlib
+
+          dist = pathlib.Path("dist")
+          sums: dict[str, str] = {}
+          for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              if not line.strip():
+                  continue
+              digest, separator, name = line.partition("  ")
+              if not separator or len(digest) != 64:
+                  raise SystemExit(f"malformed SHA256SUMS line: {line!r}")
+              sums[name] = digest
+          wheels = sorted(path.name for path in dist.glob("*.whl"))
+          sdists = sorted(path.name for path in dist.glob("*.tar.gz"))
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(f"expected exactly one wheel and one sdist, found {wheels} and {sdists}")
+          missing = [name for name in (*wheels, *sdists) if name not in sums]
+          if missing:
+              raise SystemExit(f"SHA256SUMS does not cover {missing}")
+          for name in (*wheels, *sdists):
+              actual = pathlib.Path(dist / name).read_bytes()
+              if hashlib.sha256(actual).hexdigest() != sums[name]:
+                  raise SystemExit(f"SHA256SUMS does not match the bytes of {name}")
+          print("SHA256SUMS covers both artefacts:", ", ".join((*wheels, *sdists)))
+          PY
+
+      - name: Attest the provenance of every artefact file
+        # OIDC + `attestations: write`, no secret: the attestation binds the bytes of the wheel,
+        # the sdist, the SBOM and SHA256SUMS to this repository, this workflow and this commit.
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*
+
+      - name: Print how a consumer verifies the attestation
+        run: |
+          set -euo pipefail
+          echo "artefacts built and attested:"
+          ls -l dist
+          echo "verify one artefact with: gh attestation verify <file> --repo Shawlaw/UpstreamSync"
+
+      - name: Upload the attested artefacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: publish the GitHub release
+    needs: build
+    # Nothing is published in build-only mode: the job does not even start.
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    # The protection rule of this environment is the operator's control over publication.
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download the attested artefacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Re-verify SHA256SUMS on the downloaded bytes
+        # The release is created from the bytes that were attested in the build job, not from a
+        # rebuild: the checksums are checked again here, immediately before publication.
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Refuse when a release already exists for the tag
+        # `gh api --include` prints the HTTP status line, so the status distinguishes "no release
+        # yet" (404, continue) from "a release exists" (200, refuse) and from anything that cannot
+        # be proven either way (refuse). The body is captured but never printed: a 404 body names
+        # no private data, and the error stream is shown only when the refusal is unprovable. The
+        # tag itself is never moved or deleted.
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          response="$RUNNER_TEMP/release-lookup.txt"
+          errors="$RUNNER_TEMP/release-lookup.stderr"
+          lookup_status=0
+          gh api --include "repos/${GH_REPO}/releases/tags/${TAG}" > "$response" 2> "$errors" || lookup_status=$?
+          http_status="$(awk '/^HTTP\/[0-9.]+ [0-9]{3}/{code=$2} END{print code}' "$response")"
+          case "$http_status" in
+            404)
+              echo "no release exists for $TAG; publishing may continue"
+              ;;
+            200)
+              echo "::error::a GitHub release for $TAG already exists; this workflow never replaces, moves or deletes an existing tag or release"
+              exit 1
+              ;;
+            *)
+              echo "::error::could not prove that no release exists for $TAG (lookup exit $lookup_status, status ${http_status:-unknown}); refusing to create one"
+              cat "$errors" >&2 || true
+              exit 1
+              ;;
+          esac
+
+      - name: Generate the release notes from the tagged CHANGELOG section
+        # The notes come from the sdist in dist/: the same committed bytes that were built and
+        # attested, not a second checkout of the tag.
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python - "$TAG" "$RUNNER_TEMP/release-notes.txt" <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+
+          tag, destination = sys.argv[1], pathlib.Path(sys.argv[2])
+          version = tag.removeprefix("v")
+          sdists = sorted(pathlib.Path("dist").glob("upstream_sync-*.tar.gz"))
+          if len(sdists) != 1:
+              raise SystemExit(f"expected exactly one sdist in dist/, found {[path.name for path in sdists]}")
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              member = f"upstream_sync-{version}/CHANGELOG.md"
+              if member not in archive.getnames():
+                  raise SystemExit(f"the sdist does not carry {member}")
+              handle = archive.extractfile(member)
+              if handle is None:
+                  raise SystemExit(f"{member} is not a regular file")
+              lines = handle.read().decode("utf-8").splitlines()
+          heading = f"## [{version}]"
+          collected: list[str] = []
+          inside = False
+          for line in lines:
+              if line.startswith(heading):
+                  inside = True
+                  continue
+              if inside and line.startswith("## "):
+                  break
+              if inside:
+                  collected.append(line)
+          body = "\n".join(collected).strip()
+          if not body:
+              raise SystemExit(f"CHANGELOG.md has no section for {version}; write the release notes before tagging")
+          destination.write_text(f"# UpstreamSync {version}\n\n{body}\n", encoding="utf-8")
+          print(f"release notes: {len(body.splitlines())} line(s) from the {version} changelog section")
+          PY
+
+      - name: Create the GitHub release from the attested artefact files
+        # `--verify-tag` makes the tag itself the anchor: the release is attached to the existing
+        # annotated tag and never to a branch or a SHA, and a missing tag fails the step.
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.txt" \
+            dist/*
+          echo "published $TAG from the attested artefacts; verify one with: gh attestation verify <file> --repo Shawlaw/UpstreamSync"

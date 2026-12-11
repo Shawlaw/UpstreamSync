@@ -13,7 +13,61 @@ authorization and the independent review gate recorded in
 
 ## [Unreleased]
 
-No unreleased changes.
+The release infrastructure for `1.0.0`: the test suite runs on macOS, and the release artefacts are
+built, attested and published only by a public GitHub Actions workflow — never on a developer
+machine, and without a package index or any secret.
+
+### Added
+
+- **A CI-only release workflow** (`.github/workflows/release.yml`). It is `workflow_dispatch` only,
+  with inputs `tag` (an existing `vX.Y.Z` tag) and `mode` (`build-only`, the default, or
+  `publish`). The `build` job checks out the tag's commit without persisting credentials, refuses a
+  tag that is missing, lightweight, not the checked-out commit, or whose `v`-stripped name is not
+  the version in `pyproject.toml`, then builds the wheel, the sdist, `SBOM.json` and `SHA256SUMS`
+  from that committed tree with `tools/release.py`, proves the fresh install, asserts that
+  `SHA256SUMS` covers both artefacts, and attests every file in `dist/` with
+  `actions/attest-build-provenance` (OIDC and `attestations: write`, no secret). The `publish` job
+  runs only for `mode=publish`, behind `environment: release` and with `contents: write` as its
+  only permission: it downloads the attested artefact, re-verifies `SHA256SUMS`, refuses a release
+  that already exists (or cannot be proven absent), generates the notes from the tagged
+  `CHANGELOG.md` section inside the sdist, and creates the release with
+  `gh release create --verify-tag` from `dist/*`. Nothing is published to a package index, the tag
+  is never moved, replaced or deleted, and top-level `permissions: {}` means a job without its own
+  declaration would have no token at all. `tests/test_release_workflow.py` pins every rule
+  (triggers, permissions, environment, pins, expression placement, tag and version guards, artefact
+  and attestation steps, refusal paths) and proves each one is load-bearing with a mutation table.
+
+- **macOS in the test matrix.** The `test` job of `.github/workflows/ci.yml` now runs on
+  `macos-latest` as well as `ubuntu-latest` and `windows-latest`, for Python 3.12 and 3.13. The
+  workflow-contract tests execute the real `run:` blocks under the POSIX bash macOS ships (3.2), so
+  the scripts stay free of bash-4-only constructs; the path, encoding, `uv`/`pip` and shell cases
+  keep their explicit, reasoned skips instead of silently passing; and the generic workflow lint
+  accepts a workflow that declares `permissions: {}` only when every job declares its own
+  permissions.
+
+- **`docs/release.md`**, the operator procedure: final independent review, annotated tag on the
+  reviewed commit, `mode=build-only` dispatch followed by `gh attestation verify`, then the
+  `mode=publish` dispatch gated by the `release` environment, and finally the pin block and
+  tracking-issue update. It states that release artefacts are never built on a developer machine,
+  that this release publishes no package to a package index, that the workflow needs no secret, and
+  that dispatching requires write access while the environment's protection rule is the operator's
+  control over publication.
+
+### Changed
+
+- **Version `1.0.0` and the production classifier.** The version is bumped in the three places the
+  version test pins (`pyproject.toml`, `upstream_sync.__version__`, `uv.lock`) and the classifier
+  is `Development Status :: 5 - Production/Stable`. Nothing is tagged and nothing is published:
+  the release workflow does that only after the review gate passes, and a `1.0.0` version in the
+  tree before its tag exists is intended.
+
+- **Release documentation follows the infrastructure.** `docs/PINS.md` now says that a released
+  artefact is the one the release workflow built from the tag with `python -m build` (recorded in
+  the SBOM), that the workflow attests every artefact file, and that the test matrix covers macOS;
+  the formal release checklist in `docs/acceptance.md` reflects the macOS row, the attestation row,
+  the classifier, the pipeline row and the publication procedure; the version test in
+  `tests/test_release_tools.py` and the documented-commands guard expect the release version
+  instead of a second hard-coded copy of it.
 
 ## [1.0.0rc2] — internal candidate, not released
 

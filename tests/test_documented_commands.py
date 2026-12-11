@@ -108,9 +108,13 @@ def _cli(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def test_core_documented_commands_run_offline(tmp_path: Path) -> None:
     """The offline subset of the documented flow really executes: no network, no token."""
+    from upstream_sync import __version__
+
     version = _cli(["--version"], cwd=REPO_ROOT)
     assert version.returncode == 0, version.stderr
-    assert "1.0.0rc2" in version.stdout
+    # The reported version is the one the metadata fixes; a second hard-coded copy would
+    # have to be bumped by hand at every release and could drift silently.
+    assert __version__ in version.stdout
 
     config = tmp_path / "upstream-sync.toml"
     init = _cli(["init", "--repo", "Owner/Target", "--path", str(config)], cwd=REPO_ROOT)
