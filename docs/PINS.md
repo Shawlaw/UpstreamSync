@@ -46,9 +46,9 @@ block_sha256 = "<64-character-lowercase-sha256-of-the-block-without-this-line>"
 ```
 
 The values in angle brackets are **placeholders**: the numbers are specific to a released commit,
-and `1.0.0rc1` is a release candidate that has not been released. This document intentionally does
-not print real release numbers — they are filled into the release notes after the operator
-authorizes a release, and the release notes carry the same block for comparison.
+and `1.0.0rc2` is an internal release candidate that has not been released. This document
+intentionally does not print real release numbers — they are filled into the release notes after
+the operator authorizes a release, and the release notes carry the same block for comparison.
 
 Where each value comes from:
 
@@ -192,13 +192,14 @@ when it ran but something failed.
 What it **does not** prove, and must not be claimed:
 
 * it does not publish anything to PyPI or anywhere else;
-* it does not run the reusable GitHub workflow (no job has executed on GitHub for this release);
-* it has not created an issue against a live repository: issue creation, the ledger CAS and
-  duplicate suppression across runs are verified by the in-memory fakes and read-only dry runs,
-  not by a live end-to-end run;
+* it does not itself run the reusable GitHub workflow; the separate real acceptance did run it
+  (see [`acceptance.md`](acceptance.md)), and that evidence is not produced by this proof;
+* it creates no issue: issue creation, the ledger CAS and duplicate suppression across runs are
+  proven by the separate real acceptance ([`acceptance.md`](acceptance.md)), not by the
+  fresh-install proof;
 * it does not prove behaviour on macOS or a different Python minor version (CI runs the test
   matrix on Linux/Windows with Python 3.12/3.13; the release job runs on Ubuntu with 3.12);
-* it proves the *built artefact*, not the tag: `1.0.0rc1` is not tagged or released.
+* it proves the *built artefact*, not the tag: `1.0.0rc2` is not tagged or released.
 
 The `release` job in `.github/workflows/ci.yml` runs exactly `python tools/release.py build --out
 dist` and `python tools/release.py verify --dir dist` on `ubuntu-latest`; the same two commands

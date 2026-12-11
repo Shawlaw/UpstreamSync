@@ -563,6 +563,7 @@ def test_required_public_documents_exist() -> None:
         "docs/upgrading.md",
         "docs/error-handling.md",
         "docs/PINS.md",
+        "docs/acceptance.md",
         "examples/tools.lock.toml",
     }
     tracked = {path.relative_to(REPO_ROOT).as_posix() for path in tracked_files()}

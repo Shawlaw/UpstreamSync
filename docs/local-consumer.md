@@ -385,16 +385,24 @@ stand in for it.
 
 ### The four supported topologies
 
+The topology exercised in the real acceptance is **cloud scanner + remote state + local executor**:
+the scanner runs through the reusable workflow, the ledger is the `upstream-state` ref, and the
+local consumer exports and claims from that remote ledger. One authoritative local Dispatcher with
+its shared claim store is the supported topology; there is no cross-machine distributed lease.
+
 | scanner | state | executor | expected |
 |---|---|---|---|
 | local | local SQLite | local | `scan --apply`, `export` and the consumer all run here |
-| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer verifies against the same document and claims |
+| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer verifies against the same document and claims; this is the topology the acceptance exercised |
 | cloud | remote `upstream-state` | cloud | `export` succeeds for cloud-side tooling; the **local** consumer refuses with exit `7` |
 | cloud | remote `upstream-state` | disabled | `export` succeeds (a read-only projection); the local consumer refuses with exit `7` |
 
 Every topology is exercised end to end with the real CLI and a real consumer subprocess against
 an in-memory transport (no network); see `tests/test_export_remote.py` and
-`tests/test_local_consumer.py`.
+`tests/test_local_consumer.py`. The private-repository phase added real evidence for the
+remote-state topology: 8 tasks claimed through the private remote ledger, 16 hand-off artefacts,
+and a second claim of a live task refused with exit `6` (see
+[`acceptance.md`](acceptance.md)).
 
 **Scope of the queue, stated plainly.** This version supports **one authoritative local
 Dispatcher with its shared claim store** (one claim store per repository, one row per task id,

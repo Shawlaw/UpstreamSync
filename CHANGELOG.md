@@ -5,11 +5,22 @@ All notable changes to UpstreamSync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 intends to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-**This project has not been released.** The latest version in the tree is `1.0.0rc1`, a release
-candidate: there is no git tag, no GitHub release and no PyPI publication. Tagging and publishing
-require the operator's explicit authorization.
+**This project has not been released.** The latest version in the tree is `1.0.0rc2`, an internal
+release candidate: there is no git tag, no GitHub release and no PyPI publication. The formal state
+is **READY_FOR_RELEASE_REVIEW**. Tagging and publishing require the operator's explicit
+authorization and the independent review gate recorded in
+[`docs/acceptance.md`](docs/acceptance.md).
 
 ## [Unreleased]
+
+No unreleased changes.
+
+## [1.0.0rc2] — internal candidate, not released
+
+The internal release candidate after the real end-to-end acceptance: a remote-state export that a
+local consumer can trust, the guarded E2E acceptance tooling, the acceptance matrix and release
+checklist, a safe one-line explanation for a non-ok scan report, and the `1.0.0rc2` version bump.
+It is not a release.
 
 ### Added
 
@@ -83,9 +94,22 @@ require the operator's explicit authorization.
   parsers and classifier. `prepare` is idempotent and non-destructive on the current real state: a
   hand-made repository is adopted once its marker file is committed, an existing upstream is never
   re-seeded or force-pushed, and the rendered target files are replaced only when they differ.
+- **Acceptance matrix and release checklist** (`docs/acceptance.md`): every tooling and
+  hand-verified row with its exact class, run ids and issue numbers (`REAL`, `REAL (hand)`, `MOCK`,
+  `NOT TESTED`; the two `REAL` kinds are never merged), plus the formal release checklist with the
+  operator actions still open. The final state is READY_FOR_RELEASE_REVIEW, not a release.
 
 ### Fixed
 
+- **A non-ok scan report now explains itself in one safe sentence.** `scan --json` with a BLOCKED
+  stream carried the reasons only inside `upstreams[].streams[].blocked[]`, so the reusable
+  workflow's quiet summary printed "the scan stopped without a message". Every non-ok scan report
+  now has a top-level `message` naming the blocked stream names and machine reasons and pointing at
+  `blocked[].next_action` (for example
+  `the scan is BLOCKED: security (advisory-api-inaccessible); read blocked[].next_action`). The
+  sentence deliberately contains no upstream id, repository, ref or `detail`, because the quiet
+  summary is a public log even when an upstream is private; a policy-refused scan gets its own safe
+  sentence. The rest of the report shape is unchanged, and the human output is unchanged.
 - **A missing remote ledger is not an empty one when the token cannot read contents.** A `404` on
   the `upstream-state` document path used to be resolved by a repository read alone, so a visible
   repository whose contents the token could not read looked like "no ledger yet": a read-only
@@ -111,6 +135,66 @@ require the operator's explicit authorization.
   claiming (it is a policy refusal, exit `7`), and `scan_owner` is never consulted for claiming.
   `execution_owner = "cloud"` keeps refusing a local claim. `state_mode` is not an authorization
   either: it only selects where the ledger lives, and both backends are verified by the consumer.
+- **Version `1.0.0rc2`.** The internal candidate is bumped in the three places the version test
+  pins (`pyproject.toml`, `upstream_sync.__version__`, `uv.lock`). The package classifier is
+  intentionally unchanged, and nothing was tagged or published.
+- **The operator documentation matches the acceptance.** The E2E entry point and runbook state the
+  final phase order (public phases first, local topology and the manual private phase last), the
+  expected counts per phase and the evidence legend; the upgrade notes cover remote export, the
+  local `execution_owner` requirement, the first remote-ledger apply and the killed writer's 900 s
+  lease; the workflow notes state the lease-race facts and the new `scan stopped:` message; the
+  runbook records the observed crash-window, dead-lease and history-rewrite procedures; the
+  consumer notes state the supported cloud-scanner + remote-state + local-executor topology and the
+  single-Dispatcher scope; and the engineering rules record the acceptance discipline.
+
+### Verified in this acceptance
+
+- **The real acceptance ran against two dedicated public GitHub test repositories**, never a
+  business repository: `Shawlaw/UpstreamSync-E2E-Upstream` (upstream test data) and
+  `Shawlaw/UpstreamSync-E2E-Target` (target, issues and remote `upstream-state` ledger). The
+  tooling `e2e/e2e.py collect` generated the evidence at `2026-12-11T04:49:40Z` from the session's
+  own phase artefacts: it lists 49 Actions runs and 22 issues. The tool certified 14 `REAL` rows,
+  3 `MOCK` rows and left exactly 3 `NOT TESTED` rows (`remote-ledger-ref`, `interrupt`,
+  `interrupt-recovery`). The operator's hand evidence adds 23 `REAL (hand)` rows and the release
+  review rows. The full matrix, with the two `REAL` kinds kept apart, is
+  [`docs/acceptance.md`](docs/acceptance.md).
+- **What those rows cover:** the pinned Actions install and contract verification; real issue
+  creation and remote-ledger writes; cross-runner persistence and duplicate suppression; the
+  writer-lease race in both directions; the hand-observed crash window and 900 s-lease recovery;
+  the `create-outcome-unknown` block and its audited resolution; history-rewrite detection, one
+  `history-reset` task, the block and the restore; the outside/inside/closed/forged negative
+  scenarios; the local topology and remote export; and the private-repository phase (read-only
+  projections, private remote-ledger claims, private→public refusal, private security stream
+  blocked with `advisory-api-inaccessible`, visibility restored).
+- **What remains not verified:** a real token lacking `Contents: read` on a private state
+  repository (`NOT TESTED`; the fail-closed `AuthError` is `MOCK` only), the tool-driven crash
+  window and its recovery (`NOT TESTED`; the hand-driven hit is the real evidence), macOS, signed
+  or attested artefacts, and the rate-limit/network fault rows (`MOCK`). The release checklist in
+  [`docs/acceptance.md`](docs/acceptance.md) names the operator action for each.
+
+### Known limitations
+
+- **Not released.** No tag, no GitHub release, no PyPI package and no signed artefacts; the SBOM is
+  a descriptive document, not an attestation. The final state is READY_FOR_RELEASE_REVIEW.
+- **No real run with a token lacking `Contents: read` on a private state repository.** The
+  fail-closed behaviour (`AuthError`, exit `5`) is covered by offline tests only.
+- **The tool-driven interruption did not hit the crash window.** Two kills landed before the issue
+  was created; `interrupt` and `interrupt-recovery` stay `NOT TESTED` for the tooling, while the
+  hand-driven kill, the dead-lease refusal and the later recovery are `REAL (hand)`.
+- **No CLI command to resolve a BLOCKED intent.** Resolution goes through the audited ledger API
+  (`resolve_block`) as documented in the runbook; a CLI wrapper is future work.
+- **Maintainer-source tasks are not exported.** Their identity needs a trusted key this milestone
+  does not have; they are reported as skipped instead of silently emitted.
+- **The revision bracket caveat.** A task pins the commit range it observed; a later rewrite is
+  detected as an anomaly and needs an explicit re-baseline, never a silent retroactive fix.
+- **The consumer scope is one authoritative local Dispatcher with its shared claim store.** There
+  is no cross-machine distributed lease; the store must move with the executor.
+- **A target shared by two state modes keeps one `issue-without-record` finding.** The local
+  topology's issue is unknown to the remote ledger; `reconcile` reports it and never repairs it.
+- **macOS is untested.** CI covers Linux and Windows (Python 3.12/3.13); the release job runs on
+  Ubuntu.
+- **PyPI classifiers still say "Development Status :: 3 - Alpha".** This candidate changed only
+  the version field; the classifier refresh belongs to the release decision.
 
 ## [1.0.0rc1] — not released
 
@@ -236,4 +320,5 @@ consumer surface, and the packaging/documentation needed to hand it to another r
   third-party terminal was exercised.
 
 [Unreleased]: https://github.com/Shawlaw/UpstreamSync/commits/main
+[1.0.0rc2]: https://github.com/Shawlaw/UpstreamSync/commits/HEAD
 [1.0.0rc1]: https://github.com/Shawlaw/UpstreamSync/commits/HEAD

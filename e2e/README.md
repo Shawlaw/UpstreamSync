@@ -103,12 +103,13 @@ to `out/e2e` (ignored by git); logs and evidence land there.
 | 5 | `python e2e/e2e.py dry-run --tool-sha <SHA>` | the plan is no longer empty: `planned>0, created=0` |
 | 6 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 2` | **real issue creation** plus the remote ledger CAS: the new commit range and the published release produce two tasks when both streams are tracked |
 | 7 | `python e2e/e2e.py apply --tool-sha <SHA> --expect-created 0` | duplicate suppression: the same range creates no second issue |
-| 8 | after `python e2e/e2e.py advance-upstream --commits 1`: `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | the manual interruption harness (`e2e-interrupt.yml`, outside the called workflow's watch group) and an ordinary apply are dispatched together: exactly one scan creates the task and the other is refused by the ledger writer lease with exit `6`, with no duplicate task id. `--callers` additionally records the separate serialisation observation |
+| 8 | after `python e2e/e2e.py advance-upstream --commits 1`: `python e2e/e2e.py concurrency --tool-sha <SHA> --expect-created 1` | the manual interruption harness (`e2e-interrupt.yml`, outside the called workflow's watch group) and an ordinary apply are dispatched together: exactly one scan creates the task and the other is refused by the ledger writer lease with exit `6`, with no duplicate task id. `--callers` first adds a unit of upstream work of its own (the lease race consumed the previous one), then records the separate two-caller serialisation observation |
 | 9 | `python e2e/e2e.py interrupt --tool-sha <SHA> --kill-after-ms 25000`, then after the observation `python e2e/e2e.py recover --tool-sha <SHA> --lease-wait-seconds 900` | a real `scan --apply` killed by `timeout -s KILL` (a `25000` timer lands after the issue is created but before the record on the current state); `interrupt` records the crash window (an intent without a record or a record without an issue). `recover` polls the ordinary recovery apply until the dead writer's 900 s lease expires: recovery exits `0` with `created=0`, no duplicate task id, and `reconcile` has a record for every task issue |
-| 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts. **Run this phase after every remote-ledger phase**: it leaves one issue the remote ledger does not know, so remote `reconcile` then reports exactly one expected `issue-without-record` finding |
+| 10 | `python e2e/e2e.py local-flow --state out/e2e/local/ledger.sqlite` | the local topology: validate (`0`), explicit-baseline dry run (`0`), `scan --apply` (`0`, one issue in the target, adopted on a re-run), `status` (`0`), `export` (`0`), `reconcile` (`0` or `6`, drift reported and never repaired) and the example consumer claim (`0`) with hand-off artefacts. **Run this phase after every remote-ledger phase and before the private phase**: it leaves one issue the remote ledger does not know, so remote `reconcile` then reports exactly one expected `issue-without-record` finding |
 | 11 | `python e2e/e2e.py remote-export` | `export` from the **remote** ledger (`0` with at least one recovered task), `reconcile` (`0` or `6` drift; any other code is a failure) and the example consumer claim (`0` with hand-off artefacts). `--config` is optional: the default is the path `prepare` recorded in `prepare.json`. A non-zero export is a failure, never a blocked row |
-| 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must show the observed product behaviour (dry run exit `0` with `planned=1` and `anomaly: force-push`; apply creates one `upstream.history-reset` issue and the stream blocks with exit `6`, cursor unchanged) and then be restored cleanly (`planned=0`, `anomaly: none`) |
+| 12 | `python e2e/e2e.py negative --rewrite-upstream` | the safe negative scenarios on the test repositories, each recorded and restored; the rewrite must show the observed product behaviour (dry run exit `0` with `planned=1` and `anomaly: force-push`; apply creates one `upstream.history-reset` issue and the stream blocks with exit `6`, cursor unchanged) and then be restored cleanly (`planned=0`, `anomaly: none`). `--config` is optional and, like every other subcommand, defaults under the session's `--out` |
 | 13 | `python e2e/e2e.py collect --out out/e2e` | writes the JSON and Markdown evidence under `out/e2e/`: runs, issue numbers/URLs, the `upstream-state` ref revision and one evidence class per acceptance row. Every run-backed row is derived from this session's phase artefact and re-verified through the API; an older run is never accepted |
+| P | **private phase (manual, last)** | flip both dedicated repositories to private by hand, run the read-only projections, the remote-ledger consumer claims, the private→public refusal and the private security stream check, then flip both back to public. This phase has no automation path: the tooling never changes repository visibility |
 
 Every phase re-checks the allowlist. `prepare` additionally refuses unless `gh api user` reports the
 owner of the two repositories, and refuses a non-empty repository that does not carry
@@ -120,6 +121,13 @@ SHA, `scan exit code: 0`, the expected `scan mode:` (the line is required), the 
 `state_mode: remote`; `apply` additionally fails unless `created` equals `--expect-created`. Phase
 artefacts are bound to the `prepare` session and record the dispatch instant and run id; `collect`
 re-reads each recorded run and its log from the API and rejects a run created before that dispatch.
+
+**Final evidence for `1.0.0rc2`.** The committed evidence under
+[`evidence/1.0.0rc2/`](evidence/1.0.0rc2/evidence.md) was generated at `2026-12-11T04:49:40Z` from
+the session's phase artefacts. It lists 49 Actions runs and 22 issues and certifies 14 `REAL` rows,
+3 `MOCK` rows and 3 `NOT TESTED` rows (`remote-ledger-ref`, `interrupt`, `interrupt-recovery`). The
+operator's hand evidence (23 `REAL (hand)` rows) and the "not real" table are merged, without
+collapsing the two `REAL` kinds, into [`docs/acceptance.md`](../docs/acceptance.md).
 
 **Expected created counts.** `advance-upstream --commits 1 --tag vX.Y.Z` followed by an apply expects
 **2** created tasks (one commit-range task plus one release task); `advance-upstream --commits 1`
@@ -206,6 +214,7 @@ of these classes, with a one-line justification:
 | class | meaning |
 |---|---|
 | `REAL` | executed against real GitHub in this acceptance (run URL / issue URL / CLI exit code) |
+| `REAL (hand)` | executed by the operator by hand against the same two dedicated test repositories; used only in the public acceptance matrix, never emitted by `collect` |
 | `MOCK` | covered by an automated test with in-memory fakes |
 | `BLOCKED` | cannot run until an operator action (named in the justification) |
 | `NOT TESTED` | neither, and the reason is named |
@@ -262,10 +271,16 @@ demonstrated it, from its own phase artefact.
 | `negative-*` | phase 12: each scenario was detected with its expected exit code and the state was restored |
 | `negative-rewrite` | phase 12: the observed force-push anomaly (`planned=1`), one history-reset issue created with the cursor unchanged, then the clean post-restore state |
 | `concurrency` | phase 8: the manual harness and an apply raced; one created, one refused with exit `6`, no duplicate task id |
-| `callers-serialised` | phase 8 with `--callers`: both callers succeeded, exactly one created (the called workflow's group serialised them) |
+| `callers-serialised` | phase 8 with `--callers`: the tooling first adds one ordinary commit so the observation has its own unit of work, then both callers succeed and exactly one creates (the called workflow's group serialised them) |
 | `interrupt` | phase 9: the kill landed in the crash window (intent without a record or record without an issue) |
 | `interrupt-recovery` | phase 9: a later apply exited `0` with `created=0`, no duplicate task id, a record per task issue |
 | `fault-injection` | the offline network/ledger fault-injection suites (`MOCK`) |
+
+The **private phase** has no generated row: it is a manual visibility flip after the public phases
+and before `collect`, so its evidence is the operator's `REAL (hand)` rows in
+[`docs/acceptance.md`](../docs/acceptance.md#acceptance-matrix). The committed evidence file in
+[`evidence/1.0.0rc2/`](evidence/1.0.0rc2/evidence.md) is byte-stable output of `collect`; do not
+hand-edit it.
 
 ## Known limits
 
@@ -288,16 +303,20 @@ demonstrated it, from its own phase artefact.
   expires.
 * **Two callers of the reusable workflow are serialised, not raced.** The called workflow's own group
   `upstream-sync-watch-<owner/repo>` serialises its callers, so they cannot provoke the ledger writer
-  lease: both succeed and exactly one creates. That is recorded as `callers-serialised` with
-  `--callers` and is explicitly not a lease test. The real lease race is the manual interruption
-  harness (outside that group) against an ordinary apply, which `concurrency` dispatches together.
-* **The local topology must run last on a shared target.** Its local SQLite ledger creates an
-  issue the remote ledger never recorded. Against the remote ledger that is exactly one
-  `issue-without-record` finding (severity `error`, "inspect the issue: the ledger that filed it is
-  missing, or it came from another state directory"), and it remains after the issue is closed. Run
-  phase 10 after the remote-ledger phases; if it ran earlier, that one finding is expected and
-  `collect` tolerates exactly it for later rows (the local-topology `reconcile` itself already
-  accepts `0` or `6`). Any other finding is never tolerated.
+  lease: both succeed and exactly one creates. The lease race in the same `concurrency --callers`
+  invocation consumes the pending upstream work, so the tooling adds one ordinary commit first; the
+  observation is recorded as `callers-serialised` and is explicitly not a lease test. The real lease
+  race is the manual interruption harness (outside that group) against an ordinary apply, which
+  `concurrency` dispatches together.
+* **The local topology must run last among the public phases, before the private phase.** Its local
+  SQLite ledger creates an issue the remote ledger never recorded. Against the remote ledger that is
+  exactly one `issue-without-record` finding (severity `error`, "inspect the issue: the ledger that
+  filed it is missing, or it came from another state directory"), and it remains after the issue is
+  closed. Run phase 10 after the remote-ledger phases; if it ran earlier, that one finding is
+  expected and `collect` tolerates exactly it for later rows (the local-topology `reconcile` itself
+  already accepts `0` or `6`). Any other finding is never tolerated. The manual private phase runs
+  after the local topology and before `collect`; it never changes this artefact, and it restores both
+  repositories to public.
 * **A failed automatic rewrite restore keeps its backup ref.** `negative --rewrite-upstream` first
   pushes the old head to `refs/heads/e2e-backup-before-rewrite` and restores from it with
   `--force-with-lease=main:<after>`; the ref is deleted only after `main` verifiably points at the old

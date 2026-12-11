@@ -180,8 +180,16 @@ existing marker, but not being interrupted is cheaper and safer).
 
 Correctness does not depend on the group. The group only avoids wasted work: the ledger's
 single-writer lease is the real guard, and a scan that finds the lease held fails fast with
-exit code 6 instead of writing twice. If two different callers ever scan the same repository
-concurrently, the second one reports the lease conflict rather than corrupting state.
+exit code 6 instead of writing twice. The real acceptance observed both facts:
+
+* two callers of the reusable workflow dispatched together are **serialised by the called
+  workflow's own group**: both succeeded and exactly one created the task (`created=1` and
+  `created=0`), with no duplicate;
+* two scanners that are *not* in that group - the manual interruption harness and an ordinary
+  apply - race for the ledger writer lease: exactly one creates the task and the other is refused
+  with exit `6`, with no duplicate task id;
+* an overlapping scanner that loses the lease never writes; the report explains the refusal and
+  the summary line below carries the reason.
 
 ## Scheduling and catch-up
 
@@ -241,10 +249,13 @@ directly; the summary step still runs (`if: always()`) and says the scan never s
 ## Reading a BLOCKED report
 
 Without `verbose` the log shows only the counts, e.g.
-`summary: upstreams=1, streams=1, planned=0, created=0, adopted=0, skipped=0, blocked=1, refused=0`
-and `scan exit code: 6 (...)`. To see why, re-run the same workflow with `verbose: true` (or
-run the CLI locally with the same configuration): the full report names each upstream and
-stream, with
+`summary: upstreams=1, streams=1, planned=0, created=0, adopted=0, skipped=0, blocked=1, refused=0`,
+`scan exit code: 6 (...)` and, for a non-ok report, one safe sentence:
+`scan stopped: ... the scan is BLOCKED: security (advisory-api-inaccessible); read blocked[].next_action`.
+That sentence is the report's top-level `message`: it names stream names and machine reasons only,
+never an upstream id, repository, ref or detail, because the quiet summary is a public log even when
+an upstream is private. To see why, re-run the same workflow with `verbose: true` (or run the CLI
+locally with the same configuration): the full report names each upstream and stream, with
 
 * `status: blocked` at upstream and stream level,
 * `blocked[]` entries with a short `reason` (`rebaseline-required`, `ref-missing`,
