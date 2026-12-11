@@ -180,8 +180,11 @@ task payload, in ledger order. `--format json` / `--json` writes an envelope:
 ```
 
 `ledger_state` uses the same vocabulary as `status` (`not-initialised` / `empty` / `ready`);
-only `ready` may be consumed as a complete task stream. In JSONL mode a ledger that was never
-initialised prints one stderr line and keeps the compatible exit code `0`:
+only `ready` may be consumed as a complete task stream. `ledger_available` is `false` exactly
+when `ledger_state` is `not-initialised` (the local file is absent or the remote document does
+not exist), matching `ledger.available` in `status --json`; it is `true` for `empty` and
+`ready`. In JSONL mode a ledger that was never initialised prints one stderr line and keeps the
+compatible exit code `0`:
 
 ```
 export: the ledger is not initialised — an empty stream here does NOT mean all tasks were processed
@@ -249,12 +252,13 @@ check and never echo an issue body.
 Two read-side limits are documented rather than hidden:
 
 * **An absent remote document exports as an empty success (exit `0`), but it is reported as
-  `ledger_state: "not-initialised"` and, in JSONL mode, with the stderr warning above.** On a
-  readable non-empty repository this is the documented "no state yet" case; it is not proof that
-  the remote ledger records no tasks. A missing document on a non-empty repository whose contents
-  root the token cannot read is exit `5`. A repository GitHub reports with `size == 0` is trusted
-  without the readability probe (documented in `src/upstream_sync/github/api.py`), so an empty
-  stream there is the documented no-state case rather than a readability guarantee.
+  `ledger_available: false` / `ledger_state: "not-initialised"` and, in JSONL mode, with the
+  stderr warning above.** On a readable non-empty repository this is the documented "no state yet"
+  case; it is not proof that the remote ledger records no tasks. A missing document on a non-empty
+  repository whose contents root the token cannot read is exit `5`. A repository GitHub reports
+  with `size == 0` is trusted without the readability probe (documented in
+  `src/upstream_sync/github/api.py`), so an empty stream there is the documented no-state case
+  rather than a readability guarantee.
 * **The state ref itself is trusted state; the integrity checks cover the record, not intent
   bookkeeping.** Every record's `evidence` map is re-hashed with the same canonical digest function
   the writer used on **every** remote read (open, read-only open, and the re-read a CAS retry

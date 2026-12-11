@@ -44,6 +44,25 @@ mutation (see the schema sections below). What changed for an operator:
   prints that one sentence (stream names and machine reasons only, no upstream repository name);
   the full report with `blocked[].next_action` is in `--json` or `verbose: true`.
 
+### The ledger state is machine-readable (`1.0.0`)
+
+`status --json` and `export --json` now state whether a durable ledger exists, and the two
+commands agree on the same fact:
+
+* for a remote ledger whose `upstream-state` document does not exist, `status --json` reports
+  `ledger.available: false` (it previously reported `true` with `revision: 0`) and
+  `ledger.state: "not-initialised"`; `export --json` reports the matching
+  `ledger_available: false` and `ledger_state: "not-initialised"`. An absent **local** file keeps
+  its long-standing `available: false`;
+* an existing document or file with no intents and no records is `empty` (cursors may exist),
+  and `ready` is the only state that may be consumed as a complete projection;
+* exit codes and streams are unchanged: a missing document still exits `0`, the JSONL stream is
+  still empty (plus one stderr warning that it does **not** mean all tasks were processed), and a
+  read failure is still exit `4`/`5`/`6` with the error envelope — a failure is never a state.
+
+A consumer that treated `available: true` + `revision: 0` as "nothing to do" must branch on
+`state`/`ledger_state` instead.
+
 
 ## Configuration schema (`1.0.0`, strict)
 

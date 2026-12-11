@@ -581,6 +581,7 @@ def test_u01_export_json_format_reports_empty_task_list(
     assert payload["task_count"] == 0
     assert payload["tasks"] == []
     assert payload["ledger_state"] == "not-initialised"
+    assert payload["ledger_available"] is False
 
 
 def test_u01_export_json_flag_reports_empty_task_list(
@@ -591,6 +592,7 @@ def test_u01_export_json_flag_reports_empty_task_list(
     payload = json.loads(capsys.readouterr().out)
     assert payload["tasks"] == []
     assert payload["ledger_state"] == "not-initialised"
+    assert payload["ledger_available"] is False
 
 
 def test_u01_export_rejects_unknown_format(tmp_path: Path) -> None:

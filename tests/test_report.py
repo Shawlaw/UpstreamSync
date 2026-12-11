@@ -980,5 +980,6 @@ def test_f03_export_reports_a_fresh_local_ledger_as_empty(tmp_path: Path) -> Non
     with LocalLedger(path, read_only=True) as reader:
         result = report.export_tasks(config, reader)
     assert result.tasks == ()
+    assert result.ledger_available is True
     assert result.ledger_state == report.LEDGER_EMPTY
     assert result.as_dict()["ledger_state"] == report.LEDGER_EMPTY

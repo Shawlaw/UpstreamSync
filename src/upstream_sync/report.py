@@ -30,8 +30,10 @@ create the very state it is describing (projections are read-only; see ``docs/de
     :func:`~upstream_sync.contracts.verify_task_identity`; a payload that fails either check
     is a :class:`~upstream_sync.errors.ContractError`, never a silent skip.  The envelope
     carries ``ledger_state`` with the same vocabulary as ``status`` (``not-initialised`` /
-    ``empty`` / ``ready``): an empty task list from a ledger that was never created is not
-    "everything was processed", and the JSONL mode says so on stderr.
+    ``empty`` / ``ready``) and ``ledger_available`` is ``false`` exactly when the state is
+    ``not-initialised`` (the two commands agree on that fact): an empty task list from a ledger
+    that was never created is not "everything was processed", and the JSONL mode says so on
+    stderr.
 
     The payload source depends on the backend and is *not* a difference in the output
     contract: a local ledger stores the payload, so it is read from the intent; the remote
@@ -637,7 +639,10 @@ def export_tasks(
         result = _export_remote(config, ledger, client)
     else:
         result = _export_local(config, ledger)
-    return replace(result, ledger_state=_export_ledger_state(ledger, result))
+    state = _export_ledger_state(ledger, result)
+    # ``ledger_available`` and ``ledger_state`` state the same fact, so they never disagree:
+    # an absent local file or a missing remote document is "not available" in both commands.
+    return replace(result, ledger_available=state != LEDGER_NOT_INITIALISED, ledger_state=state)
 
 
 def _export_ledger_state(ledger: Ledger, result: ExportResult) -> str:

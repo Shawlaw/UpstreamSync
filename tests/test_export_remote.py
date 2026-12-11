@@ -1263,13 +1263,14 @@ def test_f03_export_json_reports_not_initialised_and_empty(
     assert _export(monkeypatch, config, client, "--json") == 0
     not_initialised = json.loads(capsys.readouterr().out)
     assert not_initialised["ledger_state"] == "not-initialised"
-    assert not_initialised["ledger_available"] is True
+    assert not_initialised["ledger_available"] is False
     assert not_initialised["task_count"] == 0
 
     _initialise_empty_remote_ledger(client)
     assert _export(monkeypatch, config, client, "--json") == 0
     empty = json.loads(capsys.readouterr().out)
     assert empty["ledger_state"] == "empty"
+    assert empty["ledger_available"] is True
     assert empty["task_count"] == 0
     assert empty["skipped"] == []
 
