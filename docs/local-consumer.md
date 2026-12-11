@@ -27,7 +27,7 @@ Credentials, per command:
 | command | what it needs |
 |---|---|
 | `status`, `export` (`state_mode = "local"`) | nothing — they read the local SQLite ledger |
-| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`). The token needs `Contents: read`: if the state document is absent and the contents root is unreadable, the command exits `5` instead of reporting an empty ledger |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`). The token needs `Contents: read`: if the state document is absent and the contents root is unreadable, the command exits `5` instead of reporting an empty ledger (only a repository that GitHub reports as empty, `size == 0`, is trusted without that check) |
 | `reconcile` | **read** access to the target's issues (all states, paginated) |
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 
