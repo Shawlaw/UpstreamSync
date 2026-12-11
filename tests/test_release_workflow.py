@@ -650,7 +650,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         "action-without-version-comment",
-        "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v5",
+        "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0",
         "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
         "has no version comment",
     ),

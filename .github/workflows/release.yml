@@ -163,7 +163,7 @@ jobs:
       - name: Attest the provenance of every artefact file
         # OIDC + `attestations: write`, no secret: the attestation binds the bytes of the wheel,
         # the sdist, the SBOM and SHA256SUMS to this repository, this workflow and this commit.
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/*
 
@@ -175,7 +175,7 @@ jobs:
           echo "verify one artefact with: gh attestation verify <file> --repo Shawlaw/UpstreamSync"
 
       - name: Upload the attested artefacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-dist
           path: dist/
@@ -194,7 +194,7 @@ jobs:
       contents: write
     steps:
       - name: Download the attested artefacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-dist
           path: dist
