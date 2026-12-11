@@ -110,7 +110,7 @@ def test_core_documented_commands_run_offline(tmp_path: Path) -> None:
     """The offline subset of the documented flow really executes: no network, no token."""
     version = _cli(["--version"], cwd=REPO_ROOT)
     assert version.returncode == 0, version.stderr
-    assert "1.0.0rc1" in version.stdout
+    assert "1.0.0rc2" in version.stdout
 
     config = tmp_path / "upstream-sync.toml"
     init = _cli(["init", "--repo", "Owner/Target", "--path", str(config)], cwd=REPO_ROOT)

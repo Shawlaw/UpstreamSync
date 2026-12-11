@@ -490,7 +490,7 @@ def test_package_version_is_the_release_candidate_everywhere() -> None:
     import upstream_sync
 
     metadata = release.project_metadata(REPO_ROOT)
-    assert metadata["version"] == "1.0.0rc1"
+    assert metadata["version"] == "1.0.0rc2"
     assert upstream_sync.__version__ == metadata["version"]
     locked = release.lock_versions(REPO_ROOT)
     assert locked[release.normalise_name(metadata["name"])] == metadata["version"]

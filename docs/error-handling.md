@@ -81,7 +81,7 @@ The tool never turns "unknown" into "safe":
    operator=..., note=..., evidence=..., allow_retry=..., accept_content=...)` records who
    decided what and restores the state that is actually known (see
    [`runbook.md`](runbook.md#3-blocked-streams-and-what-to-do-about-them)). There is no CLI
-   subcommand for it in `1.0.0rc1`; a short Python invocation is documented in the runbook.
+   subcommand for it in `1.0.0rc2`; a short Python invocation is documented in the runbook.
 4. A `content-changed` block is resolved by `accept_content=True` (the edited event is
    acknowledged and the recorded digest is never overwritten). A legacy block written before the
    originating state was recorded cannot be resolved automatically — see

@@ -103,15 +103,18 @@ What to read, in order:
    from the free-form detail.
 
 `--json` emits the same data with stable keys (`status`, `anomaly`, `planned`, `created`,
-`adopted`, `blocked[]`, `next_action`, per-stream and totals under `summary`). CI logs should use
-`--json` and print counts only; issue bodies, upstream names and details are private data when
-the upstream is private.
+`adopted`, `blocked[]`, `next_action`, per-stream and totals under `summary`, plus `message`). For a
+non-ok scan, `message` is one safe sentence naming the blocked stream names and machine reasons and
+pointing at `blocked[].next_action`; it names no upstream id, repository, ref or detail and is what
+the reusable workflow's quiet summary prints. CI logs should use `--json` and print counts plus that
+message only; issue bodies, upstream names and details are private data when the upstream is
+private.
 
 ## 3. BLOCKED streams and what to do about them
 
 A `BLOCKED` event is a durable decision the tool refuses to make for you. The scan exits `6`,
 and `upstream-sync status` shows the task id, reason, local detail and a suggested action. There
-is no `resolve` subcommand in `1.0.0rc1`; resolution goes through the audited ledger API, which
+is no `resolve` subcommand in `1.0.0rc2`; resolution goes through the audited ledger API, which
 records the operator name, a note and (where relevant) the issue number. Run it with the same
 configuration the scan uses, after **stopping every writer** (a local ledger takes an OS lock, so
 a resolve invocation fails fast if a scan is running; a remote ledger CAS will reject a race).
@@ -140,6 +143,30 @@ PY
 For `state_mode = "remote"`, build the remote ledger with `upstream_sync.runtime.open_ledger`
 instead (it needs a token); the remote document keeps the reason and the operator name but not
 the human note.
+
+### `create-outcome-unknown`: the operator action observed in the acceptance
+
+This is the one procedure that needs a write to the ledger and cannot be done from the CLI:
+
+1. **Verify the evidence read-only first.** Run `status --json`, `reconcile --json` and search the
+   tracker for the task id in **all** states; do not write anything. The acceptance verified that
+   no issue (open or closed) carried the task id before it retried.
+2. **Resolve the block through the audited ledger API.** The reviewed operator workflow is
+   [`../e2e/target/e2e-resolve-block.yml.tmpl`](../e2e/target/e2e-resolve-block.yml.tmpl)
+   (rendered into the target repository by `e2e/e2e.py prepare` as
+   `.github/workflows/e2e-resolve-block.yml`). It asks the operator for the task id, the action
+   (`retry` or `evidence`), an optional issue number and an audit note; it validates the
+   `task-<64 hex>` shape, keeps `STATE_TOKEN` in the one resolve step, never prints the token,
+   and calls `Ledger.resolve_block(operator=..., note=..., evidence=..., allow_retry=...)` inside
+   Actions. The acceptance used this procedure in run `48711892940`
+   (`abandoned/create-outcome-unknown` → `pending`); that run's audit entry names the operator
+   `e2e-acceptance-lead`, which the template also uses. For a local ledger, the Python snippet above
+   performs the same audited call.
+3. **Run an ordinary apply.** After the resolution, `scan --apply` creates the task if it does
+   not exist, or adopts and records the issue if it does (the acceptance's apply run
+   `48711995371` created exactly one issue and the next dry run was clean).
+
+There is no CLI `resolve` command in `1.0.0rc2`; resolution is this documented operator action.
 
 Every reason below is resolved through `Ledger.resolve_block(task_id, operator=..., note=...,
 evidence=..., allow_retry=..., accept_content=...)`. For all **non-content** reasons the restored
@@ -231,6 +258,33 @@ Writes are serialised by the ledger itself, not by hope:
 `status` never takes a lease (a read-only projection must not make the writer fail), so it
 reports lease state as `not-observable`. A live scan reports its own lease result
 (`took_over`) in the scan report/summary.
+
+### Procedures observed in the real acceptance
+
+These are the operator procedures the real acceptance exercised, with the observed evidence:
+
+* **Crash between issue creation and the disposition record.** The killed apply leaves an intent
+  in `creating` with no issue number and the cursor unchanged. `reconcile` reports
+  `issue-without-record` with severity `warning` and says "run `scan --apply`; it recovers the lost
+  disposition record"; `export` excludes that unrecorded task (7 of 8 tasks in the observed run).
+  Do not create the issue again. The immediate recovery is refused by the dead writer's lease
+  (exit `6`); after the lease expires, `scan --apply` finds the issue by its task id, adopts it and
+  writes the record (`planned=1 created=0 adopted=1`, then the cursor advances). Observed in runs
+  `48692603465` (kill after 24.1 s), `48692805953` (immediate recovery refused) and `48697902378`
+  (recovery after the 900 s lease).
+* **A dead writer's lease.** A killed writer holds its 900 s lease; an immediate recovery apply
+  exits `6` in a short job (observed: 17 s). Nothing is lost: wait for the lease window, then run
+  the ordinary recovery apply. The hand evidence is in [`acceptance.md`](acceptance.md) rows
+  H13-H15. Do not clear the lease by editing the local database or the remote document.
+* **Controlled history rewrite → `history-reset` task → restore.** A force-push/amend is detected
+  on the next dry run (`anomaly: force-push`, one planned `history-reset` task, cursor unchanged).
+  An apply creates exactly one issue labelled `upstream.history-reset` and then ends with `scan
+  exit code: 6` while the cursor remains at the old head. Restore the upstream to the recorded
+  history (the acceptance used a backup ref and `--force-with-lease`), then a dry run is clean
+  again (`planned=0`, `anomaly: none`). Only after that operator decision do you re-baseline
+  explicitly with `--apply --baseline <upstream-id>=<sha>` or `--apply --pin-head`; never
+  re-baseline from a schedule. Observed in runs `48699367985` / `48699525802` (detection),
+  `48699697805` (one reset task, exit `6`) and `48700092219` (clean after restore).
 
 ## 6. Backing up and restoring the local ledger
 

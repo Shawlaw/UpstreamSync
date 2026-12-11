@@ -5,7 +5,14 @@ files. It shows the whole local loop for a *private* repository: schedule `scan 
 `export` the recorded tasks, verify and claim one, hand it to your executor, and stop.
 
 What is in scope here: the read-only projections (`status`, `export`, `reconcile`), a claim
-store with a lease, and the two artefacts an executor needs.
+store with a lease, and the two artefacts an executor needs. The supported topology for a remote
+ledger is **cloud scanner + remote `upstream-state` + local executor**: the scanner runs through
+the reusable workflow, the ledger is the target's `upstream-state` ref, and this local consumer
+exports and claims from that remote ledger. It is **one authoritative local Dispatcher with its
+shared claim store**; there is no cross-machine distributed lease, so the claim store moves with
+the executor instead of being copied. The private-repository phase of the real acceptance
+exercised exactly this topology (8 claimed tasks, 16 hand-off artefacts, a live task's second
+claim refused with exit `6`; see [`../../docs/acceptance.md`](../../docs/acceptance.md)).
 
 What is **out of scope** and belongs to your executor/operator: *implementing* the task —
 running a model, editing code, opening a pull request, CI, review, merge. `consumer.py` never
@@ -48,7 +55,7 @@ The commands need credentials as follows:
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 | `reconcile` | **read** access to the target's issues (it compares them with the ledger) |
 | `status`, `export` (local state) | none — they read the local ledger only |
-| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the state ref and, for `export`, its issues. The token needs `Contents: read`: an absent state document plus an unreadable contents root is exit `5`, never an empty ledger |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the state ref and, for `export`, its issues. The token needs `Contents: read`: an absent state document plus an unreadable contents root is exit `5`, not an empty ledger (only a repository GitHub reports as empty, `size == 0`, is trusted without that check) |
 | `consumer.py` | none for local state; **read** access to the target's `upstream-state` ref for remote state |
 
 A local consumer therefore needs no token for `export`/`status` in `state_mode = "local"`, but
@@ -305,7 +312,9 @@ task. Keep exactly one store per repository.
 `PROTOCOL.md` §Claim 与证据: cloud and local executors never consume one repository's queue at
 the same time, and a migration is an ordered, evidence-backed operation. `execution_owner` is
 the executor role; `scan_owner` is independent and does not have to change when the executor
-moves. The procedure:
+moves. The scope is one authoritative local Dispatcher with its shared claim store; moving that
+store is the migration, and two stores for one repository would each hold a valid claim for the
+same task. The procedure:
 
 1. **Stop the old executor.** Disable/delete its scheduler entry (Task Scheduler "Disable",
    `crontab -e`, or the Dispatcher's own pause switch) and stop its running worker. Wait for

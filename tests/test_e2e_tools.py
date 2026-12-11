@@ -415,6 +415,240 @@ def test_concurrency_and_interrupt_templates(e2e) -> None:
         assert secrets <= {"STATE_TOKEN", "GITHUB_TOKEN"}, secrets
 
 
+def _outside_env_strings(node):
+    """Every scalar string that is not under an ``env:`` or ``concurrency:`` key."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key in {"env", "concurrency"}:
+                continue
+            yield from _outside_env_strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _outside_env_strings(value)
+
+
+#: The complete, ordered, non-empty lines of the two multi-line ``run`` blocks of the rendered
+#: operator-action workflow.  Pinned by construction: an added, moved or re-spelled line - a
+#: token print in a spelling nobody listed, a shell trace, an environment dump - changes the
+#: sequence and fails the equality (relative indentation kept, blank lines dropped).
+OPERATOR_INSTALL_RUN = [
+    "set -euo pipefail",
+    'if [[ ! "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then',
+    '  echo "::error::tool_ref must be a full 40-character lowercase commit SHA"',
+    "  exit 1",
+    "fi",
+    'python -m pip install --disable-pip-version-check "git+https://github.com/Shawlaw/UpstreamSync@${TOOL_REF}"',
+]
+
+OPERATOR_RESOLVE_RUN = [
+    "set -euo pipefail",
+    'if [ -z "${UPSTREAM_SYNC_STATE_TOKEN:-}" ]; then',
+    '  echo "::error::no state token: the ledger cannot be written"',
+    "  exit 1",
+    "fi",
+    "python - <<'PY'",
+    "import os",
+    "import re",
+    "from upstream_sync import runtime",
+    "from upstream_sync.config import load_config",
+    'task_id = os.environ["TASK_ID"]',
+    'action = os.environ["ACTION"]',
+    'note = os.environ["NOTE"]',
+    'if not re.fullmatch(r"task-[0-9a-f]{64}", task_id):',
+    '    raise SystemExit("task_id must have the form task-<64 hex>")',
+    'if action not in {"retry", "evidence"} or not note.strip():',
+    '    raise SystemExit("action must be retry or evidence, and the note must not be empty")',
+    "evidence = None",
+    'if action == "evidence":',
+    '    value = (os.environ.get("ISSUE_NUMBER") or "").strip()',
+    "    if not value.isdigit():",
+    '        raise SystemExit("action=evidence needs a numeric issue_number")',
+    "    evidence = int(value)",
+    'config = load_config("upstream-sync.toml")',
+    "ledger = runtime.open_ledger(config)",
+    "try:",
+    "    before = ledger.get_intent(task_id)",
+    '    print("before:", None if before is None else {"state": before.state, "reason": before.reason})',
+    "    resolved = ledger.resolve_block(",
+    "        task_id,",
+    '        operator="e2e-acceptance-lead",',
+    "        note=note,",
+    "        evidence=evidence,",
+    '        allow_retry=(action == "retry"),',
+    "    )",
+    '    print("after :", {"state": resolved.state, "reason": resolved.reason})',
+    "finally:",
+    '    closer = getattr(ledger, "close", None)',
+    "    if callable(closer):",
+    "        closer()",
+    "PY",
+]
+
+
+def _run_lines(step: dict) -> list[str]:
+    """The lines of one step's ``run`` block in order, with their relative indentation.
+
+    Blank lines are dropped and trailing whitespace removed, but the indentation that remains
+    is kept relative to the least-indented line: inside the heredoc an indented ``raise`` is a
+    different program from an unindented one (an over-indented refusal becomes unreachable),
+    so the comparison must see it.
+    """
+    lines = [line.rstrip() for line in str(step.get("run") or "").splitlines() if line.strip()]
+    if not lines:
+        return []
+    least = min(len(line) - len(line.lstrip()) for line in lines)
+    return [line[least:] for line in lines]
+
+
+def test_resolve_block_template_is_read_only_and_never_prints_the_token(e2e) -> None:
+    """The operator-action workflow is reviewed code, not an untracked run.
+
+    Each assertion here is load-bearing: it rejects a mutation the confirmation review showed
+    the earlier test let through (dropped ``persist-credentials``, an unpinned action, widened or
+    extra permission, a token/expression outside ``env:``, a removed refusal, a colliding
+    concurrency group, a token print, a changed operator label, a changed ``resolve_block`` call).
+    """
+    rendered = e2e.render_target_files(VALID_SHA)
+    document = _yaml_workflow(rendered[".github/workflows/e2e-resolve-block.yml"])
+    assert document["name"] == "e2e-resolve-block"
+    # Exact mappings: an extra key (issues: write, id-token: write, ...) fails the equality.
+    assert document["permissions"] == {"contents": "read"}
+    (job,) = document["jobs"].values()
+    assert job["permissions"] == {"contents": "read"}
+
+    steps = job["steps"]
+    checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+    assert checkouts, "the workflow must check out the caller's repository"
+    for checkout in checkouts:
+        assert checkout["with"] == {"persist-credentials": False}, (
+            "the checkout takes exactly one option: never persist the job token"
+        )
+    expected_actions = {
+        "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+        "actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38",
+    }
+    assert {step["uses"] for step in steps if step.get("uses")} == expected_actions
+    for step in steps:
+        action = step.get("uses")
+        if action:
+            reference = action.rsplit("@", 1)[-1]
+            assert len(reference) == 40 and reference == reference.lower(), action
+
+    # The secret and every GitHub expression may appear only under env: (or the concurrency
+    # group). A value interpolated into a run: block or a with: input fails here, even if the
+    # same expression also appears in an env: mapping.
+    for text in _outside_env_strings(document):
+        assert "${{" not in text, f"expression outside env/concurrency: {text!r}"
+        assert "secrets." not in text, f"secret expression outside env: {text!r}"
+
+    token_steps = [step for step in steps if "UPSTREAM_SYNC_STATE_TOKEN" in (step.get("env") or {})]
+    assert len(token_steps) == 1, "the state token must reach exactly the resolve step"
+    assert token_steps[0] is steps[-1], "the token step must be the last (resolve) step"
+    assert "STATE_TOKEN" not in json.dumps(steps[:-1])
+    resolve = token_steps[0]
+    assert resolve["name"] == "Resolve the block (audited ledger API)"
+    assert resolve["env"]["UPSTREAM_SYNC_STATE_TOKEN"] == "${{ secrets.STATE_TOKEN }}"
+    run = resolve["run"]
+
+    # The token is referenced exactly once, in the fail-closed presence test, never echoed.
+    assert run.count("UPSTREAM_SYNC_STATE_TOKEN") == 1
+    token_line = next(line for line in run.splitlines() if "UPSTREAM_SYNC_STATE_TOKEN" in line)
+    assert "-z" in token_line and "echo" not in token_line and "print" not in token_line
+    for line in run.splitlines():
+        if "print(" in line or "echo " in line:
+            assert "STATE_TOKEN" not in line
+
+    # Every refusal and the audited call are pinned as whole stripped lines, so commenting a
+    # line out (which leaves the text as a substring) still fails.
+    run_lines = {line.strip() for line in run.splitlines()}
+    assert 'if not re.fullmatch(r"task-[0-9a-f]{64}", task_id):' in run_lines
+    assert 'raise SystemExit("task_id must have the form task-<64 hex>")' in run_lines
+    assert 'raise SystemExit("action must be retry or evidence, and the note must not be empty")' in run_lines
+    assert 'raise SystemExit("action=evidence needs a numeric issue_number")' in run_lines
+    assert "value.isdigit()" in run
+    assert "ledger.resolve_block(" in run
+    assert 'operator="e2e-acceptance-lead",' in run_lines
+    assert "note=note," in run_lines
+    assert "evidence=evidence," in run_lines
+    assert 'allow_retry=(action == "retry"),' in run_lines
+
+    # Whole lines, not only the message half: deleting just the condition half of a refusal
+    # (`` or not note.strip()``) or just the ``exit 1`` of the fail-closed token branch must
+    # fail here as well (the third confirmation review showed those minimal forms survived).
+    assert 'if action not in {"retry", "evidence"} or not note.strip():' in run_lines
+    assert 'if [ -z "${UPSTREAM_SYNC_STATE_TOKEN:-}" ]; then' in run_lines
+    assert 'echo "::error::no state token: the ledger cannot be written"' in run_lines
+    assert "exit 1" in run_lines
+    # The job token reaches the resolve step only as an env value.
+    assert resolve["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    install_step = next(step for step in steps if step.get("name", "").startswith("Install the tool"))
+    # By construction: every `run` block equals its pinned, ordered line sequence.  The three
+    # confirmation reviews kept finding one more spelling of "print the environment" (set -o
+    # xtrace, env|sort, a bare set/export, print(sorted(os.environ.items())), ...); an exact
+    # sequence fails all of them, and any other added, moved or re-spelled line.
+    assert _run_lines(install_step) == OPERATOR_INSTALL_RUN
+    # The env mappings are pinned whole as well: the install step carries only the tool ref,
+    # and the resolve step exactly the two tokens and the four inputs.
+    assert install_step["env"] == {"TOOL_REF": "${{ inputs.tool_ref }}"}
+    assert resolve["env"] == {
+        "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "UPSTREAM_SYNC_STATE_TOKEN": "${{ secrets.STATE_TOKEN }}",
+        "TASK_ID": "${{ inputs.task_id }}",
+        "ACTION": "${{ inputs.action }}",
+        "ISSUE_NUMBER": "${{ inputs.issue_number }}",
+        "NOTE": "${{ inputs.note }}",
+    }
+    assert _run_lines(resolve) == OPERATOR_RESOLVE_RUN
+    other_runs = [step for step in steps if step.get("run") and step is not install_step]
+    assert [step["name"] for step in other_runs] == [
+        "Verify the embedded contract",
+        "Resolve the block (audited ledger API)",
+    ]
+    verify = other_runs[0]
+    assert other_runs[1] is resolve
+    assert _run_lines(verify) == ["upstream-sync contract verify"]
+
+    # The four target workflows and the called workflow must all use distinct groups.
+    other_groups = {
+        _yaml_workflow(rendered[".github/workflows/e2e-scan.yml"])["concurrency"]["group"],
+        _yaml_workflow(rendered[".github/workflows/e2e-scan-b.yml"])["concurrency"]["group"],
+        _yaml_workflow(rendered[".github/workflows/e2e-interrupt.yml"])["concurrency"]["group"],
+    }
+    watch = _yaml_workflow((REPO_ROOT / ".github" / "workflows" / "watch.yml").read_text(encoding="utf-8"))
+    watch_group = watch["concurrency"]["group"]
+    group = document["concurrency"]["group"]
+    assert group == "upstream-sync-e2e-resolve-${{ github.repository }}"
+    assert len(other_groups) == 3
+    assert group not in other_groups
+    assert group != watch_group
+    assert watch_group not in other_groups
+
+    # Nothing may widen the blast radius around the pinned steps: no job-level env (a token
+    # there would reach every step), no conditional or error-tolerant step, a manual trigger
+    # only, and the reviewed step order.
+    job = document["jobs"]["resolve"]
+    assert "env" not in job
+    assert job["runs-on"] == "ubuntu-latest"
+    assert set(job) == {"name", "permissions", "runs-on", "steps"}
+    assert [step["name"] for step in steps] == [
+        "Check out the caller's repository",
+        "Set up Python",
+        "Install the tool at the pinned commit",
+        "Verify the embedded contract",
+        "Resolve the block (audited ledger API)",
+    ]
+    for step in steps:
+        assert "if" not in step and "continue-on-error" not in step, step.get("name")
+        assert set(step) <= {"name", "uses", "with", "run", "shell", "env"}, sorted(step)
+    setup = next(step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
+    assert setup["with"] == {"python-version": "3.12"}
+    assert list(document["on"]) == ["workflow_dispatch"]
+    assert document["concurrency"]["cancel-in-progress"] is False
+    assert f"git+https://github.com/{e2e.TOOL_REPOSITORY}@" in install_step["run"]
+
+
 def _concurrency_handler(e2e, *, callers: bool, harness_code: int | None = None, apply_code: int = 0):
     """Fake GitHub for the harness/apply race (and optionally the two-caller probe)."""
     if harness_code is None:
@@ -2835,6 +3069,51 @@ def test_classifier_recovery_requires_exit_zero_created_zero_and_clean_ledger(e2
     assert _classes(e2e, created)[0] == e2e.NOT_TESTED
 
 
+def test_classifier_apply_repeat_reports_the_observed_summary(e2e) -> None:
+    """The justification and the details carry the counts the run reported, never a constant.
+
+    Run 48697902378 is the 900 s-lease recovery: it planned and adopted the issue created before
+    the crash and created nothing. That is a valid apply-after-a-creating-apply row, so the
+    classifier must say ``planned=1 ... adopted=1`` rather than the old fixed ``planned=0``.
+    """
+    adopted = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="apply",
+        exit_code=0,
+        planned=1,
+        created=0,
+        adopted=1,
+        run_conclusion="success",
+        state_mode="remote",
+        run_url="https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378",
+    )
+    evidence = e2e.classify(adopted)
+    assert evidence.klass == e2e.REAL
+    assert "planned=1, created=0, adopted=1" in evidence.justification
+    assert "adopted, not duplicated" in evidence.justification
+    assert evidence.details == {"summary": {"planned": 1, "created": 0, "adopted": 1}}
+
+    plain = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="apply",
+        exit_code=0,
+        planned=0,
+        created=0,
+        adopted=0,
+        run_conclusion="success",
+        state_mode="remote",
+    )
+    evidence = e2e.classify(plain)
+    assert evidence.klass == e2e.REAL
+    assert "planned=0, created=0, adopted=0" in evidence.justification
+    assert "duplicate suppression held" in evidence.justification
+    assert evidence.details == {"summary": {"planned": 0, "created": 0, "adopted": 0}}
+
+
 def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
     duplicated = e2e.Observation(
         row="apply-repeat",
@@ -2842,7 +3121,9 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         executed=True,
         scan_mode="apply",
         exit_code=0,
+        planned=1,
         created=1,
+        adopted=0,
         run_conclusion="success",
     )
     assert _classes(e2e, duplicated)[0] == e2e.NOT_TESTED
@@ -2852,7 +3133,9 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         executed=True,
         scan_mode="apply",
         exit_code=0,
+        planned=0,
         created=0,
+        adopted=0,
         run_conclusion="success",
         state_mode="remote",
     )
@@ -2863,13 +3146,34 @@ def test_classifier_apply_repeat_requires_zero_created(e2e) -> None:
         executed=True,
         scan_mode="dry-run",
         exit_code=0,
+        planned=0,
         created=0,
+        adopted=0,
         run_conclusion="success",
         state_mode="remote",
     )
     klass, justification = _classes(e2e, dry_run)
     assert klass == e2e.NOT_TESTED
     assert "dry run" in justification
+
+
+def test_classifier_apply_repeat_rejects_a_missing_summary(e2e) -> None:
+    """No parseable planned/adopted summary means the no-duplicate claim is unproven."""
+    observation = e2e.Observation(
+        row="apply-repeat",
+        row_type="apply_repeat",
+        executed=True,
+        scan_mode="apply",
+        exit_code=0,
+        planned=None,
+        created=0,
+        adopted=None,
+        run_conclusion="success",
+        state_mode="remote",
+    )
+    klass, justification = _classes(e2e, observation)
+    assert klass == e2e.NOT_TESTED
+    assert "no parseable planned/adopted summary" in justification
 
 
 def test_classifier_ledger_ref_is_real_only_when_the_ref_was_read(e2e) -> None:

@@ -1,0 +1,898 @@
+{
+  "acceptance": [
+    {
+      "class": "MOCK",
+      "description": "Every mutating command refuses any repository outside the two dedicated test repositories.",
+      "details": {},
+      "justification": "covered by offline tests with in-memory fakes: tests/test_e2e_tools.py::test_every_mutating_function_refuses_a_foreign_repository, tests/test_e2e_tools.py::test_allowlist_refuses_look_alikes",
+      "row": "guard-allowlist"
+    },
+    {
+      "class": "REAL",
+      "description": "The target files are rendered from e2e/target/*.tmpl with the pinned tool SHA and pushed.",
+      "details": {},
+      "justification": "target head d997fe2573180160f1ea88645026253b1c148251 carries the files rendered for tool 28971db34a2ed86bf58eab5ad6b0a35b4c21cec7 (changed=True)",
+      "row": "target-templates"
+    },
+    {
+      "class": "MOCK",
+      "description": "prepare reuses the dedicated repositories and refuses a foreign or unmarked non-empty one.",
+      "details": {},
+      "justification": "covered by offline tests with in-memory fakes: tests/test_e2e_tools.py::test_ensure_repository_refuses_unmarked_non_empty, tests/test_e2e_tools.py::test_ensure_repository_refuses_a_different_owner",
+      "row": "prepare-idempotent"
+    },
+    {
+      "class": "REAL",
+      "description": "The target repository lists the dedicated STATE_TOKEN secret (names only).",
+      "details": {},
+      "justification": "gh secret list exited 0 and named STATE_TOKEN (names only; the value is never read)",
+      "row": "secret-state-token"
+    },
+    {
+      "class": "REAL",
+      "description": "A real Actions dry run succeeds with contract OK and the pinned install line.",
+      "details": {
+        "summary": {
+          "created": 0,
+          "planned": 0
+        }
+      },
+      "justification": "a real Actions dry run succeeded with contract OK and the pinned install; it proves the read-only path only (it created no issue) (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48712235218)",
+      "row": "dry-run"
+    },
+    {
+      "class": "REAL",
+      "description": "A real Actions apply creates the expected issue and advances the remote ledger.",
+      "details": {
+        "summary": {
+          "created": 1,
+          "planned": 1
+        }
+      },
+      "justification": "a real Actions apply succeeded and created 1 issue(s) (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711995371)",
+      "row": "apply-create"
+    },
+    {
+      "class": "REAL",
+      "description": "An apply after a previous one that created 0 issues creates no duplicate (a repeat or an adoption).",
+      "details": {
+        "summary": {
+          "adopted": 1,
+          "created": 0,
+          "planned": 1
+        }
+      },
+      "justification": "a real apply run after a previous one created no issue (planned=1, created=0, adopted=1): the previously created issue was adopted, not duplicated (run https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378)",
+      "row": "apply-repeat"
+    },
+    {
+      "class": "NOT TESTED",
+      "description": "The remote upstream-state ref exists at the revision the apply advanced.",
+      "details": {},
+      "justification": "the upstream-state ref now differs from what the recorded apply observed (recorded 'f787b83261dc55250d617a4c0984afc1664446ee', current '0f8bf16381c17d9cf321a4fafa24cf025bd6ae56')",
+      "row": "remote-ledger-ref"
+    },
+    {
+      "class": "REAL",
+      "description": "The local topology: validate, dry run, apply, status, export, reconcile and the example claim.",
+      "details": {
+        "steps": {
+          "apply": 0,
+          "consumer": 0,
+          "dry-run": 0,
+          "export": 0,
+          "reconcile": 6,
+          "status": 0,
+          "validate": 0
+        }
+      },
+      "justification": "the local topology ran: apply=0, consumer=0, dry-run=0, export=0, reconcile=6, status=0, validate=0 (reconcile reported drift against the cloud ledger's issues with exit 6, without repairing it)",
+      "row": "local-flow"
+    },
+    {
+      "class": "REAL",
+      "description": "export, reconcile and the example claim against the remote ledger with a read-only token.",
+      "details": {
+        "steps": {
+          "consumer": 0,
+          "export": 0,
+          "reconcile": 0
+        },
+        "tasks": 2
+      },
+      "justification": "the remote export recovered 2 task(s) from the target issue envelopes and the example consumer wrote 2 hand-off artefact(s)",
+      "row": "remote-export"
+    },
+    {
+      "class": "REAL",
+      "description": "Prose outside the envelope is inert; the state is restored afterwards.",
+      "details": {
+        "expected_after_mutation": 0,
+        "steps": {
+          "reconcile": 0,
+          "reconcile-restored": 6
+        }
+      },
+      "justification": "the negative scenario was detected with the expected exit code and the state was restored; the remaining reconcile finding is exactly the expected issue-without-record left by the local-topology phase on the shared target",
+      "row": "negative-outside"
+    },
+    {
+      "class": "REAL",
+      "description": "An edit inside the envelope is detected and restored.",
+      "details": {
+        "expected_after_mutation": 6,
+        "steps": {
+          "reconcile": 6,
+          "reconcile-restored": 6
+        }
+      },
+      "justification": "the negative scenario was detected with the expected exit code and the state was restored; the remaining reconcile finding is exactly the expected issue-without-record left by the local-topology phase on the shared target",
+      "row": "negative-inside"
+    },
+    {
+      "class": "REAL",
+      "description": "A closed task issue is still compared and reported.",
+      "details": {
+        "expected_after_mutation": 0,
+        "steps": {
+          "reconcile": 0,
+          "reconcile-restored": 6
+        }
+      },
+      "justification": "the negative scenario was detected with the expected exit code and the state was restored; the remaining reconcile finding is exactly the expected issue-without-record left by the local-topology phase on the shared target",
+      "row": "negative-closed"
+    },
+    {
+      "class": "REAL",
+      "description": "A forged envelope is detected and the artifact removed.",
+      "details": {
+        "expected_after_mutation": 6,
+        "steps": {
+          "reconcile": 6,
+          "reconcile-restored": 6
+        }
+      },
+      "justification": "the negative scenario was detected with the expected exit code and the state was restored; the remaining reconcile finding is exactly the expected issue-without-record left by the local-topology phase on the shared target",
+      "row": "negative-forged"
+    },
+    {
+      "class": "REAL",
+      "description": "The upstream history rewrite is detected and restored.",
+      "details": {
+        "detection": "force-push planned=1 cursor=17c3ea251e509c40be7c248aab220727018fe788 blocked=[]",
+        "history_reset_created": 1,
+        "steps": {
+          "apply": 6,
+          "dry-run": 0,
+          "restore": 0
+        }
+      },
+      "justification": "the rewritten upstream produced the observed behaviour: a dry run exited 0 with planned=1 and anomaly=force-push (force-push planned=1 cursor=17c3ea251e509c40be7c248aab220727018fe788 blocked=[]), an apply created one issue labelled upstream.history-reset and then the stream blocked (exit 6) with the cursor unchanged, and after the restore the dry run was clean (planned=0, anomaly=none)",
+      "row": "negative-rewrite"
+    },
+    {
+      "class": "REAL",
+      "description": "The manual interruption harness and an ordinary apply race for the ledger writer lease: exactly one scan creates and the other refuses with exit 6; no duplicate task id.",
+      "details": {
+        "steps": {
+          "apply": 6,
+          "interrupt": 0
+        },
+        "winner": "interrupt"
+      },
+      "justification": "the manual interruption harness and an ordinary apply were dispatched together and contended for the ledger writer lease: interrupt created 1 task(s), apply refused with exit 6, and no duplicate task id exists",
+      "row": "concurrency"
+    },
+    {
+      "class": "REAL",
+      "description": "Two callers of the called workflow are serialised by its own group: both succeed and exactly one creates; this is not a lease test.",
+      "details": {
+        "created": {
+          "first": 1,
+          "second": 0
+        },
+        "steps": {
+          "first": 0,
+          "second": 0
+        }
+      },
+      "justification": "two callers of the called workflow are serialised by its own upstream-sync-watch-<owner/repo> group: both succeeded and exactly one created 1 task(s) ({'first': 1, 'second': 0}); this is not a lease test",
+      "row": "callers-serialised"
+    },
+    {
+      "class": "NOT TESTED",
+      "description": "The kill lands in the crash window: the ledger shows an intent without a record or a record without an issue after the interrupted scan.",
+      "details": {},
+      "justification": "the kill did not land in the crash window: the ledger shows no intent without a record and no record without an issue",
+      "row": "interrupt"
+    },
+    {
+      "class": "NOT TESTED",
+      "description": "A later apply recovers the interrupted scan: exit 0 with created=0, a record for every task issue and no duplicate task id.",
+      "details": {},
+      "justification": "not observed in this acceptance run",
+      "row": "interrupt-recovery"
+    },
+    {
+      "class": "MOCK",
+      "description": "Network and ledger failure handling is covered by the offline test suite.",
+      "details": {},
+      "justification": "covered by offline tests with in-memory fakes: tests/test_ledger_recovery.py, tests/test_github_transport.py",
+      "row": "fault-injection"
+    }
+  ],
+  "authenticated_login": "Shawlaw",
+  "evidence_classes": [
+    "REAL",
+    "MOCK",
+    "BLOCKED",
+    "NOT TESTED"
+  ],
+  "generated_at": "2026-12-11T06:04:12Z",
+  "issues": [
+    {
+      "created_at": "2026-12-11T04:48:04Z",
+      "number": 22,
+      "state": "OPEN",
+      "task_id": "task-4249b386da5a11220df18152f1644a3c7aeaebe7d6b60dac5d0a24cd0dc96b05",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits c27e24a8a725..e1465cfd6008",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/22"
+    },
+    {
+      "created_at": "2026-12-11T04:46:10Z",
+      "number": 21,
+      "state": "OPEN",
+      "task_id": "task-e6f5fb5056819fd15ac2c609b28c8d3fda979c0a0eeb92e6116e3fac6a9b1ff6",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 20f5be0c88da..c27e24a8a725",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/21"
+    },
+    {
+      "created_at": "2026-12-11T04:31:57Z",
+      "number": 20,
+      "state": "OPEN",
+      "task_id": "task-099d60f1cb6ff2841d657d547d40c5dbc812a80d880cc7c90ba33246ab200a4f",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 17c3ea251e50..20f5be0c88da",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/20"
+    },
+    {
+      "created_at": "2026-12-11T04:29:19Z",
+      "number": 19,
+      "state": "CLOSED",
+      "task_id": "task-23d9e6ef72dc3b2d38b626eccd637e12c496adc851b8841b5f2f25356a899695",
+      "task_issue": true,
+      "title": "Re-baseline Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main after an upstream history rewrite",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/19"
+    },
+    {
+      "created_at": "2026-12-11T04:26:53Z",
+      "number": 18,
+      "state": "CLOSED",
+      "task_id": null,
+      "task_issue": false,
+      "title": "E2E forged envelope (test artifact; removed after the scenario)",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/18"
+    },
+    {
+      "created_at": "2026-12-11T04:22:53Z",
+      "number": 17,
+      "state": "CLOSED",
+      "task_id": null,
+      "task_issue": false,
+      "title": "E2E forged envelope (test artifact; removed after the scenario)",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/17"
+    },
+    {
+      "created_at": "2026-12-11T04:17:31Z",
+      "number": 16,
+      "state": "OPEN",
+      "task_id": "task-5b282583ea2a6962b47f63593046e14e8a68219956be92a3cfee8b68150ae930",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits bbc52c64b256..17c3ea251e50",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/16"
+    },
+    {
+      "created_at": "2026-12-11T03:55:11Z",
+      "number": 15,
+      "state": "CLOSED",
+      "task_id": null,
+      "task_issue": false,
+      "title": "E2E forged envelope (test artifact; removed after the scenario)",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/15"
+    },
+    {
+      "created_at": "2026-12-11T03:07:49Z",
+      "number": 14,
+      "state": "OPEN",
+      "task_id": "task-6df0cf815e58b6a6e57026b72a79daf2bb82b1ca8bce9bc5891b8b077b7fd88d",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 61a0b1578e52..bbc52c64b256",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/14"
+    },
+    {
+      "created_at": "2026-12-11T02:39:18Z",
+      "number": 13,
+      "state": "CLOSED",
+      "task_id": "task-10532df457c5eb18a2d9d5febdd4e13bc0fa4584d390c976da607cc104bc996f",
+      "task_issue": true,
+      "title": "Re-baseline Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main after an upstream history rewrite",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/13"
+    },
+    {
+      "created_at": "2026-12-11T02:30:56Z",
+      "number": 12,
+      "state": "CLOSED",
+      "task_id": null,
+      "task_issue": false,
+      "title": "E2E forged envelope (test artifact; removed after the scenario)",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/12"
+    },
+    {
+      "created_at": "2026-12-11T01:51:26Z",
+      "number": 11,
+      "state": "OPEN",
+      "task_id": "task-e796389744608a6db65e53fc4575ad9a72eb21c6621d8dc92427ca6f54725ba6",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 1fb0393d3250..61a0b1578e52",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/11"
+    },
+    {
+      "created_at": "2026-12-11T01:45:09Z",
+      "number": 10,
+      "state": "OPEN",
+      "task_id": "task-a7715a5c9bae8d02571001971125f206f7a86c28ed34cd62a9ce2b01bbeba246",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 305cd6882417..61a0b1578e52",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/10"
+    },
+    {
+      "created_at": "2026-12-11T01:40:39Z",
+      "number": 9,
+      "state": "OPEN",
+      "task_id": "task-1d08695321fb7d16e1b8efabdac2b03b3c2b47ec94497a7e77740373c4f5e612",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 7e264886f218..305cd6882417",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/9"
+    },
+    {
+      "created_at": "2026-12-11T01:37:58Z",
+      "number": 8,
+      "state": "OPEN",
+      "task_id": "task-3e81f9eb8e9eb4bf2e30ce898cf7f7d57bb5e5427fd443ed53e72fe0400620fc",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits b63c20b80d55..7e264886f218",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/8"
+    },
+    {
+      "created_at": "2026-12-11T01:26:28Z",
+      "number": 7,
+      "state": "OPEN",
+      "task_id": "task-3cb888b57e6ef42d2ca0ccda7c0d97361f80169180c00495930b198472c5d711",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits ca349fc219fd..b63c20b80d55",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/7"
+    },
+    {
+      "created_at": "2026-12-11T01:24:15Z",
+      "number": 6,
+      "state": "OPEN",
+      "task_id": "task-acb07a487caf5e122f5ce33ff254596ffe1388735f28cf9213a26f5ef96c9043",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits c9af5cec4f74..ca349fc219fd",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/6"
+    },
+    {
+      "created_at": "2026-12-11T01:21:35Z",
+      "number": 5,
+      "state": "OPEN",
+      "task_id": "task-8a86bb05312f5f02636f29a476375a0b8d43bbf2725f90f157964c0cb2ae33a5",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 65065f1eb4f7..c9af5cec4f74",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/5"
+    },
+    {
+      "created_at": "2026-12-11T01:19:30Z",
+      "number": 4,
+      "state": "CLOSED",
+      "task_id": null,
+      "task_issue": false,
+      "title": "E2E forged envelope (exact copy of #2; removed after the scenario)",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/4"
+    },
+    {
+      "created_at": "2026-12-11T01:18:29Z",
+      "number": 3,
+      "state": "CLOSED",
+      "task_id": null,
+      "task_issue": false,
+      "title": "E2E forged envelope (test artifact; removed after the scenario)",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/3"
+    },
+    {
+      "created_at": "2026-12-11T01:15:19Z",
+      "number": 2,
+      "state": "OPEN",
+      "task_id": "task-d96a7de46041fc6b1cf5eafb1d2e12faef9cc691dbb090978f6e3b843389bed4",
+      "task_issue": true,
+      "title": "Port upstream release 477536501 from Shawlaw/UpstreamSync-E2E-Upstream",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/2"
+    },
+    {
+      "created_at": "2026-12-11T01:12:56Z",
+      "number": 1,
+      "state": "OPEN",
+      "task_id": "task-46dc592576c5c4c811f975f6fb240b3c2eee6c0ab2c1e062beb3277ba0768174",
+      "task_issue": true,
+      "title": "Port upstream Shawlaw/UpstreamSync-E2E-Upstream refs/heads/main commits 74de58ee02de..65065f1eb4f7",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/issues/1"
+    }
+  ],
+  "phase_errors": {
+    "apply": [],
+    "dry-run": []
+  },
+  "remote_state": {
+    "exists": true,
+    "object": {
+      "sha": "0f8bf16381c17d9cf321a4fafa24cf025bd6ae56",
+      "type": "commit",
+      "url": "https://api.github.com/repos/Shawlaw/UpstreamSync-E2E-Target/git/commits/0f8bf16381c17d9cf321a4fafa24cf025bd6ae56"
+    },
+    "ref": "refs/heads/upstream-state"
+  },
+  "repositories": {
+    "target": "Shawlaw/UpstreamSync-E2E-Target",
+    "tool": "Shawlaw/UpstreamSync",
+    "upstream": "Shawlaw/UpstreamSync-E2E-Upstream"
+  },
+  "runs": [
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:47:23Z",
+      "databaseId": 48715846981,
+      "displayTitle": "e2e-scan-b",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48715846981"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:47:20Z",
+      "databaseId": 48715840647,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48715840647"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:45:35Z",
+      "databaseId": 48715627566,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48715627566"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:45:31Z",
+      "databaseId": 48715618837,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48715618837"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:32:45Z",
+      "databaseId": 48714035545,
+      "displayTitle": "e2e-scan-b",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48714035545"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:32:41Z",
+      "databaseId": 48714028734,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48714028734"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:31:15Z",
+      "databaseId": 48713844544,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48713844544"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:31:11Z",
+      "databaseId": 48713836181,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48713836181"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:28:28Z",
+      "databaseId": 48713485514,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48713485514"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:18:29Z",
+      "databaseId": 48712235218,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48712235218"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:16:33Z",
+      "databaseId": 48711995371,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711995371"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:15:43Z",
+      "databaseId": 48711892940,
+      "displayTitle": "e2e-resolve-block",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711892940"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:13:13Z",
+      "databaseId": 48711574720,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711574720"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:09:37Z",
+      "databaseId": 48711119327,
+      "displayTitle": "e2e-scan-b",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711119327"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:09:33Z",
+      "databaseId": 48711110833,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48711110833"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T04:08:35Z",
+      "databaseId": 48710997043,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48710997043"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:08:30Z",
+      "databaseId": 48710988139,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48710988139"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T04:06:15Z",
+      "databaseId": 48710711676,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48710711676"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T03:48:55Z",
+      "databaseId": 48708589704,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48708589704"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T03:08:51Z",
+      "databaseId": 48703597392,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48703597392"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T03:07:15Z",
+      "databaseId": 48703401029,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48703401029"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T03:07:11Z",
+      "databaseId": 48703393400,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48703393400"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T02:41:24Z",
+      "databaseId": 48700092219,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48700092219"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T02:38:23Z",
+      "databaseId": 48699697805,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48699697805"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T02:37:03Z",
+      "databaseId": 48699525802,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48699525802"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T02:35:50Z",
+      "databaseId": 48699367985,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48699367985"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T02:24:43Z",
+      "databaseId": 48697902378,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48697902378"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T01:46:03Z",
+      "databaseId": 48692805953,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48692805953"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:44:34Z",
+      "databaseId": 48692603465,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48692603465"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:40:03Z",
+      "databaseId": 48691994286,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48691994286"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-11T01:40:01Z",
+      "databaseId": 48691989113,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48691989113"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:37:19Z",
+      "databaseId": 48691631543,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48691631543"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:37:16Z",
+      "databaseId": 48691626005,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48691626005"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:25:43Z",
+      "databaseId": 48690048042,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48690048042"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:25:41Z",
+      "databaseId": 48690042998,
+      "displayTitle": "e2e-interrupt",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48690042998"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:23:31Z",
+      "databaseId": 48689745727,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48689745727"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:20:59Z",
+      "databaseId": 48689393658,
+      "displayTitle": "e2e-scan-b",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48689393658"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:20:56Z",
+      "databaseId": 48689385327,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48689385327"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:14:27Z",
+      "databaseId": 48688483150,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48688483150"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:12:08Z",
+      "databaseId": 48688162800,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48688162800"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:10:36Z",
+      "databaseId": 48687952097,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48687952097"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:09:45Z",
+      "databaseId": 48687830285,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48687830285"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:03:55Z",
+      "databaseId": 48687005925,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48687005925"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T01:03:05Z",
+      "databaseId": 48686888126,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48686888126"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T00:49:17Z",
+      "databaseId": 48684916001,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48684916001"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-11T00:48:28Z",
+      "databaseId": 48684797556,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48684797556"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-10T18:40:59Z",
+      "databaseId": 48619079375,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48619079375"
+    },
+    {
+      "conclusion": "failure",
+      "createdAt": "2026-12-10T15:46:39Z",
+      "databaseId": 48584584330,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48584584330"
+    },
+    {
+      "conclusion": "success",
+      "createdAt": "2026-12-10T15:36:16Z",
+      "databaseId": 48582414164,
+      "displayTitle": "e2e-scan",
+      "headBranch": "main",
+      "status": "completed",
+      "url": "https://github.com/Shawlaw/UpstreamSync-E2E-Target/actions/runs/48582414164"
+    }
+  ],
+  "secret_names": [
+    "STATE_TOKEN"
+  ],
+  "session": "2026-12-11T00:48:09Z",
+  "tool_sha": "28971db34a2ed86bf58eab5ad6b0a35b4c21cec7"
+}

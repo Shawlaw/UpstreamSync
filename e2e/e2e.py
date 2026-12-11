@@ -75,6 +75,7 @@ TARGET_FILES = (
     ".github/workflows/e2e-scan.yml",
     ".github/workflows/e2e-scan-b.yml",
     ".github/workflows/e2e-interrupt.yml",
+    ".github/workflows/e2e-resolve-block.yml",
 )
 WORKFLOW_FILE = "e2e-scan.yml"
 SCAN_B_WORKFLOW = "e2e-scan-b.yml"
@@ -340,7 +341,7 @@ def render_template(path: Path, values: Mapping[str, str]) -> str:
 
 
 def render_target_files(tool_sha: str) -> dict[str, str]:
-    """Render the three target files for a pinned tool SHA (validated)."""
+    """Render the four target files for a pinned tool SHA (validated)."""
     require_sha(tool_sha)
     values = {
         "TOOL_SHA": tool_sha,
@@ -1294,6 +1295,7 @@ class Observation:
     scan_mode: str | None = None
     planned: int | None = None
     created: int | None = None
+    adopted: int | None = None
     expected_created: int | None = None
     run_conclusion: str | None = None
     run_url: str | None = None
@@ -1386,6 +1388,8 @@ def classify(observation: Observation) -> Evidence:
             )
         if observation.run_conclusion != "success" or observation.exit_code != 0:
             return Evidence(row, NOT_TESTED, "the repeated apply run did not succeed")
+        if observation.created is None:
+            return Evidence(row, NOT_TESTED, "the log reported no parseable created count")
         if observation.created != 0:
             return Evidence(
                 row,
@@ -1393,11 +1397,31 @@ def classify(observation: Observation) -> Evidence:
                 f"the repeated apply created {observation.created} issue(s); duplicate suppression "
                 "was not exercised",
             )
+        if observation.planned is None or observation.adopted is None:
+            return Evidence(
+                row,
+                NOT_TESTED,
+                "the log reported no parseable planned/adopted summary; the no-duplicate claim is unproven",
+            )
+        outcome = (
+            "the previously created issue was adopted, not duplicated"
+            if observation.adopted > 0
+            else "duplicate suppression held"
+        )
         return Evidence(
             row,
             REAL,
-            "a real apply run after a previous one created no issue (planned=0, created=0): "
-            "duplicate suppression held" + (f" (run {observation.run_url})" if observation.run_url else ""),
+            "a real apply run after a previous one created no issue "
+            f"(planned={observation.planned}, created={observation.created}, "
+            f"adopted={observation.adopted}): {outcome}"
+            + (f" (run {observation.run_url})" if observation.run_url else ""),
+            {
+                "summary": {
+                    "planned": observation.planned,
+                    "created": observation.created,
+                    "adopted": observation.adopted,
+                }
+            },
         )
     if observation.row_type == "apply":
         if not observation.executed:
@@ -3817,7 +3841,7 @@ ACCEPTANCE_ROWS: tuple[tuple[str, str], ...] = (
     ),
     (
         "apply-repeat",
-        "A repeated apply creates no duplicate issue.",
+        "An apply after a previous one that created 0 issues creates no duplicate (a repeat or an adoption).",
     ),
     (
         "remote-ledger-ref",
@@ -4131,7 +4155,12 @@ def _apply_repeat_observation(verified: Sequence[tuple[Mapping[str, Any], dict[s
     repeats: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
     seen_creation = False
     for record, parsed in ordered:
-        created = parsed["summary"]["created"]
+        summary = parsed.get("summary")
+        created = summary.get("created") if isinstance(summary, Mapping) else None
+        if created is None:
+            # A log without the parseable summary cannot support any count; the classifier
+            # reports the missing evidence instead of a fabricated number.
+            continue
         if created >= 1:
             seen_creation = True
         elif seen_creation and record.get("expect_created") == 0:
@@ -4141,17 +4170,19 @@ def _apply_repeat_observation(verified: Sequence[tuple[Mapping[str, Any], dict[s
             row="apply-repeat",
             row_type="apply_repeat",
             executed=False,
-            notes="no verified apply after a creating apply recorded planned=0, created=0",
+            notes="no verified apply after a creating apply recorded a parseable summary",
         )
     record, parsed = repeats[-1]
+    summary = parsed["summary"]
     return Observation(
         row="apply-repeat",
         row_type="apply_repeat",
         executed=True,
         scan_mode=parsed["scan_mode"],
         exit_code=parsed["scan_exit_code"],
-        planned=parsed["summary"]["planned"],
-        created=parsed["summary"]["created"],
+        planned=summary.get("planned"),
+        created=summary.get("created"),
+        adopted=summary.get("adopted"),
         run_conclusion=str(record["run"].get("conclusion")),
         run_url=str(record["run"].get("url")),
         state_mode=str((record.get("repository") or {}).get("state_mode", "")),

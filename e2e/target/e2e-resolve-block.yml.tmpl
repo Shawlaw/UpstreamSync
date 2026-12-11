@@ -1,0 +1,131 @@
+# UpstreamSync end-to-end OPERATOR ACTION (test target only).
+#
+# Rendered by `e2e/e2e.py prepare` from `e2e/target/e2e-resolve-block.yml.tmpl`.
+#
+# The scanner blocks a stream when the outcome of an issue create is unknown
+# (`create-outcome-unknown`): a killed scan, for example.  The product never resends blindly;
+# a named operator must resolve the block explicitly through the audited ledger API
+# (`Ledger.resolve_block`).  There is no CLI command for it in this milestone, so this workflow
+# performs that one documented operator action on the TEST ledger, inside Actions, with the
+# dedicated STATE_TOKEN secret.  The token never leaves the runner and is never printed.
+#
+# Inputs: the task id of the BLOCKED intent and the pinned tool commit.  The operator must have
+# verified the evidence read-only BEFORE dispatching (which issue, if any, carries the task id).
+name: e2e-resolve-block
+
+on:
+  workflow_dispatch:
+    inputs:
+      tool_ref:
+        description: "Full 40-character commit SHA of Shawlaw/UpstreamSync to install."
+        required: true
+        type: string
+      task_id:
+        description: "The task-<64 hex> id of the BLOCKED ledger intent."
+        required: true
+        type: string
+      action:
+        description: "retry: restore the intent to pending (no issue carries the task id); evidence: an existing issue number is supplied instead."
+        required: true
+        type: choice
+        options: ["retry", "evidence"]
+        default: "retry"
+      issue_number:
+        description: "Only for action=evidence: the issue that carries the task id."
+        required: false
+        type: string
+      note:
+        description: "Short audit note (what evidence was verified)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "upstream-sync-e2e-resolve-${{ github.repository }}"
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: operator action on the test ledger ({{TARGET_REPOSITORY}})
+    runs-on: ubuntu-latest
+    # Resolving a ledger block writes only the upstream-state ref; it never writes an issue.
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the caller's repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+      - name: Install the tool at the pinned commit
+        shell: bash
+        env:
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TOOL_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::tool_ref must be a full 40-character lowercase commit SHA"
+            exit 1
+          fi
+          python -m pip install --disable-pip-version-check "git+https://github.com/{{TOOL_REPOSITORY}}@${TOOL_REF}"
+      - name: Verify the embedded contract
+        run: upstream-sync contract verify
+      - name: Resolve the block (audited ledger API)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SYNC_STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+          TASK_ID: ${{ inputs.task_id }}
+          ACTION: ${{ inputs.action }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPSTREAM_SYNC_STATE_TOKEN:-}" ]; then
+            echo "::error::no state token: the ledger cannot be written"
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          import re
+
+          from upstream_sync import runtime
+          from upstream_sync.config import load_config
+
+          task_id = os.environ["TASK_ID"]
+          action = os.environ["ACTION"]
+          note = os.environ["NOTE"]
+          if not re.fullmatch(r"task-[0-9a-f]{64}", task_id):
+              raise SystemExit("task_id must have the form task-<64 hex>")
+          if action not in {"retry", "evidence"} or not note.strip():
+              raise SystemExit("action must be retry or evidence, and the note must not be empty")
+          evidence = None
+          if action == "evidence":
+              value = (os.environ.get("ISSUE_NUMBER") or "").strip()
+              if not value.isdigit():
+                  raise SystemExit("action=evidence needs a numeric issue_number")
+              evidence = int(value)
+
+          config = load_config("upstream-sync.toml")
+          ledger = runtime.open_ledger(config)
+          try:
+              before = ledger.get_intent(task_id)
+              print("before:", None if before is None else {"state": before.state, "reason": before.reason})
+              resolved = ledger.resolve_block(
+                  task_id,
+                  operator="e2e-acceptance-lead",
+                  note=note,
+                  evidence=evidence,
+                  allow_retry=(action == "retry"),
+              )
+              print("after :", {"state": resolved.state, "reason": resolved.reason})
+          finally:
+              closer = getattr(ledger, "close", None)
+              if callable(closer):
+                  closer()
+          PY

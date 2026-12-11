@@ -16,63 +16,87 @@ contract OK  version=1.0.0  files=13
 
 ## Status
 
-**Version `1.0.0rc1` — a release candidate, not a release.** There is no git tag, no GitHub
-release and no PyPI publication. Tagging and publishing require the operator's explicit
-authorization, and the real pin numbers are filled into the release notes at that point (see
-[`docs/PINS.md`](docs/PINS.md)).
+**Version `1.0.0rc2` — an internal release candidate, not a release.** There is no git tag, no
+GitHub release and no PyPI publication. The formal state is **READY_FOR_RELEASE_REVIEW**: the real
+end-to-end acceptance is complete and its matrix is in [`docs/acceptance.md`](docs/acceptance.md),
+but publication still requires the operator's explicit authorization and the independent review
+gate listed there.
 
 | Milestone | Scope | State in this tree |
 |---|---|---|
 | v0.1.0 | frozen public contract, CLI, `contract verify` | implemented, hash-pinned, covered by tests |
 | v0.2.0 | reliable scanning (adapter, history, task generation, ledger, issue writer, `scan --apply`), local consumption (`status`/`export`/`reconcile`) | implemented, covered by tests with in-memory fakes and failure injection |
-| v1.0.0 | reusable workflow, release readiness (pins, SBOM, fresh-install proof) — this release candidate | implemented; four real GitHub Actions runs of the reusable workflow are recorded below, and the fresh-install proof runs |
+| v1.0.0 | reusable workflow, release readiness, and the real end-to-end acceptance on two dedicated test repositories | implemented; acceptance matrix and release checklist at [`docs/acceptance.md`](docs/acceptance.md) |
 
 ### What is verified, and what is not
 
-Honesty matters more than a green badge here.
+Honesty matters more than a green badge here. Every acceptance row is classed `REAL` (tooling),
+`REAL (hand)`, `MOCK`, `BLOCKED` or `NOT TESTED`; the two `REAL` kinds are never merged, and the
+full matrix with run ids is in [`docs/acceptance.md`](docs/acceptance.md).
 
 Verified by this tree:
 
 * the full test suite (`python -m pytest -q`) — contract hashes/schemas/fixtures, the CLI and its
   exit codes, the GitHub adapter and pagination against an in-memory transport, history/anomaly
   reasoning, task identity, both ledger backends with fault injection, issue writing, the scan
-  pipeline, the read-only consumer commands, the workflow files (YAML, pinned actions, permissions)
-  and the release tooling;
+  pipeline, the read-only consumer commands, the workflow files, the E2E tooling and the release
+  tooling;
 * `upstream-sync contract verify` on the bundled contract, and on a wheel installed with pip into a
   clean virtual environment (`python tools/release.py build`, `python tools/release.py verify`);
-* **the reusable workflow, run on GitHub four times** with `examples/self-test.toml` (the first run
-  at `e5a67bf166cba607f8eb280b684d4c5a7775bad6`, the other three at
-  `4644b22b72593d83d9fcad9f705a9d13bc038111`):
-  * [48320315175](https://github.com/Shawlaw/UpstreamSync/actions/runs/48320315175) — dry run
-    **failed**, and found a real defect: pip byte-compiles the embedded contract, which made the
-    installed `contract verify` reject an unexpected `.pyc` file. That defect was fixed in #16
-    and is now covered by the fresh-install proof ([`docs/PINS.md`](docs/PINS.md));
-  * [48330813590](https://github.com/Shawlaw/UpstreamSync/actions/runs/48330813590) — dry run
-    **succeeded**: the tool was installed from the pinned SHA, `contract verify` passed on the
-    installed wheel, and the scan exited `0` with `planned=0 created=0`;
-  * [48331156728](https://github.com/Shawlaw/UpstreamSync/actions/runs/48331156728) — a repeat
-    dry run **succeeded** with identical results and wrote nothing;
-  * [48331166553](https://github.com/Shawlaw/UpstreamSync/actions/runs/48331166553) — an `apply`
-    run **failed by design**: the CLI refused with `scan exit code: 2` ("a cloud scanner needs
-    shared remote state") before any read or write;
-  * a second dispatch queued behind a running one and both completed;
-* read-only dry runs: the self-test configuration performs real, read-only GitHub API calls for a
-  first baseline and writes nothing.
+* **the real end-to-end acceptance**, executed through [`e2e/e2e.py`](e2e/e2e.py) against the two
+  dedicated public test repositories `Shawlaw/UpstreamSync-E2E-Upstream` and
+  `Shawlaw/UpstreamSync-E2E-Target` (never a business repository), plus the operator's hand checks
+  against the same two repositories:
+  * a real Actions dry run with the pinned install and `contract OK`, and a real apply that
+    **created issues** and **wrote the remote `upstream-state` ledger** (two ledger commits,
+    document schema 4, revision 2);
+  * **cross-runner persistence and duplicate suppression**: a later apply on another runner read
+    the baseline from the remote ledger and created nothing twice; repeated and incremental scans
+    created exactly the new tasks;
+  * **the ledger writer-lease race both ways** (harness wins: it created the task and the apply
+    was refused with exit 6; apply wins: it created the task and the harness was refused) with no
+    duplicate task id;
+  * **the crash window** between issue creation and the disposition record, observed by hand
+    (an intent in `creating`, no issue number, the cursor not advanced), the immediate refusal by
+    the dead writer's 900 s lease, and the recovery after the lease (adopted the issue, advanced
+    the cursor, exported every task);
+  * the `create-outcome-unknown` block and its audited operator resolution, and the controlled
+    **history-rewrite flow** (force-push anomaly, exactly one `upstream.history-reset` task,
+    stream blocked with exit 6, restore and a clean dry run);
+  * the **negative scenarios** (outside-envelope prose, inside-envelope edit, closed issue, forged
+    exact copy) detected with their expected exit codes and restored afterwards;
+  * the **local topology** (validate, dry run, apply, status, export, reconcile and the example
+    consumer claim) and the **remote export** of recorded tasks through the issue envelopes;
+  * the **private-repository phase**: read-only projections, consumer claims from the private
+    remote ledger, the private→public policy refusal, and the private security stream blocked with
+    `advisory-api-inaccessible`; both test repositories were restored to public afterwards.
 
 **Not verified — do not assume it:**
 
-* **No run has created a real issue or written the remote ledger.** The four Actions runs above
-  prove the workflow, the pinned install and the read-only path end to end, but issue creation,
-  the remote `upstream-state` ledger CAS and duplicate suppression across real runs still need an
-  isolated target repository, a `state_mode = "remote"` configuration and a dedicated
-  `state_token` secret — plus the operator's explicit authorization.
-* nothing has been published or tagged; the Actions runs above were executed at `e5a67bf...`
-  (the first run) and `4644b22...` (the other three), not at the artefact commit, and they are
-  not a release;
-* macOS is untested (CI covers Linux and Windows);
-* release-candidate artefacts are not signed or attested; the SBOM is descriptive, not an
+* **No run used a token lacking `Contents: read` on a private state repository.** Only one
+  dedicated PAT exists (Contents read/write on the test target); the fail-closed `AuthError`
+  (exit `5`) is covered by offline tests with in-memory fakes (`MOCK`), not by a real token.
+* **The tooling itself did not land the interruption in the crash window.** Two tool-driven kills
+  landed before the issue was created on a slow API day, so the tool's `interrupt` and
+  `interrupt-recovery` rows stay `NOT TESTED`; the hand-driven hit and recovery are the real
+  evidence.
+* **macOS is untested.** CI covers Linux and Windows; the release job runs on Ubuntu.
+* **Release-candidate artefacts are not signed or attested.** The SBOM is descriptive, not an
   attestation, and wheel/sdist/SBOM bytes depend on the build backend that produced them
   ([`docs/PINS.md`](docs/PINS.md#builder-dependent-artefacts)).
+* **The revision bracket caveat remains.** A task pins the commit range it observed; a later
+  rewrite of that range is detected as an anomaly, not retroactively fixed
+  ([`docs/design.md`](docs/design.md), [`docs/PINS.md`](docs/PINS.md)).
+* **The consumer scope is one authoritative local Dispatcher with its shared claim store.** There
+  is no cross-machine distributed lease; moving the claim store is an executor migration
+  ([`docs/local-consumer.md`](docs/local-consumer.md)).
+* **A target shared by two state modes keeps one documented `issue-without-record` finding.** The
+  local topology's issue is unknown to the remote ledger; `reconcile` reports exactly that finding
+  and never repairs it ([`docs/runbook.md`](docs/runbook.md)).
+* **There is no CLI command to resolve a BLOCKED intent.** Resolution goes through the audited
+  ledger API, as documented in [`docs/runbook.md`](docs/runbook.md); a CLI wrapper is future work.
+* nothing has been published or tagged, and the earlier self-test workflow runs at `e5a67bf...`
+  and `4644b22...` are historical evidence of the workflow, not a release.
 
 ## Why
 
@@ -88,21 +112,21 @@ durable record of what was already evaluated. UpstreamSync keeps that record:
 
 ## Install
 
-Python 3.12 or newer. `1.0.0rc1` is not on PyPI, so install from a pinned commit or a built wheel:
+Python 3.12 or newer. `1.0.0rc2` is not on PyPI, so install from a pinned commit or a built wheel:
 
 ```console
 $ git clone https://github.com/Shawlaw/UpstreamSync.git
 $ git -C UpstreamSync checkout <full-commit-sha>
 $ python -m pip install ./UpstreamSync
 $ upstream-sync --version
-upstream-sync 1.0.0rc1 (contract 1.0.0)
+upstream-sync 1.0.0rc2 (contract 1.0.0)
 ```
 
 or from the wheel produced by the release tool:
 
 ```console
 $ python tools/release.py build --out dist
-$ python -m pip install dist/upstream_sync-1.0.0rc1-py3-none-any.whl
+$ python -m pip install dist/upstream_sync-1.0.0rc2-py3-none-any.whl
 ```
 
 `pip` byte-compiles the installed package, including the contract verifier that ships inside it
@@ -240,6 +264,9 @@ task is outside its contract.
   acceptance on two dedicated GitHub test repositories: the guarded orchestrator
   (`e2e/e2e.py`), the exact phase order, the manual `STATE_TOKEN` secret step and the
   evidence classes.
+* [`docs/acceptance.md`](docs/acceptance.md) — the final acceptance matrix (every row with its
+  `REAL` / `REAL (hand)` / `MOCK` / `NOT TESTED` class) and the formal release checklist with the
+  operator actions that are still open.
 * [`CHANGELOG.md`](CHANGELOG.md) — what changed, and the known limitations.
 * [`contracts/issue-task/v1/PROTOCOL.md`](contracts/issue-task/v1/PROTOCOL.md) — the frozen
   protocol.

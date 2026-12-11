@@ -120,8 +120,15 @@ Report JSON (stable, ``ScanReport.as_dict()``)::
         }
       ],
       "summary": {"upstreams": n, "streams": n, "planned": n, "created": n,
-                  "adopted": n, "skipped": n, "blocked": n, "refused": n}
+                  "adopted": n, "skipped": n, "blocked": n, "refused": n},
+      "message": <one safe sentence when ok is false, null when ok>
     }
+
+``message`` explains a non-ok scan to a log reader who never sees the report: it names the
+affected stream names and their machine reasons (for example
+``the scan is BLOCKED: security (advisory-api-inaccessible); read blocked[].next_action``) and
+points at the machine action.  It deliberately contains **no upstream repository name** and no
+free-form detail: a non-verbose report is public even when an upstream is private.
 
 Exit codes follow :mod:`upstream_sync.errors`: a BLOCKED stream wins (6) over a
 policy refusal (7); a scan that is merely blocked from advancing still exits 6 even
@@ -328,6 +335,7 @@ class ScanReport:
             "in_actions": self.in_actions,
             "upstreams": [upstream.as_dict() for upstream in self.upstreams],
             "summary": _summary(self.upstreams),
+            "message": _message(self.upstreams, self.exit_code),
         }
 
 
@@ -353,6 +361,37 @@ def _summary(upstreams: Sequence[UpstreamResult]) -> dict[str, int]:
         "blocked": sum(len(stream.blocked) for stream in streams),
         "refused": sum(1 for upstream in upstreams if upstream.status == STATUS_REFUSED),
     }
+
+
+def _message(upstreams: Sequence[UpstreamResult], exit_code: int) -> str | None:
+    """One public-safe sentence for a non-ok scan, or ``None`` when the scan succeeded.
+
+    The workflow's quiet summary prints this line, and that log is public even when an upstream
+    is private.  The sentence therefore names only stream names and machine reasons - never an
+    upstream id, repository, ref or ``detail`` (a detail can embed the repository name) - and it
+    points at the structured fields that carry the operator action.
+    """
+    if exit_code == EXIT_OK:
+        return None
+    blocked: list[str] = []
+    for upstream in upstreams:
+        for stream in upstream.streams:
+            for entry in stream.blocked:
+                label = f"{stream.stream} ({entry.reason})"
+                if label not in blocked:
+                    blocked.append(label)
+    if blocked:
+        return f"the scan is BLOCKED: {', '.join(blocked)}; read blocked[].next_action"
+    if any(upstream.status == STATUS_BLOCKED for upstream in upstreams):
+        # A blocked stream always carries a reason; this is the defensive shape, still safe.
+        return "the scan is BLOCKED; read the report's blocked reasons and next_action"
+    if any(upstream.status == STATUS_REFUSED for upstream in upstreams):
+        refused = sum(1 for upstream in upstreams if upstream.status == STATUS_REFUSED)
+        return (
+            f"the scan was REFUSED: {refused} upstream(s) need an operator decision; "
+            "read upstreams[].next_action"
+        )
+    return "the scan did not complete; read the report's blocked reasons and next_action"
 
 
 # --------------------------------------------------------------------------

@@ -27,7 +27,7 @@ Credentials, per command:
 | command | what it needs |
 |---|---|
 | `status`, `export` (`state_mode = "local"`) | nothing — they read the local SQLite ledger |
-| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`). The token needs `Contents: read`: if the state document is absent and the contents root is unreadable, the command exits `5` instead of reporting an empty ledger |
+| `status`, `export` (`state_mode = "remote"`) | **read** access to the target: the `upstream-state` document and, for `export`, every issue (`GET /repos/<target>/issues?state=all`). The token needs `Contents: read`: if the state document is absent and the contents root is unreadable, the command exits `5` instead of reporting an empty ledger (only a repository that GitHub reports as empty, `size == 0`, is trusted without that check) |
 | `reconcile` | **read** access to the target's issues (all states, paginated) |
 | `scan --apply` | read access to every upstream + `issues: write` on the target |
 
@@ -228,6 +228,23 @@ canonical target issue, or a ledger that changed under the export; exit `3` (`Co
 an envelope, schema, identity or digest mismatch. Error details name the task id and the failed
 check and never echo an issue body.
 
+Two read-side limits are documented rather than hidden:
+
+* **An absent remote document exports as an empty success (exit `0`).** On a readable non-empty
+  repository this is the documented "no state yet" case; it is not proof that the remote ledger
+  records no tasks. A missing document on a non-empty repository whose contents root the token
+  cannot read is exit `5`. A repository GitHub reports with `size == 0` is trusted without the
+  readability probe (documented in `src/upstream_sync/github/api.py`), so an empty stream there is
+  the documented no-state case rather than a readability guarantee.
+* **A record's `evidence` is not digest-checked on read.** The remote `_validate_entries` re-checks
+  `record_digest` over `evidence_digest` but does not re-derive it from the evidence map (the local
+  backend does). A hand-edited `evidence.issue_number` can point at a closed non-envelope issue
+  (export exits `0` with an `issue-closed` skip, quietly retiring the task), at an open
+  non-envelope issue (exit `3`, contract) or at a missing number (exit `6`, state). It can only
+  drop a task or fail the export; it can never make an unverified task be emitted. **Operator
+  rule:** treat the `upstream-state` ref as trusted state (write access is the state token) and
+  investigate any unexpected `issue-closed` skip.
+
 A record whose issue is closed is the `issue-closed` skip; a second issue that happens to carry
 the same task id, or a forged envelope nobody recorded, is **ignored** by `export` (reporting it
 is `reconcile`'s job). The remote document is one snapshot: if its `revision` moves while the
@@ -241,6 +258,13 @@ re-verifies task state and the lease at claim time. The bracket assumes read mon
 the contents API is eventually consistent (`src/upstream_sync/ledger/remote.py` says so), so it is
 a best-effort detection of a concurrent writer rather than a transaction; each task is still
 anchored by its own recorded digests, and a moved revision simply restarts the export.
+
+**The issue state is evaluated at export time, not at claim time.** An issue closed between the
+`export` and the consumer's claim is still claimable from that stale pipe: the consumer re-checks
+the trusted ledger, the payload digest and the claim lease at claim time, but it makes no issue
+call, and `issue-closed` is an export-only skip. If your workflow can close an issue while a
+consumer pipe is in flight, have the executor check the issue state before starting work (or
+re-export immediately before claiming).
 
 A remote export needs only **read** access (`GITHUB_TOKEN`): the target's state ref and its
 issues. It never requires, and never reads, `UPSTREAM_SYNC_STATE_TOKEN`; a recording transport
@@ -385,16 +409,24 @@ stand in for it.
 
 ### The four supported topologies
 
+The topology exercised in the real acceptance is **cloud scanner + remote state + local executor**:
+the scanner runs through the reusable workflow, the ledger is the `upstream-state` ref, and the
+local consumer exports and claims from that remote ledger. One authoritative local Dispatcher with
+its shared claim store is the supported topology; there is no cross-machine distributed lease.
+
 | scanner | state | executor | expected |
 |---|---|---|---|
 | local | local SQLite | local | `scan --apply`, `export` and the consumer all run here |
-| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer verifies against the same document and claims |
+| cloud | remote `upstream-state` | local | `export` reads the remote document + the target's issues, the consumer verifies against the same document and claims; this is the topology the acceptance exercised |
 | cloud | remote `upstream-state` | cloud | `export` succeeds for cloud-side tooling; the **local** consumer refuses with exit `7` |
 | cloud | remote `upstream-state` | disabled | `export` succeeds (a read-only projection); the local consumer refuses with exit `7` |
 
 Every topology is exercised end to end with the real CLI and a real consumer subprocess against
 an in-memory transport (no network); see `tests/test_export_remote.py` and
-`tests/test_local_consumer.py`.
+`tests/test_local_consumer.py`. The private-repository phase added real evidence for the
+remote-state topology: 8 tasks claimed through the private remote ledger, 16 hand-off artefacts,
+and a second claim of a live task refused with exit `6` (see
+[`acceptance.md`](acceptance.md)).
 
 **Scope of the queue, stated plainly.** This version supports **one authoritative local
 Dispatcher with its shared claim store** (one claim store per repository, one row per task id,

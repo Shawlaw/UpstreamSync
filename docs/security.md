@@ -163,7 +163,9 @@ The security posture is summarised by "unknown is never safe":
 * unparseable or unverifiable remote state is refused rather than interpreted loosely;
 * a read-only remote ledger open proves the token can actually read the repository's contents
   before concluding "no ledger yet": a `403`/`404` there is an authentication failure (exit `5`),
-  never an empty ledger, so a permission problem cannot silently produce an empty task queue;
+  not an empty ledger, so a permission problem cannot silently produce an empty task queue; only
+  a repository that GitHub reports as empty (`size == 0`) is trusted without that check, because
+  an empty repository cannot contain a ledger;
 * a remote `export`'s snapshot is assembled from independent `GET`s and bracketed by the ledger
   revision, which tracks ledger content mutations; `status` and `reconcile` are recent views, not
   atomic snapshots. A lease taken while any read-only projection runs does not move the revision
