@@ -55,10 +55,28 @@ def test_every_job_declares_runner_and_steps(path: Path) -> None:
 def test_workflow_declares_explicit_permissions(path: Path) -> None:
     document = _load(path)
     if "permissions" in document:
-        assert document["permissions"], f"{path.name} declares empty permissions"
+        if document["permissions"]:
+            return
+        # ``permissions: {}`` is the strictest declaration there is: it removes the default token
+        # permissions from every job. It is accepted only when every job then declares its own
+        # permissions, so no job can silently rely on an inherited default (``release.yml``: the
+        # build job requests contents/id-token/attestations, the publish job contents: write).
+        for name, job in document["jobs"].items():
+            assert "permissions" in job, f"{path.name}:{name} relies on the inherited empty default"
         return
     for name, job in document["jobs"].items():
         assert "permissions" in job, f"{path.name}:{name} inherits default token permissions"
+
+
+def test_ci_test_matrix_covers_macos() -> None:
+    """macOS is a supported platform, so the suite must really run there on both minors."""
+    document = _load(WORKFLOW_DIR / "ci.yml")
+    test_job = document["jobs"]["test"]
+    matrix = test_job["strategy"]["matrix"]
+    assert "macos-latest" in matrix["os"], "the test matrix does not run on macOS"
+    assert "ubuntu-latest" in matrix["os"] and "windows-latest" in matrix["os"]
+    assert {"3.12", "3.13"} <= set(matrix["python"])
+    assert test_job["strategy"].get("fail-fast") is False
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
