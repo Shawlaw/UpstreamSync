@@ -194,6 +194,76 @@ REAL_NEGATIVE_SCENARIOS = [
 ]
 
 
+REWRITE_BEFORE = "61a0b1578e52882d40309705ba7291473cda5e8d"
+REWRITE_AFTER = "c694de1e908540de808ae6390058193173be1a60"
+REWRITE_DETAIL = (
+    "refs/heads/main moved from "
+    + REWRITE_BEFORE
+    + " to "
+    + REWRITE_AFTER
+    + "; neither commit is an ancestor of the other, so the history diverged and cannot be "
+    "fast-forwarded; one history-reset task accounts for the rewrite, and the commits cursor "
+    "stays at " + REWRITE_BEFORE + " until an operator re-baselines explicitly"
+)
+
+
+def _rewrite_report(
+    *,
+    anomaly: str = "force-push",
+    planned: int = 1,
+    cursor: str = REWRITE_BEFORE,
+    head: str = REWRITE_AFTER,
+    status: str = "planned",
+    detail: str = REWRITE_DETAIL,
+) -> dict:
+    """The exact verbose scan-report shape observed in run 48699525802."""
+    return {
+        "ok": True,
+        "report_version": "1.0.0",
+        "summary": {
+            "adopted": 0,
+            "blocked": 0,
+            "created": 0,
+            "planned": planned,
+            "refused": 0,
+            "skipped": 0,
+            "streams": 3,
+            "upstreams": 1,
+        },
+        "upstreams": [
+            {
+                "head_sha": head,
+                "id": "e2e-upstream",
+                "ref": "refs/heads/main",
+                "repository": "Shawlaw/UpstreamSync-E2E-Upstream",
+                "streams": [
+                    {
+                        "anomaly": anomaly,
+                        "blocked": [],
+                        "cursor_after": {
+                            "event_id": "commit-range:range",
+                            "position": 7,
+                            "sha": cursor,
+                        },
+                        "cursor_before": {
+                            "event_id": "commit-range:range",
+                            "position": 7,
+                            "sha": cursor,
+                        },
+                        "detail": detail,
+                        "next_action": "--apply" if planned else None,
+                        "planned": planned,
+                        "status": status,
+                        "stream": "commits",
+                    },
+                    {"anomaly": None, "planned": 0, "status": "up-to-date", "stream": "releases"},
+                    {"anomaly": None, "planned": 0, "status": "up-to-date", "stream": "security"},
+                ],
+            }
+        ],
+    }
+
+
 @pytest.fixture(scope="module")
 def e2e() -> object:
     """Load ``e2e/e2e.py`` as a module without importing the product package."""
@@ -730,6 +800,39 @@ def test_cmd_recover_records_a_bound_hit_as_not_tested(e2e, monkeypatch, tmp_pat
     assert payload["recovered"] is False
     observations = e2e._observations_from_artifacts(out_dir, session=payload["session"])
     assert e2e.classify(observations["interrupt-recovery"]).klass == e2e.NOT_TESTED
+
+
+def test_cmd_recover_tolerates_the_expected_local_finding(e2e, monkeypatch, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    _session(out_dir)
+    config = tmp_path / "upstream-sync.toml"
+    config.write_text("[upstream]\n", encoding="utf-8")
+    (out_dir / "interrupt.json").write_text(
+        json.dumps({"session": "2026-12-10T00:00:00Z", "crash_hit": True}),
+        encoding="utf-8",
+    )
+    _install(e2e, monkeypatch, _recover_handler(e2e, attempts=0))
+    monkeypatch.setattr(
+        e2e,
+        "_reconcile_findings",
+        lambda path: (e2e.EXIT_STATE, [{"kind": "issue-without-record", "severity": "error"}]),
+    )
+    assert (
+        e2e.cmd_recover(
+            argparse_namespace(
+                {
+                    "tool_sha": VALID_SHA,
+                    "config": str(config),
+                    "lease_wait_seconds": 0,
+                    "out": str(out_dir),
+                }
+            )
+        )
+        == 0
+    )
+    payload = json.loads((out_dir / "recovery.json").read_text(encoding="utf-8"))
+    assert payload["recovered"] is True
+    assert payload["ledger_complete"] is True
 
 
 def test_cmd_recover_requires_a_recorded_crash_window(e2e, monkeypatch, tmp_path: Path) -> None:
@@ -2056,16 +2159,15 @@ def test_classifier_negative_requires_the_expected_detection(e2e) -> None:
     assert "expected exit code" in justification
 
 
-def test_classifier_negative_rewrite_requires_detection(e2e) -> None:
-    """R1-2: restoring a rewrite without observing `rebaseline-required` is NOT TESTED."""
+def test_classifier_negative_rewrite_requires_the_observed_product_behaviour(e2e) -> None:
+    """The real rewrite behaviour: dry planned=1 force-push; apply one history-reset issue, exit 6."""
     undetected = e2e.Observation(
         row="negative-rewrite",
         row_type="negative",
         executed=True,
         restored=True,
         detected=False,
-        detection="",
-        steps={"detect": 0, "restore": 0},
+        steps={"dry-run": 0, "apply": 0, "restore": 0},
     )
     klass, justification = _classes(e2e, undetected)
     assert klass == e2e.NOT_TESTED
@@ -2076,32 +2178,265 @@ def test_classifier_negative_rewrite_requires_detection(e2e) -> None:
         executed=True,
         restored=True,
         detected=True,
-        detection="rebaseline-required anomaly='force-push'",
-        steps={"detect": e2e.EXIT_STATE, "restore": 0},
+        detection="force-push planned=1 cursor=" + REWRITE_BEFORE,
+        history_reset_created=1,
+        apply_exit_code=e2e.EXIT_STATE,
+        cursor_sha=REWRITE_BEFORE,
+        before_sha=REWRITE_BEFORE,
+        post_restored=True,
+        post_planned=0,
+        steps={"dry-run": 0, "apply": e2e.EXIT_STATE, "restore": 0},
     )
     klass, justification = _classes(e2e, detected)
     assert klass == e2e.REAL
-    assert "rebaseline-required" in justification
-
-
-def test_rewrite_detection_requires_the_documented_reason(e2e) -> None:
-    assert (
-        e2e.rewrite_detection({"upstreams": [{"streams": [{"anomaly": "fast-forward", "blocked": []}]}]})
-        == ""
+    assert "history-reset" in justification
+    moved_cursor = e2e.Observation(
+        row="negative-rewrite",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        detected=True,
+        detection="force-push",
+        history_reset_created=1,
+        apply_exit_code=e2e.EXIT_STATE,
+        cursor_sha=REWRITE_AFTER,
+        before_sha=REWRITE_BEFORE,
+        post_restored=True,
+        post_planned=0,
+        steps={"dry-run": 0, "apply": e2e.EXIT_STATE, "restore": 0},
     )
-    payload = {
-        "upstreams": [
-            {
-                "streams": [
-                    {
-                        "anomaly": "force-push",
-                        "blocked": [{"reason": "rebaseline-required"}],
-                    }
-                ]
-            }
-        ]
+    klass, justification = _classes(e2e, moved_cursor)
+    assert klass == e2e.NOT_TESTED
+    assert "cursor moved" in justification
+
+
+def test_rewrite_detection_requires_the_force_push_anomaly(e2e) -> None:
+    assert e2e.rewrite_detection(_rewrite_report(anomaly="fast-forward"), before=REWRITE_BEFORE) == ""
+    detected = e2e.rewrite_detection(_rewrite_report(), before=REWRITE_BEFORE)
+    assert "force-push" in detected and REWRITE_BEFORE in detected
+    # A stale cursor (already advanced through the rewritten history) is not the observed behaviour.
+    assert e2e.rewrite_detection(_rewrite_report(cursor=REWRITE_AFTER), before=REWRITE_BEFORE) == ""
+    post = e2e.rewrite_restored(
+        _rewrite_report(anomaly="none", planned=0, head=REWRITE_BEFORE), before=REWRITE_BEFORE
+    )
+    assert post["restored"] is True
+
+
+def test_force_rewrite_pushes_a_backup_ref_and_restores_from_it(e2e, monkeypatch, tmp_path: Path) -> None:
+    """The old head is pushed to a backup ref before the amend; restore leases + deletes it."""
+    commands: list[list[str]] = []
+
+    def handler(command: list[str]):
+        commands.append(command)
+        if "cat-file" in command:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if "rev-parse" in command:
+            return subprocess.CompletedProcess(command, 0, REWRITE_AFTER + "\n", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    _install(e2e, monkeypatch, handler)
+    monkeypatch.setattr(e2e, "remote_head", lambda repository: REWRITE_BEFORE)
+    payload = e2e.force_rewrite_upstream(tmp_path)
+    assert payload["backup_ref"] == e2e.BACKUP_REF
+    assert any(
+        command[:2] == ["git", "push"] and f"{REWRITE_BEFORE}:{e2e.BACKUP_REF}" in command
+        for command in commands
+    ), commands
+    assert any(f"{REWRITE_BEFORE}^{{commit}}" in command for command in commands), commands
+    assert any(f"--force-with-lease=main:{REWRITE_BEFORE}" in command for command in commands)
+
+    commands.clear()
+    e2e.restore_upstream(REWRITE_BEFORE, after=REWRITE_AFTER, out_dir=tmp_path)
+    assert any(
+        command[:2] == ["git", "fetch"] and f"{e2e.BACKUP_REF}:{e2e.BACKUP_REF}" in command
+        for command in commands
+    ), commands
+    assert any(
+        f"--force-with-lease=main:{REWRITE_AFTER}" in command
+        and f"{e2e.BACKUP_REF}:refs/heads/main" in command
+        for command in commands
+    ), commands
+    assert any("--delete" in command and e2e.BACKUP_REF in command for command in commands)
+
+
+def test_force_rewrite_refuses_when_the_old_commit_is_not_in_the_clone(
+    e2e, monkeypatch, tmp_path: Path
+) -> None:
+    commands: list[list[str]] = []
+
+    def handler(command: list[str]):
+        commands.append(command)
+        if "cat-file" in command:
+            return subprocess.CompletedProcess(command, 1, "", "missing")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    _install(e2e, monkeypatch, handler)
+    monkeypatch.setattr(e2e, "remote_head", lambda repository: REWRITE_BEFORE)
+    with pytest.raises(e2e.AcceptanceFailure, match="not in the clone"):
+        e2e.force_rewrite_upstream(tmp_path)
+    assert not any(
+        command[:2] == ["git", "push"] and f"{REWRITE_BEFORE}:{e2e.BACKUP_REF}" in command
+        for command in commands
+    )
+
+
+def test_history_rewrite_runs_the_observed_sequence(e2e, monkeypatch, tmp_path: Path) -> None:
+    restore_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        e2e,
+        "force_rewrite_upstream",
+        lambda out_dir: {
+            "repository": e2e.UPSTREAM_REPOSITORY,
+            "before": REWRITE_BEFORE,
+            "after": REWRITE_AFTER,
+            "backup_ref": e2e.BACKUP_REF,
+        },
+    )
+    reports = iter(
+        [(0, _rewrite_report()), (0, _rewrite_report(anomaly="none", planned=0, head=REWRITE_BEFORE))]
+    )
+    monkeypatch.setattr(e2e, "_scan_dry_run", lambda config: next(reports))
+    monkeypatch.setattr(
+        e2e,
+        "_run_rewrite_apply",
+        lambda tool_sha, config, out_dir: {
+            "run": {"conclusion": "failure"},
+            "log_path": "log",
+            "scan_mode": "apply",
+            "scan_exit_code": e2e.EXIT_STATE,
+            "created": 1,
+            "issues": [{"number": 9, "labels": [e2e.HISTORY_RESET_LABEL]}],
+            "cursor_sha": REWRITE_BEFORE,
+            "status": {},
+        },
+    )
+    monkeypatch.setattr(
+        e2e,
+        "restore_upstream",
+        lambda before, *, after, out_dir: restore_calls.append((before, after)),
+    )
+    monkeypatch.setattr(e2e, "remote_head", lambda repository: REWRITE_BEFORE)
+    row, error = e2e._run_history_rewrite(tmp_path, tmp_path / "config.toml", VALID_SHA)
+    assert error is None
+    assert row["ok"] is True
+    assert row["detected"] is True
+    assert row["apply_created_history_reset"] == 1
+    assert row["restored"] is True
+    assert restore_calls == [(REWRITE_BEFORE, REWRITE_AFTER)]
+
+
+def test_history_rewrite_records_the_manual_recovery_when_restore_fails(
+    e2e, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        e2e,
+        "force_rewrite_upstream",
+        lambda out_dir: {
+            "repository": e2e.UPSTREAM_REPOSITORY,
+            "before": REWRITE_BEFORE,
+            "after": REWRITE_AFTER,
+            "backup_ref": e2e.BACKUP_REF,
+        },
+    )
+    monkeypatch.setattr(e2e, "_scan_dry_run", lambda config: (0, _rewrite_report()))
+    monkeypatch.setattr(
+        e2e,
+        "_run_rewrite_apply",
+        lambda *_args: (_ for _ in ()).throw(e2e.AcceptanceFailure("apply observation failed")),
+    )
+
+    def fail_restore(*_args, **_kwargs):
+        raise e2e.AcceptanceFailure("restore failed")
+
+    monkeypatch.setattr(e2e, "restore_upstream", fail_restore)
+    row, error = e2e._run_history_rewrite(tmp_path, tmp_path / "config.toml", VALID_SHA)
+    assert error is not None
+    assert row["ok"] is False
+    assert "restore failed" in row["restore_error"]
+    assert "--force-with-lease=main:" + REWRITE_AFTER in row["manual_recovery"]
+
+
+def test_run_command_has_a_bounded_default_timeout(e2e, monkeypatch) -> None:
+    parameters = inspect.signature(e2e.run_command).parameters
+    assert parameters["timeout"].default == 120.0
+    monkeypatch.setattr(
+        e2e.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(["gh", "api", "user"], 120)
+        ),
+    )
+    with pytest.raises(e2e.NetworkFailure) as caught:
+        e2e.run_command(["gh", "api", "user"])
+    assert caught.value.exit_code == 4
+    assert "timed out" in caught.value.message
+
+
+def test_expected_local_finding_is_tolerated_but_never_hides_others(e2e) -> None:
+    local = [{"kind": "issue-without-record", "severity": "error"}]
+    assert e2e.is_expected_local_finding(local) is True
+    assert e2e.is_expected_local_finding([]) is False
+    assert e2e.is_expected_local_finding([{"kind": "issue-without-record", "severity": "warning"}]) is False
+    assert (
+        e2e.is_expected_local_finding(local + [{"kind": "task-id-duplicated", "severity": "error"}]) is False
+    )
+
+
+def test_classifier_negative_accepts_the_expected_local_finding_after_restore(e2e) -> None:
+    observation = e2e.Observation(
+        row="negative-inside",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        ok=True,
+        expected_after_mutation=e2e.EXIT_STATE,
+        steps={"reconcile": e2e.EXIT_STATE, "reconcile-restored": e2e.EXIT_STATE},
+        reconcile_findings=({"kind": "issue-without-record", "severity": "error"},),
+    )
+    klass, justification = _classes(e2e, observation)
+    assert klass == e2e.REAL
+    assert "local-topology" in justification
+    other = e2e.Observation(
+        row="negative-inside",
+        row_type="negative",
+        executed=True,
+        restored=True,
+        ok=True,
+        expected_after_mutation=e2e.EXIT_STATE,
+        steps={"reconcile": e2e.EXIT_STATE, "reconcile-restored": e2e.EXIT_STATE},
+        reconcile_findings=(
+            {"kind": "issue-without-record", "severity": "error"},
+            {"kind": "task-id-duplicated", "severity": "error"},
+        ),
+    )
+    assert _classes(e2e, other)[0] == e2e.NOT_TESTED
+
+
+def test_classifier_remote_export_accepts_only_the_expected_local_finding(e2e) -> None:
+    base = {
+        "row": "remote-export",
+        "row_type": "remote_export",
+        "executed": True,
+        "state_mode": "remote",
+        "exit_code": 0,
+        "task_count": 2,
+        "handoff_artifacts": 2,
+        "steps": {"export": 0, "reconcile": e2e.EXIT_STATE},
     }
-    assert "rebaseline-required" in e2e.rewrite_detection(payload)
+    local = e2e.Observation(
+        **base,
+        reconcile_findings=({"kind": "issue-without-record", "severity": "error"},),
+    )
+    klass, justification = _classes(e2e, local)
+    assert klass == e2e.REAL
+    assert "local-topology" in justification
+    unexpected = e2e.Observation(
+        **base,
+        reconcile_findings=({"kind": "task-id-duplicated", "severity": "error"},),
+    )
+    klass, justification = _classes(e2e, unexpected)
+    assert klass == e2e.NOT_TESTED
+    assert "other than" in justification
 
 
 def test_failed_negative_artefact_is_not_real(e2e, tmp_path: Path) -> None:
