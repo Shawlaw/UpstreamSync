@@ -20,22 +20,36 @@ machine, and without a package index or any secret.
 ### Added
 
 - **A CI-only release workflow** (`.github/workflows/release.yml`). It is `workflow_dispatch` only,
-  with inputs `tag` (an existing `vX.Y.Z` tag) and `mode` (`build-only`, the default, or
-  `publish`). The `build` job checks out the tag's commit without persisting credentials, refuses a
+  with inputs `tag` (an existing `vX.Y.Z` tag), `ref` (a full 40-character commit SHA) and `mode`
+  (`build-only`, the default, or `publish`); exactly one of `tag`/`ref` must be given. The `build`
+  job checks out the tag's commit (or the pinned commit) without persisting credentials, refuses a
   tag that is missing, lightweight, not the checked-out commit, or whose `v`-stripped name is not
   the version in `pyproject.toml`, then builds the wheel, the sdist, `SBOM.json` and `SHA256SUMS`
   from that committed tree with `tools/release.py`, proves the fresh install, asserts that
   `SHA256SUMS` covers both artefacts, and attests every file in `dist/` with
   `actions/attest-build-provenance` (OIDC and `attestations: write`, no secret). The `publish` job
-  runs only for `mode=publish`, behind `environment: release` and with `contents: write` as its
-  only permission: it downloads the attested artefact, re-verifies `SHA256SUMS`, refuses a release
-  that already exists (or cannot be proven absent), generates the notes from the tagged
-  `CHANGELOG.md` section inside the sdist, and creates the release with
+  runs only for `mode=publish` **with a tag**, behind `environment: release` and with
+  `contents: write` as its only permission: it downloads the attested artefact, re-verifies
+  `SHA256SUMS`, refuses a release that already exists (or cannot be proven absent), generates the
+  notes from the tagged `CHANGELOG.md` section inside the sdist, and creates the release with
   `gh release create --verify-tag` from `dist/*`. Nothing is published to a package index, the tag
   is never moved, replaced or deleted, and top-level `permissions: {}` means a job without its own
   declaration would have no token at all. `tests/test_release_workflow.py` pins every rule
-  (triggers, permissions, environment, pins, expression placement, tag and version guards, artefact
-  and attestation steps, refusal paths) and proves each one is load-bearing with a mutation table.
+  (triggers, permissions, environment, pins, expression placement, tag/ref selection, tag and
+  version guards, artefact and attestation steps, refusal paths) and proves each one is
+  load-bearing with a mutation table.
+
+- **A build-only proof of the pipeline before any tag exists.** `release.yml` now accepts a pinned
+  commit (`ref`) instead of a tag in `build-only` mode: it checks out exactly that commit, refuses
+  a non-SHA, refuses a dispatch that names both sources or neither, refuses `mode=publish` with a
+  ref (a release is always an annotated tag), and skips **only** the tag-shape, annotated-tag and
+  version-equals-tag checks. The build, fresh-install proof, `SHA256SUMS` assertion, attestation
+  and upload are identical, so `gh workflow run release.yml -f mode=build-only -f ref=<full sha>`
+  proves the pipeline and produces an attestation bound to that commit while publishing nothing.
+  The contract tests prove this twice: statically (the tag guards must sit inside the tag branch,
+  the ref guards inside the ref branch) and by executing the real verification step in a scratch
+  repository for both sources (a mismatched annotated tag is refused with exit `4`, while the same
+  commit is a valid `ref` proof with exit `0`); seven new mutation rows cover the selection rules.
 
 - **macOS in the test matrix.** The `test` job of `.github/workflows/ci.yml` now runs on
   `macos-latest` as well as `ubuntu-latest` and `windows-latest`, for Python 3.12 and 3.13. The

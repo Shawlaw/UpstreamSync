@@ -9,20 +9,24 @@ Why this file exists
     fail. A rule without a mutation is not a rule, only a comment.
 
 The rules (each has its own test below)
-    * exactly one trigger, ``workflow_dispatch``, with a required ``tag`` and a ``mode`` choice
-      that defaults to the non-publishing ``build-only``;
+    * exactly one trigger, ``workflow_dispatch``, with an optional ``tag``, an optional ``ref``
+      (a full commit SHA) and a ``mode`` choice that defaults to the non-publishing ``build-only``.
+      Exactly one of ``tag``/``ref`` must be given; ``publish`` requires the tag and refuses a ref;
     * top-level ``permissions: {}``; the build job requests exactly ``contents: read``,
       ``id-token: write`` and ``attestations: write``; the publish job exactly ``contents: write``;
-    * the publish job needs the build job, is gated on ``inputs.mode == 'publish'`` and runs
-      behind ``environment: release``;
+    * the publish job needs the build job, is gated on ``inputs.mode == 'publish'`` with a tag and
+      runs behind ``environment: release``;
     * no package index, no upload token and no repository secret anywhere: the job token
       (``github.token``) and OIDC are the only credentials;
     * every action is one of the five approved ones, pinned to its exact 40-hex commit and
       carrying a version comment;
     * no expression is interpolated into a ``run:`` block (inputs travel through ``env:``) and no
       expression appears outside ``with:``/``env:``/``if:``;
-    * the tag is verified before anything is built (shape, annotated tag object, checkout equal to
-      the tag's commit, ``pyproject.toml`` version equal to the tag without its ``v``);
+    * the tag path verifies shape, annotated tag object, checkout equal to the tag's commit and
+      ``pyproject.toml`` version equal to the tag without its ``v``; the ref path verifies a full
+      40-hex commit and that the checkout equals it, and skips **only** the tag-specific checks; the
+      tag guards are gated on the tag input, so the ref path cannot run them and the tag path
+      cannot skip them (proven statically and by executing the step in a scratch repository);
     * the build job builds with ``tools/release.py``, proves the fresh install, asserts that
       ``SHA256SUMS`` covers the wheel and the sdist, attests every file in ``dist/`` and uploads
       ``dist/``; the publish job downloads that artefact, re-verifies ``SHA256SUMS``, refuses an
@@ -36,7 +40,11 @@ Mutation evidence is the parametrised ``test_every_rule_is_load_bearing``: its i
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,6 +85,26 @@ TAG_GUARD_LINES = (
     'tag_version="${TAG#v}"',
     'if [ "$declared_version" != "$tag_version" ]; then',
 )
+
+#: Whole script lines the ref path must carry: a full commit SHA, checked out exactly.
+REF_GUARD_LINES = (
+    r"ref_pattern='^[0-9a-f]{40}$'",
+    'if ! printf \'%s\\n\' "$REF" | grep -Eq "$ref_pattern"; then',
+    'if [ "$checkout_commit" != "$REF" ]; then',
+)
+
+#: Whole script lines that pin the dispatch contract (exactly one source; publish needs the tag).
+DISPATCH_LINES = (
+    'if [ -n "${TAG}" ] && [ -n "${REF}" ]; then',
+    'if [ -z "${TAG}" ] && [ -z "${REF}" ]; then',
+    'if [ -z "${TAG}" ]; then',
+    'if [ -n "${TAG}" ]; then',
+)
+
+#: The build step that verifies the tag or the pinned commit.
+VALIDATION_STEP = "Verify the tag or the pinned commit"
+TAG_CHECKOUT_CONDITION = "inputs.tag != ''"
+REF_CHECKOUT_CONDITION = "inputs.tag == ''"
 
 
 # --------------------------------------------------------------------------
@@ -148,14 +176,24 @@ def check_inputs(path: Path) -> list[str]:
     problems: list[str] = []
     dispatch = _document(path)["on"]["workflow_dispatch"]
     inputs = dispatch.get("inputs") or {}
-    if set(inputs) != {"tag", "mode"}:
-        return [f"the dispatch inputs must be exactly tag and mode, found {sorted(inputs)}"]
+    if set(inputs) != {"tag", "ref", "mode"}:
+        return [f"the dispatch inputs must be exactly tag, ref and mode, found {sorted(inputs)}"]
     tag = inputs["tag"]
+    ref = inputs["ref"]
     mode = inputs["mode"]
-    if tag.get("required") is not True:
-        problems.append("the tag input must be required")
+    # A tag is one of two ways to name the source, so neither input may be mandatory: build-only
+    # proves a pinned commit before a tag exists, and publish names the tag.
+    if tag.get("required") is not False:
+        problems.append("the tag input must be optional: a build-only proof names ref instead")
     if tag.get("type") != "string":
         problems.append(f"the tag input must be a string, found {tag.get('type')!r}")
+    if ref.get("required") is not False:
+        problems.append("the ref input must be optional")
+    if ref.get("type") != "string":
+        problems.append(f"the ref input must be a string, found {ref.get('type')!r}")
+    description = str(ref.get("description") or "")
+    if "40-character" not in description or "commit" not in description:
+        problems.append("the ref input must document that it is a full 40-character commit SHA")
     if mode.get("type") != "choice":
         problems.append(f"the mode input must be a choice, found {mode.get('type')!r}")
     if set(mode.get("options") or []) != {"build-only", "publish"}:
@@ -203,8 +241,13 @@ def check_publish_guards(path: Path) -> list[str]:
     if not (needs == "build" or needs == ["build"]):
         problems.append(f"the publish job must need the build job, found {needs!r}")
     condition = str(publish.get("if") or "").strip()
-    if condition != "inputs.mode == 'publish'":
+    if "inputs.mode == 'publish'" not in condition:
         problems.append(f"the publish job must be gated on inputs.mode == 'publish', found {condition!r}")
+    if "inputs.tag != ''" not in condition:
+        problems.append(
+            "the publish job must require the tag input: a pinned commit is never published, "
+            f"found {condition!r}"
+        )
     if publish.get("environment") != "release":
         problems.append(
             "the publish job must run behind environment: release (the operator's protection "
@@ -220,35 +263,68 @@ def check_publish_guards(path: Path) -> list[str]:
 def check_checkout(path: Path) -> list[str]:
     problems: list[str] = []
     document = _document(path)
-    checkout = next(
-        (
-            step
-            for step in _steps(document, "build")
-            if str(step.get("uses") or "").startswith("actions/checkout@")
-        ),
+    checkouts = [
+        step
+        for step in _steps(document, "build")
+        if str(step.get("uses") or "").startswith("actions/checkout@")
+    ]
+    if len(checkouts) != 2:
+        return [
+            "the build job must check out exactly twice (the tag path and the ref path), "
+            f"found {len(checkouts)}"
+        ]
+    tag_checkout = next(
+        (step for step in checkouts if (step.get("with") or {}).get("ref") == "${{ inputs.tag }}"),
         None,
     )
-    if checkout is None:
-        return ["the build job must check out the repository"]
-    with_ = checkout.get("with") or {}
-    if with_.get("ref") != "${{ inputs.tag }}":
-        problems.append(
-            "the build job must check out the tag's commit (ref: ${{ inputs.tag }}), "
-            f"found {with_.get('ref')!r}"
+    ref_checkout = next(
+        (step for step in checkouts if (step.get("with") or {}).get("ref") == "${{ inputs.ref }}"),
+        None,
+    )
+    if tag_checkout is None:
+        problems.append("the tag path must check out the tag's commit (ref: ${{ inputs.tag }})")
+    else:
+        if str(tag_checkout.get("if") or "").strip() != TAG_CHECKOUT_CONDITION:
+            problems.append(
+                f"the tag checkout must be gated on {TAG_CHECKOUT_CONDITION}, "
+                f"found {tag_checkout.get('if')!r}"
+            )
+        _check_checkout_step(problems, tag_checkout, "tag")
+    if ref_checkout is None:
+        problems.append("the ref path must check out the requested commit (ref: ${{ inputs.ref }})")
+    else:
+        if str(ref_checkout.get("if") or "").strip() != REF_CHECKOUT_CONDITION:
+            problems.append(
+                f"the ref checkout must be gated on {REF_CHECKOUT_CONDITION}, "
+                f"found {ref_checkout.get('if')!r}"
+            )
+        _check_checkout_step(problems, ref_checkout, "ref")
+    for name, value in (
+        ("TAG", "${{ inputs.tag }}"),
+        ("REF", "${{ inputs.ref }}"),
+        ("MODE", "${{ inputs.mode }}"),
+    ):
+        env_value = next(
+            (
+                (step.get("env") or {}).get(name)
+                for step in _steps(document, "build")
+                if name in (step.get("env") or {})
+            ),
+            None,
         )
-    if with_.get("persist-credentials") is not False:
-        problems.append("the build job must not persist credentials in .git/config")
-    tag_env = next(
-        (
-            (step.get("env") or {}).get("TAG")
-            for step in _steps(document, "build")
-            if "TAG" in (step.get("env") or {})
-        ),
-        None,
-    )
-    if tag_env != "${{ inputs.tag }}":
-        problems.append(f"the tag must reach the shell through env: TAG, found {tag_env!r}")
+        if env_value != value:
+            problems.append(f"{name} must reach the shell through env: {name}, found {env_value!r}")
     return problems
+
+
+def _check_checkout_step(problems: list[str], step: dict[str, Any], label: str) -> None:
+    with_ = step.get("with") or {}
+    if with_.get("persist-credentials") is not False:
+        problems.append(f"the {label} checkout must not persist credentials in .git/config")
+    # The tag path needs the tag objects and the ref path needs the full history to resolve the
+    # pinned commit; a shallow checkout would make the verification lie or fail.
+    if with_.get("fetch-depth") != 0:
+        problems.append(f"the {label} checkout must fetch full history (fetch-depth: 0)")
 
 
 def check_actions_are_pinned(path: Path) -> list[str]:
@@ -314,7 +390,13 @@ def check_no_credentials(path: Path) -> list[str]:
             )
     if "secrets." in lowered or re.search(r"\bsecrets\b", lowered):
         problems.append("the workflow must reference no repository secret")
-    scripts = "\n".join(script for _label, script in _run_scripts(_document(path))).lower()
+    # Comments in a run: block are not executed, so only the executable lines are scanned.
+    scripts = "\n".join(
+        line
+        for _label, script in _run_scripts(_document(path))
+        for line in script.splitlines()
+        if not line.strip().startswith("#")
+    ).lower()
     if "upload" in scripts:
         problems.append("a run: block must not upload anything: the artefact upload is an action")
     for forbidden in ("twine", "pypi", "pip upload", "gh release upload", "gh release edit"):
@@ -323,9 +405,52 @@ def check_no_credentials(path: Path) -> list[str]:
     return problems
 
 
+def _validation_script(path: Path) -> str:
+    """The build job's source-verification step, which every dispatch passes through."""
+    document = _document(path)
+    for step in _steps(document, "build"):
+        if step.get("name") == VALIDATION_STEP:
+            return str(step["run"])
+    raise AssertionError(f"the build job has no {VALIDATION_STEP!r} step")
+
+
 def check_tag_guard(path: Path) -> list[str]:
     lines = _run_lines(_document(path))
     return [f"the tag guard line is missing: {line}" for line in TAG_GUARD_LINES if line not in lines]
+
+
+def check_dispatch_selection(path: Path) -> list[str]:
+    """Exactly one source, and the tag/ref guards may only run on their own path.
+
+    The tag-specific checks are *skipped* on the ref path, so they must sit inside the
+    ``if [ -n "${TAG}" ]`` branch: a tag guard that drifted outside it would either run without a
+    tag (nonsense) or stop running on the tag path (a silent weakening). The ref guards sit in the
+    ``else`` branch for the same reason. The dispatch guards themselves must exist as whole lines.
+    """
+    problems: list[str] = []
+    stripped = [line.strip() for line in _validation_script(path).splitlines()]
+    problems.extend(
+        f"the dispatch guard line is missing: {line}" for line in DISPATCH_LINES if line not in stripped
+    )
+    try:
+        start = stripped.index('if [ -n "${TAG}" ]; then')
+        fence = stripped.index("else", start)
+    except ValueError:
+        problems.append("the validation step must branch on the tag input (one if/else over TAG and REF)")
+        return problems
+    tag_window = stripped[start:fence]
+    ref_window = stripped[fence:]
+    problems.extend(
+        f"the tag guard is not gated on the tag input: {line}"
+        for line in TAG_GUARD_LINES
+        if line not in tag_window
+    )
+    problems.extend(
+        f"the ref guard is missing from the ref branch: {line}"
+        for line in REF_GUARD_LINES
+        if line not in ref_window
+    )
+    return problems
 
 
 def check_artefacts(path: Path) -> list[str]:
@@ -463,6 +588,7 @@ CHECKS = (
     check_expressions,
     check_no_credentials,
     check_tag_guard,
+    check_dispatch_selection,
     check_artefacts,
     check_publish_mechanics,
     check_no_tag_mutation,
@@ -546,6 +672,7 @@ def test_the_operator_procedure_is_documented() -> None:
         "protection rule",
         "gh workflow run release.yml",
         "-f tag=",
+        "-f ref=",
         "-f mode=build-only",
         "-f mode=publish",
         "gh attestation verify",
@@ -560,6 +687,192 @@ def test_the_operator_procedure_is_documented() -> None:
     ):
         assert needle.lower() in lowered, f"docs/release.md does not mention {needle!r}"
     assert "pypi" in lowered, "docs/release.md must state that this release publishes no PyPI package"
+
+
+# --------------------------------------------------------------------------
+# executed behaviour: the verification step really branches on tag vs ref
+# --------------------------------------------------------------------------
+#: ``(id, tag, ref kind, mode, checked-out commit, expected exit)`` for the executed cases.
+#: The repository fixture has one commit carrying an annotated ``v1.0.0`` (the declared version),
+#: an annotated ``v3.0.0`` (a mismatched version), a lightweight ``v2.0.0``, and a second commit.
+TAG_PATH_CASES = (
+    ("annotated-tag", "v1.0.0", "", "build-only", "first", 0),
+    ("annotated-tag-publish", "v1.0.0", "", "publish", "first", 0),
+    ("tag-bad-shape", "1.0.0", "", "build-only", "first", 2),
+    ("tag-branch-name", "main", "", "build-only", "first", 2),
+    ("tag-missing", "v9.9.9", "", "build-only", "first", 3),
+    ("tag-lightweight", "v2.0.0", "", "build-only", "first", 3),
+    ("tag-version-mismatch", "v3.0.0", "", "build-only", "first", 4),
+    ("tag-checkout-is-not-the-tag", "v1.0.0", "", "build-only", "second", 3),
+)
+REF_PATH_CASES = (
+    ("ref-pinned-commit", "", "first", "build-only", "first", 0),
+    ("ref-publish-refused", "", "first", "publish", "first", 2),
+    ("ref-branch-name", "", "branch", "build-only", "first", 2),
+    ("ref-short-sha", "", "short", "build-only", "first", 2),
+    ("ref-uppercase-sha", "", "upper", "build-only", "first", 2),
+    ("ref-is-not-the-checkout", "", "first", "build-only", "second", 3),
+    ("both-tag-and-ref", "v1.0.0", "first", "build-only", "first", 2),
+    ("neither-tag-nor-ref", "", "", "build-only", "first", 2),
+)
+
+
+def _bash() -> str:
+    """The POSIX bash to execute the step with, or ``""`` when there is none.
+
+    On Windows ``shutil.which("bash")`` may return the WSL launcher, which is not a POSIX shell,
+    so every candidate is probed instead of trusted.
+    """
+    candidates: list[str] = []
+    resolved = shutil.which("bash")
+    if resolved:
+        candidates.append(resolved)
+    candidates.extend(
+        [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            "/bin/bash",
+            "/usr/bin/bash",
+        ]
+    )
+    for candidate in candidates:
+        if "system32" in candidate.casefold() or "sysnative" in candidate.casefold():
+            continue
+        path = candidate if os.path.isabs(candidate) else shutil.which(candidate)
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            probe = subprocess.run([path, "-c", "printf ok"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):  # pragma: no cover - broken shell
+            continue
+        if probe.returncode == 0 and probe.stdout.strip() == "ok":
+            return path
+    return ""
+
+
+def _require_shell() -> str:
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed, so the tag/ref validation cannot be executed here")
+    bash = _bash()
+    if not bash:  # pragma: no cover - only on a machine without POSIX bash
+        pytest.skip(
+            "no POSIX bash on this machine, so the workflow's shell guards cannot be executed "
+            "here; GitHub's ubuntu/macos/windows runners have one"
+        )
+    return bash
+
+
+def _git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", "-c", "user.name=UpstreamSync tests", "-c", "user.email=tests@example.invalid", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
+def _scratch_repository(tmp_path: Path) -> tuple[Path, str, str]:
+    """A disposable repository: two commits, one annotated tag, one mismatched, one lightweight."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pyproject = repo / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "upstream-sync"\nversion = "1.0.0"\n', encoding="utf-8", newline="\n"
+    )
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "first")
+    first = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "release 1.0.0", first)
+    _git(repo, "tag", "-a", "v3.0.0", "-m", "wrong version", first)
+    _git(repo, "tag", "v2.0.0", first)
+    pyproject.write_text(
+        '[project]\nname = "upstream-sync"\nversion = "1.0.0"\n# second cite\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "second")
+    second = _git(repo, "rev-parse", "HEAD").strip()
+    return repo, first, second
+
+
+def _ref_value(kind: str, first: str, second: str) -> str:
+    values = {
+        "": "",
+        "first": first,
+        "second": second,
+        "branch": "main",
+        "short": first[:39],
+        "upper": first.upper(),
+    }
+    assert kind in values, kind
+    return values[kind]
+
+
+def _run_validation(
+    repo: Path, tmp_path: Path, *, tag: str, ref: str, mode: str
+) -> subprocess.CompletedProcess[str]:
+    environment = dict(os.environ)
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "UPSTREAM_SYNC_STATE_TOKEN"):
+        environment.pop(name, None)
+    environment["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), environment.get("PATH", "")])
+    environment["HOME"] = str(tmp_path)
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["TAG"] = tag
+    environment["REF"] = ref
+    environment["MODE"] = mode
+    return subprocess.run(
+        [_require_shell(), "-c", _validation_script(RELEASE)],
+        cwd=str(repo),
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+@pytest.mark.parametrize(
+    ("tag", "ref_kind", "mode", "checkout", "expected"),
+    [case[1:] for case in TAG_PATH_CASES + REF_PATH_CASES],
+    ids=[case[0] for case in TAG_PATH_CASES + REF_PATH_CASES],
+)
+def test_the_source_validation_executes(
+    tag: str, ref_kind: str, mode: str, checkout: str, expected: int, tmp_path: Path
+) -> None:
+    """The real verification step, executed in a scratch repository, for both sources."""
+    repo, first, second = _scratch_repository(tmp_path)
+    _git(repo, "checkout", "-q", first if checkout == "first" else second)
+    result = _run_validation(repo, tmp_path, tag=tag, ref=_ref_value(ref_kind, first, second), mode=mode)
+    message = result.stdout + result.stderr
+    assert result.returncode == expected, message
+    if expected:
+        assert "::error::" in result.stdout, "a refusal must print an ::error:: annotation"
+
+
+def test_the_tag_guards_run_on_the_tag_path_and_are_skipped_only_on_the_ref_path(tmp_path: Path) -> None:
+    """Same commit, two sources: the tag guards refuse the tag, the ref path accepts the commit.
+
+    ``v3.0.0`` is an annotated tag on the first commit whose version the tree does not declare
+    (it says 1.0.0), so the tag path must exit 4. The identical commit is a valid build-only proof,
+    which proves the tag-shape/annotated/version checks are skipped on the ref path - and the cases
+    above prove they still run on the tag path.
+    """
+    repo, first, _second = _scratch_repository(tmp_path)
+    _git(repo, "checkout", "-q", first)
+    tag_result = _run_validation(repo, tmp_path, tag="v3.0.0", ref="", mode="build-only")
+    ref_result = _run_validation(repo, tmp_path, tag="", ref=first, mode="build-only")
+    assert tag_result.returncode == 4, tag_result.stdout + tag_result.stderr
+    assert "pyproject.toml declares version" in tag_result.stdout
+    assert ref_result.returncode == 0, ref_result.stdout + ref_result.stderr
+    assert "the tag-specific checks do not apply" in ref_result.stdout
 
 
 # --------------------------------------------------------------------------
@@ -608,9 +921,15 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         "publish-mode-guard",
-        "    if: inputs.mode == 'publish'",
+        "    if: inputs.mode == 'publish' && inputs.tag != ''",
         "    if: always()",
         "gated on inputs.mode == 'publish'",
+    ),
+    Mutation(
+        "publish-requires-the-tag-input",
+        " && inputs.tag != ''",
+        "",
+        "the publish job must require the tag input",
     ),
     Mutation(
         "publish-environment",
@@ -632,9 +951,21 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         "checkout-persist-credentials",
-        "          persist-credentials: false",
-        "          persist-credentials: true",
+        "          ref: ${{ inputs.tag }}\n          fetch-depth: 0\n          persist-credentials: false",
+        "          ref: ${{ inputs.tag }}\n          fetch-depth: 0\n          persist-credentials: true",
         "must not persist credentials",
+    ),
+    Mutation(
+        "ref-checkout-ref",
+        "          ref: ${{ inputs.ref }}",
+        "          ref: main",
+        "must check out the requested commit",
+    ),
+    Mutation(
+        "tag-checkout-full-history",
+        "          ref: ${{ inputs.tag }}\n          fetch-depth: 0",
+        "          ref: ${{ inputs.tag }}\n          fetch-depth: 1",
+        "must fetch full history",
     ),
     Mutation(
         "action-pin-drift",
@@ -773,10 +1104,52 @@ MUTATIONS: tuple[Mutation, ...] = (
         "the mode default must be build-only",
     ),
     Mutation(
-        "tag-required",
-        "        required: true\n        type: string",
-        "        required: false\n        type: string",
-        "the tag input must be required",
+        "tag-input-must-stay-optional",
+        "        required: false\n        type: string\n      ref:",
+        "        required: true\n        type: string\n      ref:",
+        "the tag input must be optional",
+    ),
+    Mutation(
+        "both-tag-and-ref-refused",
+        '          if [ -n "${TAG}" ] && [ -n "${REF}" ]; then',
+        "          if false; then",
+        'if [ -n "${TAG}" ] && [ -n "${REF}" ]; then',
+    ),
+    Mutation(
+        "neither-tag-nor-ref-refused",
+        '          if [ -z "${TAG}" ] && [ -z "${REF}" ]; then',
+        "          if false; then",
+        'if [ -z "${TAG}" ] && [ -z "${REF}" ]; then',
+    ),
+    Mutation(
+        "publish-needs-a-tag-not-a-ref",
+        '              if [ -z "${TAG}" ]; then',
+        "              if false; then",
+        'if [ -z "${TAG}" ]; then',
+    ),
+    Mutation(
+        "ref-must-be-a-full-sha",
+        r"            ref_pattern='^[0-9a-f]{40}$'",
+        r"            ref_pattern='.*'",
+        r"ref_pattern='^[0-9a-f]{40}$'",
+    ),
+    Mutation(
+        "ref-must-be-the-checkout",
+        '            if [ "$checkout_commit" != "$REF" ]; then',
+        "            if false; then",
+        'if [ "$checkout_commit" != "$REF" ]; then',
+    ),
+    Mutation(
+        "tag-guards-gated-on-the-tag-input",
+        '          if [ -n "${TAG}" ]; then',
+        "          if true; then",
+        'if [ -n "${TAG}" ]; then',
+    ),
+    Mutation(
+        "tag-and-ref-paths-stay-separate",
+        "\n          else\n",
+        "\n",
+        "must branch on the tag input",
     ),
     Mutation(
         "build-runs-release-tool",
