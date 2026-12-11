@@ -39,8 +39,11 @@ the environment rule is the second.
    `uv.lock`), the classifier is `Development Status :: 5 - Production/Stable`, the frozen
    contract is byte-identical, and the full suite, lint and the release tooling pass on that
    commit.
-2. **Tag the reviewed commit.** Annotated, on that commit, never on a branch tip that has moved
-   since the review:
+2. **Tag the reviewed commit.** First move the entries under `## [Unreleased]` in
+   `CHANGELOG.md` into a `## [1.0.0] — <date>` section: the publish job generates the release
+   notes from that section inside the sdist and refuses a version with no section instead of
+   inventing notes. Then create an annotated tag on that commit, never on a branch tip that has
+   moved since the review:
    `git tag -a v1.0.0 -m "UpstreamSync 1.0.0" <reviewed-commit>` and push the tag
    (`git push origin v1.0.0`). The workflow refuses a lightweight tag, a tag that does not exist,
    a checkout that is not the tag's commit, and a `pyproject.toml` version that does not equal the

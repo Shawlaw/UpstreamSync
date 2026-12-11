@@ -256,9 +256,11 @@ jobs:
               raise SystemExit(f"expected exactly one sdist in dist/, found {[path.name for path in sdists]}")
           with tarfile.open(sdists[0], "r:gz") as archive:
               member = f"upstream_sync-{version}/CHANGELOG.md"
+              if member not in archive.getnames():
+                  raise SystemExit(f"the sdist does not carry {member}")
               handle = archive.extractfile(member)
               if handle is None:
-                  raise SystemExit(f"the sdist does not carry {member}")
+                  raise SystemExit(f"{member} is not a regular file")
               lines = handle.read().decode("utf-8").splitlines()
           heading = f"## [{version}]"
           collected: list[str] = []

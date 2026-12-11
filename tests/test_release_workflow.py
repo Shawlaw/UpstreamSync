@@ -408,6 +408,8 @@ def check_publish_mechanics(path: Path) -> list[str]:
         problems.append("the publish job must refuse a release that already exists")
     if not any("gh attestation verify" in line for line in lines):
         problems.append("the workflow must print how a consumer verifies the attestation")
+    if "no section for {version}" not in text:
+        problems.append("the notes generator must refuse a version without a CHANGELOG section")
     if '"${{ github.token }}"' not in text and "github.token" not in text:
         problems.append("the publish job must authenticate with the job token (github.token)")
     return problems
@@ -553,6 +555,7 @@ def test_the_operator_procedure_is_documented() -> None:
         "no package index",
         "no secret",
         "write access",
+        "unreleased",
         "docs/PINS.md",
     ):
         assert needle.lower() in lowered, f"docs/release.md does not mention {needle!r}"
@@ -786,6 +789,13 @@ MUTATIONS: tuple[Mutation, ...] = (
         "          python tools/release.py verify --dir dist",
         "          echo skipped",
         "the build job must run: python tools/release.py verify --dir dist",
+    ),
+    Mutation(
+        "notes-require-a-changelog-section",
+        '              raise SystemExit(f"CHANGELOG.md has no section for {version}; '
+        'write the release notes before tagging")',
+        "              pass",
+        "must refuse a version without a CHANGELOG section",
     ),
     Mutation(
         "sha256sums-coverage-assertion",
